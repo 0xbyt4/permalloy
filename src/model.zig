@@ -611,7 +611,9 @@ pub const Model = struct {
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
         try md.allocScratch();
-        (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        // MOTE_NO_WARM: leave the table to the file cache, read as rows are needed (a table larger than the
+        // memory left would only be swept through it).
+        if (std.c.getenv("MOTE_NO_WARM") == null) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
 
