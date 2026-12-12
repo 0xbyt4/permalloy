@@ -112,7 +112,9 @@ pub const Slot = struct {
         const room = @min(md.slots, md.ctx - st.ids.items.len);
         const dyn = md.dev.dynamicCaching();
         const by_head = if (md.hp.mtp) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else Plan{ .n = 1, .rate = 1 };
-        const by_copy = plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found));
+        // MOTE_NO_COPY: no drafts copied from the text (with --no-mtp, no drafting at all).
+        const no_copy = std.c.getenv("MOTE_NO_COPY") != null;
+        const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found));
         self.copying = by_copy.rate > by_head.rate;
         var n = if (self.copying) by_copy.n else by_head.n;
         // Every so often one more is made all the same: its chance is only known from trying.
