@@ -20,10 +20,12 @@ const tui = @import("tui.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-agent [--port N] [--slots N]]
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--no-agent [--port N] [--slots N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
+    \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)
+    \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
@@ -69,6 +71,8 @@ pub fn main(init: std.process.Init) !void {
     var mmproj: ?[]const u8 = null;
     var ple: ?[]const u8 = null;
     var slots: usize = state.max_slots;
+    var warm_table = std.c.getenv("MOTE_NO_WARM") == null;
+    var copy_drafts = std.c.getenv("MOTE_NO_COPY") == null;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -78,6 +82,10 @@ pub fn main(init: std.process.Init) !void {
             mtp = false;
         } else if (std.mem.eql(u8, arg, "--no-vision")) {
             vision_on = false;
+        } else if (std.mem.eql(u8, arg, "--no-warm")) {
+            warm_table = false;
+        } else if (std.mem.eql(u8, arg, "--no-copy")) {
+            copy_drafts = false;
         } else if (std.mem.eql(u8, arg, "--no-agent")) {
             in_agent = false;
         } else {
@@ -97,13 +105,13 @@ pub fn main(init: std.process.Init) !void {
             } else return out("{s}", .{usage});
         }
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, slots);
+    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts });
 }
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
 /// `ctx` null: as long a context as the memory holds.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, slots: usize) !void {
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, opts: Opts) !void {
     // A name that is not a .gguf file names a pack.
     const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
@@ -123,9 +131,11 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     // and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
     const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
-        .conversations = if (port == null) 1 else slots,
+        .conversations = if (port == null) 1 else opts.slots,
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
+        .warm_table = opts.warm_table,
     });
+    md.copy_drafts = opts.copy_drafts;
     try md.warm();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
@@ -140,8 +150,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
     };
     // The agent's one conversation takes one slot; the API's clients hold `slots`.
-    if (port != null) server.cache.count = slots;
-    try server.cache.warm(if (port == null) 1 else slots);
+    if (port != null) server.cache.count = opts.slots;
+    try server.cache.warm(if (port == null) 1 else opts.slots);
     if (tower_file) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
@@ -160,6 +170,9 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     gate.server.store(&server, .release);
     acceptor.?.join();
 }
+
+/// `serve`'s switches: the API's slots, the n-gram table's sweep, drafts copied from the text.
+const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool };
 
 /// The API's connections: the server's once it has loaded, llama-server's 503 before.
 const Gate = struct {

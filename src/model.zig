@@ -42,7 +42,9 @@ const min_ctx = 4096;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
-pub const Fit = struct { conversations: usize = 1, extra: usize = 0 };
+/// `warm_table`: sweep the n-gram table into the file cache after the load (`--no-warm` leaves it to be read as rows
+/// are needed: a table larger than the memory left would only be swept through it).
+pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table: bool = true };
 /// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
@@ -596,6 +598,8 @@ pub const Model = struct {
     /// MOTE_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
     /// buffer of its own, and the forwards counted.
     profile: ?[Program.count]std.StringArrayHashMapUnmanaged(Timing) = null,
+    /// Drafts copied from the text where it repeats (`--no-copy`: none; with `--no-mtp`, no drafting at all).
+    copy_drafts: bool = true,
     forwards: [Program.count]usize = @splat(0),
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
@@ -647,9 +651,7 @@ pub const Model = struct {
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
         try md.allocScratch();
-        // MOTE_NO_WARM: leave the table to the file cache, read as rows are needed (a table larger than the
-        // memory left would only be swept through it).
-        if (std.c.getenv("MOTE_NO_WARM") == null) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
 
