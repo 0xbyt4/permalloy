@@ -228,7 +228,8 @@ pub const Bias = struct { id: u32, by: f32 };
 /// where not positive), less `frequency` per time it occurs and `presence` once.
 pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
 
-/// The tokens before a draft: the state's (`a`), then the drafts before it in the run (`b`).
+/// The tokens before a draft: the state's (`a`), then the forward's own token and the drafts before this one (`b`).
+/// The forward's token is not in the state yet when the head drafts, but p's penalties see it: it must be in `b`.
 pub const History = struct {
     a: []const u32 = &.{},
     b: []const u32 = &.{},

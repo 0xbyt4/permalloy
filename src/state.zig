@@ -205,7 +205,7 @@ pub const Slot = struct {
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
-                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[1..i] }, &self.proposals[i - 1]);
+                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[0..i] }, &self.proposals[i - 1]);
                 if (self.proposals[i - 1].n == 0) {
                     n = i;
                     break;
@@ -345,7 +345,7 @@ pub const Slot = struct {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
                 const q = &self.proposals[i - 1];
-                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[1..i] }, q);
+                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[0..i] }, q);
                 average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
                 // Before the draw: the chance this draft comes as q predicts it (each token's chance under q, through
                 // `by_chance`, weighted by q). The draft goes into the forward only if that pays its row, the head's
@@ -709,7 +709,12 @@ const RH = struct {
         gpa: std.mem.Allocator = std.heap.page_allocator,
         rows: [model.slots][2]u32 = undefined,
         short: usize = 4,
+        /// The head's candidates are the target's own logits before the penalties (`target` over no window).
+        same_head: bool = false,
         prev: u32 = 0,
+        /// Rows sampled with a draft behind them, and those whose token was the draft (`step`).
+        verified: usize = 0,
+        accepted: usize = 0,
         var now: f64 = 0;
         pub fn nowMs() f64 {
             return now;
@@ -729,7 +734,7 @@ const RH = struct {
             now += 1.25;
             const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
             self.prev = token;
-            const c = head(before, token, ahead);
+            const c = if (self.same_head) target(before, token, &.{}) else head(before, token, ahead);
             @memcpy(out[0..self.short], c[0..self.short]);
             return self.short;
         }
@@ -752,6 +757,10 @@ const RH = struct {
         try std.testing.expectEqual(ids[ids.len - 2], fm.rows[row][0]);
         const cands = target(fm.rows[row][0], fm.rows[row][1], window(ids));
         const pick = if (row < slot.drafted and fm.speculative) s.speculate(&cands, null, slot.drafts[row], &slot.proposals[row]) else s.pick(&cands, null);
+        if (row < slot.drafted) {
+            fm.verified += 1;
+            fm.accepted += @intFromBool(cands[pick].id == slot.drafts[row]);
+        }
         return cands[pick].id;
     }
 
@@ -781,12 +790,15 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4 };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false };
 
-    fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize } {
-        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short };
+    fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
+        // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
+        // slot's tokens, the target's presence over `window`): then q = p on every row.
+        if (cfg.same_head) s.penalty = .{ .last_n = last_n, .presence = presence };
         const want = expected(&s);
         var got: [cells]f64 = @splat(0);
         var deep: [model.slots]usize = @splat(0);
@@ -834,7 +846,7 @@ const RH = struct {
         const z = 3.09; // 0.999
         const a = 2.0 / (9.0 * d);
         const crit = d * std.math.pow(f64, 1 - a + z * @sqrt(a), 3);
-        return .{ .chi = chi, .crit = crit, .df = df, .stood = slot.came, .made = slot.made, .runs = slot.runs, .deep = deep };
+        return .{ .chi = chi, .crit = crit, .df = df, .stood = slot.came, .made = slot.made, .runs = slot.runs, .deep = deep, .verified = fm.verified, .accepted = fm.accepted };
     }
 };
 
@@ -861,6 +873,18 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         if (cfg.policy == .fixed) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
     }
     try std.testing.expect(!failed);
+}
+
+test "a draft's q takes the penalties over the forward's own token, as p does" {
+    // The head is the target before the penalties and the request has a presence penalty over the last 3 tokens: q
+    // must equal p on every row, so every drawn draft stands. A q whose penalty window leaves out the forward's own
+    // token (it is not in the slot's tokens yet when the head drafts) differs from p and loses drafts.
+    const cfg = RH.Config{ .name = "same head, presence", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = false, .short = RH.V, .same_head = true };
+    const r = try RH.run(cfg, 100_000, 77);
+    std.debug.print("same head with presence: chi {d:.1} crit {d:.1}; rows verified {d}, drafts stood {d}\n", .{ r.chi, r.crit, r.verified, r.accepted });
+    try std.testing.expect(r.verified > 50_000);
+    try std.testing.expectEqual(r.verified, r.accepted);
+    try std.testing.expect(r.chi <= r.crit);
 }
 
 test "the real slot loop at temperature 0 gives the greedy tokens" {
