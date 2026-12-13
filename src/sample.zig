@@ -62,6 +62,13 @@ pub const Sampler = struct {
     /// goes into `q` (the drafted token's share first is not promised; `q` lists every token it could have been).
     /// At temperature 0, the best: `q` all on it.
     pub fn draft(self: *Sampler, cands: []const Cand, q: *Proposal) u32 {
+        self.propose(cands, q);
+        return self.drawFrom(q);
+    }
+
+    /// The chain's distribution over the head's candidates `cands` (best first), into `q`, nothing drawn yet: a
+    /// caller may decide on `q` whether to draw a draft at all (`draftFrom`), as that does not depend on the draft.
+    pub fn propose(self: *const Sampler, cands: []const Cand, q: *Proposal) void {
         var p: [max_cands]f32 = undefined;
         const n = self.dist(cands, null, &p);
         q.n = n;
@@ -69,13 +76,17 @@ pub const Sampler = struct {
             id.* = c.id;
             qp.* = w;
         }
-        if (n == 1) return cands[0].id;
+    }
+
+    /// A draft drawn from `q` (as `propose` filled it).
+    pub fn drawFrom(self: *Sampler, q: *const Proposal) u32 {
+        if (q.n == 1) return q.ids[0];
         var left = self.rng.random().float(f32);
-        for (p[0..n], 0..) |w, i| {
+        for (q.p[0..q.n], q.ids[0..q.n]) |w, id| {
             left -= w;
-            if (left < 0) return cands[i].id;
+            if (left < 0) return id;
         }
-        return cands[n - 1].id;
+        return q.ids[q.n - 1];
     }
 
     /// The token of a row that has a draft behind it: speculative sampling. The row's own distribution p is the
@@ -304,9 +315,13 @@ test "speculative sampling over chains of 1 to 3 drafts, stopped on their chance
             var drafts: [3]u32 = undefined;
             var qs: [3]Proposal = undefined;
             var k: usize = 0;
+            // Before a later draw, the chain may also stop on q alone (its best chance under 0.6), as
+            // `draftStepwise` does with the chance q predicts.
             while (k < cap) {
                 const head = testRow(if (k == 0) last else drafts[k - 1], true);
-                drafts[k] = s.draft(head[0 .. 2 + k], &qs[k]);
+                s.propose(head[0 .. 2 + k], &qs[k]);
+                if (k > 0 and qs[k].p[0] < 0.6) break;
+                drafts[k] = s.drawFrom(&qs[k]);
                 k += 1;
                 if (qs[k - 1].of(drafts[k - 1]) < 0.4) break;
             }

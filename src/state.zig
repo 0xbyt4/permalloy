@@ -187,7 +187,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            if (!drawn) average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -258,20 +258,32 @@ pub const Slot = struct {
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
-                ids[i] = self.sampler.?.draft(cands[0..got], &self.proposals[i - 1]);
+                const q = &self.proposals[i - 1];
+                self.sampler.?.propose(cands[0..got], q);
+                average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+                // Before the draw: the chance this draft comes as q predicts it (each token's chance under q, through
+                // `by_chance`, weighted by q). The draft goes into the forward only if that pays its row, the head's
+                // pass being spent either way. This looks at q, not at the draft, so it keeps the sampling exact.
+                var expected: f32 = 0;
+                for (q.p[0..q.n]) |w| expected += w * self.by_chance[chanceBin(w)];
+                if (i == 1) self.first_comes += (expected - self.first_comes) / 16;
+                const time = self.forwardMs(i) + @as(f32, @floatFromInt(i)) * draft;
+                if (chance * expected * time < tokens[k] * (self.forwardMs(i + 1) - self.forwardMs(i))) break;
+                ids[i] = self.sampler.?.drawFrom(q);
             } else {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            if (!drawn) average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
                 model.clock.made += 1;
                 for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
             }
+            // After the draw, the drawn draft's own chance conditions only the choice of the next draw.
             const comes = self.by_chance[chanceBin(self.chance[i - 1])];
-            if (i == 1) self.first_comes += (comes - self.first_comes) / 16;
+            if (i == 1 and !drawn) self.first_comes += (comes - self.first_comes) / 16;
             chance *= comes;
             tokens[i] = tokens[i - 1] + chance;
             k = i;
