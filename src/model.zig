@@ -60,6 +60,22 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table:
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
 pub const slots = 6;
+/// The rows of a decode forward under `Policy.fixed`: the token and one draft. At 7K, 23K and 52K tokens this was at
+/// or above no drafting on every kind measured (prose, a tool call, non-English text with and without thinking), where the
+/// stepwise rule fell below the best fixed count or below no drafting on some.
+pub const default_draft_rows = 2;
+
+/// How a decode step chooses its draft count.
+pub const Policy = enum {
+    /// Always `Model.draft_rows` rows: one draft a step (with 2), from the MTP head, or copied from the text where
+    /// that makes more tokens a millisecond. The product build's only policy.
+    fixed,
+    /// Bench only: drafts one at a time while one more pays, by measured times and calibrated chances
+    /// (`state.Slot.draftStepwise`).
+    stepwise,
+    /// Bench only: the count from the fixed cost of a draft (`state.Slot.plan`).
+    old,
+};
 /// The copies a machine holds when its memory is small.
 const few_slots = 4;
 /// The most threadgroups sharing a KV head's keys in `attn_decode`.
@@ -676,10 +692,13 @@ pub const Model = struct {
     qos: bool = false,
     /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
-    /// MOTE_POLICY=old: the draft count from the fixed cost of a draft (`state.Slot.plan`), not from the measured
-    /// forward and draft times. MOTE_DRAFTLOG: a line per verified draft of the head (its place, its chance under the
-    /// head, the head's best chance, whether it came), for the calibration of those chances.
-    policy_old: bool = false,
+    /// How a decode step chooses its draft count (`Policy`). The product build always runs `.fixed`; the bench
+    /// build's MOTE_POLICY=stepwise or =old selects the others. MOTE_DRAFTLOG: a line per verified draft of the head
+    /// (its place, its chance under the head, the head's best chance, whether it came), for the calibration of those
+    /// chances.
+    policy: Policy = .fixed,
+    /// `.fixed`: the rows of a decode forward, its token and its drafts (`--draft-rows`): 2, one draft a step.
+    draft_rows: usize = default_draft_rows,
     /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
     draft_log: bool = false,
@@ -752,7 +771,7 @@ pub const Model = struct {
         md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("MOTE_SPIN") != null;
         if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("MOTE_POLICY")) |v| md.policy_old = std.mem.eql(u8, std.mem.span(v), "old");
+        if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (knob("MOTE_ROWS")) |v| {

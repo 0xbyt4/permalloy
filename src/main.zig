@@ -24,12 +24,14 @@ const tui = @import("tui.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--no-agent [--port N] [--slots N]]
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--no-agent [--port N] [--slots N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
+    \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
+    \\                       1: no drafting, as --no-mtp --no-copy
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
@@ -77,6 +79,7 @@ pub fn main(init: std.process.Init) !void {
     var slots: usize = state.max_slots;
     var warm_table = std.c.getenv("MOTE_NO_WARM") == null;
     var copy_drafts = std.c.getenv("MOTE_NO_COPY") == null;
+    var draft_rows: usize = model.default_draft_rows;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -103,13 +106,21 @@ pub fn main(init: std.process.Init) !void {
                 mmproj = args.items[i];
             } else if (std.mem.eql(u8, arg, "--ple")) {
                 ple = args.items[i];
+            } else if (std.mem.eql(u8, arg, "--draft-rows")) {
+                draft_rows = try std.fmt.parseInt(usize, args.items[i], 10);
+                if (draft_rows < 1 or draft_rows > 2) return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--slots")) {
                 slots = try std.fmt.parseInt(usize, args.items[i], 10);
                 if (slots < 1 or slots > state.max_slots) return out("{s}", .{usage});
             } else return out("{s}", .{usage});
         }
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts });
+    // One row a forward is no drafting: no MTP head (its pass would run in every forward for nothing), no copies.
+    if (draft_rows == 1) {
+        mtp = false;
+        copy_drafts = false;
+    }
+    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
 }
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
@@ -140,6 +151,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         .warm_table = opts.warm_table,
     });
     md.copy_drafts = opts.copy_drafts;
+    md.draft_rows = opts.draft_rows;
     try md.warm();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
@@ -175,8 +187,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     acceptor.?.join();
 }
 
-/// `serve`'s switches: the API's slots, the n-gram table's sweep, drafts copied from the text.
-const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool };
+/// `serve`'s switches: the API's slots, the n-gram table's sweep, drafts copied from the text, a decode forward's rows.
+const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool, draft_rows: usize };
 
 /// The API's connections: the server's once it has loaded, llama-server's 503 before.
 const Gate = struct {

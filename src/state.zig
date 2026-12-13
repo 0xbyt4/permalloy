@@ -163,22 +163,35 @@ pub const Slot = struct {
         const found = match.n;
         self.bucket = match.bucket;
         const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, md.ctx - st.ids.items.len);
-        const dyn = md.dev.dynamicCaching();
         const no_copy = !md.copy_drafts;
-        const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else if (md.policy_old) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else self.fastest(&self.comes, self.draftMs(), room);
-        const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else if (md.policy_old) plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found)) else self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
-        self.copying = by_copy.rate > by_head.rate;
-        var n = if (self.copying) by_copy.n else by_head.n;
-        // Every so often one more is made all the same: its chance is only known from trying.
+        var n: usize = 1;
         self.runs += 1;
-        if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
+        if (!model.bench or md.policy == .fixed) {
+            // The product's policy: a forward of `draft_rows` rows (2: the token and one draft) whenever there is
+            // room. The draft is copied from the text where a copy makes more tokens a millisecond than the head's
+            // draft (no pass of the head to pay for), else it is the head's. Without the head, a copy or none.
+            const limit = @min(room, md.draft_rows);
+            const by_head = if (!md.hp.mtp or limit < 2) Plan{ .n = 1, .rate = 1 } else self.fastest(&self.comes, self.draftMs(), limit);
+            const by_copy = if (no_copy or limit < 2) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(limit, 1 + found));
+            self.copying = by_copy.n > 1 and by_copy.rate > by_head.rate;
+            n = if (self.copying) by_copy.n else if (md.hp.mtp) limit else 1;
+        } else {
+            const dyn = md.dev.dynamicCaching();
+            const old = md.policy == .old;
+            const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else if (old) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else self.fastest(&self.comes, self.draftMs(), room);
+            const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else if (old) plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found)) else self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
+            self.copying = by_copy.rate > by_head.rate;
+            n = if (self.copying) by_copy.n else by_head.n;
+            // Every so often one more is made all the same: its chance is only known from trying.
+            if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
+        }
         const forced = md.forcedRows();
         if (forced != 0 and md.hp.mtp) {
             n = @max(1, @min(forced, room));
             self.copying = false;
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
-        const stepwise = md.hp.mtp and !md.policy_old and !self.copying and forced == 0;
+        const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
             for (1..n) |i| self.proposals[i - 1] = .one(ids[i]);
@@ -199,7 +212,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            if (!drawn) average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
+            average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -631,7 +644,8 @@ const RH = struct {
         slots: usize = 4,
         ctx: usize = 1 << 20,
         copy_drafts: bool = true,
-        policy_old: bool = false,
+        policy: model.Policy = .fixed,
+        draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
         speculative: bool = true,
         draft_log: bool = false,
@@ -710,10 +724,10 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy_old: bool = false, short: usize = 4 };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4 };
 
-    fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, deep: [model.slots]usize } {
-        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy_old = cfg.policy_old, .short = cfg.short };
+    fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize } {
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
         const want = expected(&s);
@@ -763,17 +777,22 @@ const RH = struct {
         const z = 3.09; // 0.999
         const a = 2.0 / (9.0 * d);
         const crit = d * std.math.pow(f64, 1 - a + z * @sqrt(a), 3);
-        return .{ .chi = chi, .crit = crit, .df = df, .stood = slot.came, .made = slot.made, .deep = deep };
+        return .{ .chi = chi, .crit = crit, .df = df, .stood = slot.came, .made = slot.made, .runs = slot.runs, .deep = deep };
     }
 };
 
 test "the real slot loop with speculative sampling keeps the sequences' distribution" {
     const configs = [_]RH.Config{
-        .{ .name = "T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true },
-        .{ .name = "T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false },
-        .{ .name = "T0.7 min_p0.1 slots4 nocopy short3", .temperature = 0.7, .top_k = 0, .top_p = 1, .min_p = 0.1, .slots = 4, .copy = false, .short = 3 },
-        .{ .name = "T0.9 spec=0 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .spec = false },
-        .{ .name = "T0.9 policy old slots4 nocopy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = false, .policy_old = true },
+        // The product's fixed policy: one draft a step, from the head or copied.
+        .{ .name = "fixed T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true },
+        .{ .name = "fixed T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false },
+        .{ .name = "fixed T0.7 min_p0.1 slots4 nocopy short3", .temperature = 0.7, .top_k = 0, .top_p = 1, .min_p = 0.1, .slots = 4, .copy = false, .short = 3 },
+        .{ .name = "fixed T0.9 spec=0 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .spec = false },
+        .{ .name = "fixed draft_rows1 T0.9 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .draft_rows = 1 },
+        // The bench build's other policies.
+        .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
+        .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
+        .{ .name = "old T0.9 slots4 nocopy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = false, .policy = .old },
     };
     const trials = 400_000;
     var failed = false;
@@ -781,13 +800,15 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         const r = try RH.run(cfg, trials, 1000 + i);
         std.debug.print("review harness [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; drafts made {d} came {d}; tokens read at row 0..5: {any}\n", .{ cfg.name, r.chi, r.df, r.crit, r.made, r.stood, r.deep });
         if (r.chi > r.crit) failed = true;
+        // The fixed policy runs exactly one draft a step (none with one row): a forward is always 2 rows here.
+        if (cfg.policy == .fixed) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
     }
     try std.testing.expect(!failed);
 }
 
 test "the real slot loop at temperature 0 gives the greedy tokens" {
-    for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
-        var fm = RH.Fake{ .slots = slots, .copy_drafts = copy };
+    for ([_]model.Policy{ .fixed, .stepwise, .old }) |policy| for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
+        var fm = RH.Fake{ .slots = slots, .copy_drafts = copy, .policy = policy };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
         slot.st.ids.clearRetainingCapacity();
@@ -803,6 +824,7 @@ test "the real slot loop at temperature 0 gives the greedy tokens" {
             try ctx.append(fm.gpa, t);
             last = t;
         }
-        std.debug.print("review greedy slots {d} copy {}: drafts made {d} came {d}\n", .{ slots, copy, slot.made, slot.came });
+        if (policy == .fixed) try std.testing.expectEqual(slot.runs, slot.made);
+        std.debug.print("review greedy {s} slots {d} copy {}: drafts made {d} came {d}\n", .{ @tagName(policy), slots, copy, slot.made, slot.came });
     };
 }
