@@ -18,6 +18,13 @@ extern "IOKit" fn IORegistryEntryCreateCFProperty(entry: u32, key: Id, allocator
 extern "IOKit" fn IOObjectRelease(obj: u32) c_int;
 
 /// `[target sel:args...]` returning `R`. The selector is looked up once: a forward sends thousands.
+/// Now on the clock of a command buffer's `GPUStartTime` (mach_absolute_time, in seconds).
+pub fn hostSeconds() f64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts);
+    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
+}
+
 pub fn msg(comptime R: type, target: Id, comptime sel: [:0]const u8, args: anytype) R {
     // A type per selector: it captures `sel`, so Zig does not share it between them.
     const S = struct {
@@ -360,6 +367,22 @@ pub const Commands = struct {
             std.debug.print("command buffer: {s}\n", .{utf8(msg(Id, msg(Id, self.cb, "error", .{}), "localizedDescription", .{}))});
             return error.GpuCommandFailed;
         }
+    }
+
+    /// MOTE_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
+    pub fn spin(self: Commands) !void {
+        while (msg(usize, self.cb, "status", .{}) < 4) std.atomic.spinLoopHint();
+        if (msg(usize, self.cb, "status", .{}) != 4) return self.wait();
+    }
+
+    /// When the driver took the buffer and when the GPU ran it, valid after `wait`: host seconds on `hostSeconds`'s
+    /// clock.
+    pub fn times(self: Commands) struct { kernel_start: f64, gpu_start: f64, gpu_end: f64 } {
+        return .{
+            .kernel_start = msg(f64, self.cb, "kernelStartTime", .{}),
+            .gpu_start = msg(f64, self.cb, "GPUStartTime", .{}),
+            .gpu_end = msg(f64, self.cb, "GPUEndTime", .{}),
+        };
     }
 
     /// Seconds the GPU spent on this command buffer, valid after `wait`.

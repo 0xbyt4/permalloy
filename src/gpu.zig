@@ -13,3 +13,4 @@ pub const Pipeline = backend.Pipeline;
 pub const Commands = backend.Commands;
 pub const Pool = backend.Pool;
 pub const release = backend.release;
+pub const hostSeconds = backend.hostSeconds;

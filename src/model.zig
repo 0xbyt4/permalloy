@@ -107,6 +107,16 @@ pub const Clock = struct {
     made: u64 = 0,
     came: u64 = 0,
     short_drafts: u64 = 0,
+    /// Where a forward's wait goes, by kind: from the first buffer's commit to the GPU starting it (`sched`), the
+    /// driver's part of that (kernelStartTime to GPUStartTime, `driver`), the GPU idle between the two buffers
+    /// (`between`), and from the GPU's end to this thread running again (`wake`). Forwards whose wait beat their
+    /// GPU time by over 1 ms, and the most it did.
+    sched_ns: [3]u64 = @splat(0),
+    driver_ns: [3]u64 = @splat(0),
+    between_ns: [3]u64 = @splat(0),
+    wake_ns: [3]u64 = @splat(0),
+    slow: [3]u64 = @splat(0),
+    worst_ns: [3]u64 = @splat(0),
     /// Decode forwards by their rows (index: rows - 1): how many, their GPU time and their wait.
     by_rows: [slots]u64 = @splat(0),
     by_rows_gpu_ns: [slots]u64 = @splat(0),
@@ -121,6 +131,12 @@ pub const Clock = struct {
     }
 };
 pub var clock: Clock = .{};
+
+/// The QoS class a thread asks for with MOTE_QOS=ui (sys/qos.h), once per thread.
+const qos_user_interactive: c_uint = 0x21;
+threadlocal var qos_set = false;
+extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
+extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, relative: *c_int) c_int;
 
 /// The first special token's id (<|endoftext|>): the specials and the padding rows after it are few.
 const special_from = 248044;
@@ -645,6 +661,12 @@ pub const Model = struct {
     /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
     /// projection is most of a draft's time. MOTE_DRAFT_SHORT=<n> sets it, 0 turns it off.
     draft_below: usize = 0,
+    /// MOTE_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
+    qos: bool = false,
+    /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
+    spin: bool = false,
+    /// MOTE_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
+    reference_steps: ?[]const Step = null,
     /// MOTE_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
     /// and the head's drafts (empty: the slot's own plan).
     force_rows: [8]u8 = @splat(0),
@@ -706,6 +728,8 @@ pub const Model = struct {
             if (std.c.getenv("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
             if (md.draft_below >= special_from) md.draft_below = 0;
         }
+        md.qos = if (std.c.getenv("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
+        md.spin = std.c.getenv("MOTE_SPIN") != null;
         if (std.c.getenv("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
@@ -1485,6 +1509,7 @@ pub const Model = struct {
     pub fn timingReport(md: *Model) void {
         if (!clock.on) return;
         const t = &clock;
+        md.reference() catch {};
         const names = [_][]const u8{ "decode", "prefill", "mtp-head" };
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
@@ -1492,6 +1517,9 @@ pub const Model = struct {
             std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each\n", .{
                 name, n, per(t.rows[k], n), ms(t.prep_ns[k], n), ms(t.ngrams_ns[k], n), ms(t.embd_ns[k], n), ms(t.encode_ns[k], n),
                 ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n),
+            });
+            std.debug.print("timing {s} gaps: ms each: sched {d:.3} (driver {d:.3}) between {d:.3} wake {d:.3}; {d} forwards waited over 1 ms past their GPU time, the most {d:.3} ms\n", .{
+                name, ms(t.sched_ns[k], n), ms(t.driver_ns[k], n), ms(t.between_ns[k], n), ms(t.wake_ns[k], n), t.slow[k], ms(t.worst_ns[k], 1),
             });
         }
         for (t.by_rows, 0..) |n, i| {
@@ -1781,7 +1809,12 @@ pub const Model = struct {
 
         const pool = metal.Pool.open();
         defer pool.close();
+        if (md.qos and !qos_set) {
+            qos_set = true;
+            _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
+        }
         const t0 = os.nowNs();
+        var commit_first: f64 = 0;
         var dispatched: u64 = 0;
         var cmds = md.dev.concurrent();
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
@@ -1790,6 +1823,7 @@ pub const Model = struct {
         for (steps, 0..) |step, i| {
             // A draft's few dispatches go in one command buffer: a second one only adds its commit and wait.
             if (i == early_steps and md.profile == null and !which.drafting()) {
+                commit_first = metal.hostSeconds();
                 cmds.commit();
                 first = cmds;
                 cmds = md.dev.concurrent();
@@ -1824,10 +1858,20 @@ pub const Model = struct {
         const out_rows: usize = if (which == .chunk or which == .chunk_small) @intFromBool(logits) else n;
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
+        const commit_last = metal.hostSeconds();
         cmds.commit();
         const t_commit = os.nowNs();
-        if (first) |f| try f.wait();
-        try cmds.wait();
+        // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
+        // machine (MOTE_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
+        // wait sleeps unless MOTE_SPIN: polling saves it 0.03 ms of 15.
+        if (md.spin or which.drafting()) {
+            if (first) |f| try f.spin();
+            try cmds.spin();
+        } else {
+            if (first) |f| try f.wait();
+            try cmds.wait();
+        }
+        const woke = metal.hostSeconds();
         if (clock.on) {
             const k = Clock.kind(which);
             const t_end = os.nowNs();
@@ -1841,6 +1885,20 @@ pub const Model = struct {
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
+            const last = cmds.times();
+            const head = if (first) |f| f.times() else last;
+            const ns = struct {
+                fn of(sec: f64) u64 {
+                    return if (sec > 0) @intFromFloat(sec * 1e9) else 0;
+                }
+            }.of;
+            clock.sched_ns[k] += ns(head.gpu_start - (if (first != null) commit_first else commit_last));
+            clock.driver_ns[k] += ns(head.gpu_start - head.kernel_start);
+            if (first != null) clock.between_ns[k] += ns(last.gpu_start - head.gpu_end);
+            clock.wake_ns[k] += ns(woke - last.gpu_end);
+            const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
+            if (extra > 1_000_000) clock.slow[k] += 1;
+            clock.worst_ns[k] = @max(clock.worst_ns[k], extra);
             if (k == 0 and n <= slots) {
                 clock.by_rows[n - 1] += 1;
                 clock.by_rows_gpu_ns[n - 1] += @intFromFloat(gpu * 1e9);
@@ -1848,6 +1906,38 @@ pub const Model = struct {
             }
         }
         md.forwards[@intFromEnum(which)] += 1;
+    }
+
+    /// MOTE_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read
+    /// once, memory bound, as a decode forward is), five times, its GPU time each and the median, and this thread's
+    /// QoS class. A slow period (clocks, heat, another GPU client) shows here, apart from any change to the code.
+    fn reference(md: *Model) !void {
+        const steps = md.reference_steps orelse blk: {
+            var b = Builder{ .md = md, .m = 1, .slots = 1, .ctl = md.ctl };
+            try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), md.scratch.x, md.scratch.logits, .{});
+            md.reference_steps = try b.steps.toOwnedSlice(md.gpa);
+            break :blk md.reference_steps.?;
+        };
+        const pool = metal.Pool.open();
+        defer pool.close();
+        var times: [5]f64 = undefined;
+        for (&times) |*t| {
+            var cmds = md.dev.concurrent();
+            for (steps) |step| {
+                cmds.setPipeline(step.launch.pipeline);
+                for (step.binds) |bind| cmds.setBuffer(bind.src.fixed, bind.off, bind.index);
+                cmds.dispatch(step.launch.groups, step.launch.group);
+            }
+            cmds.commit();
+            try cmds.wait();
+            t.* = cmds.gpuSeconds() * 1e3;
+        }
+        var sorted = times;
+        std.mem.sort(f64, &sorted, {}, std.sort.asc(f64));
+        var qos: c_uint = 0;
+        var rel: c_int = 0;
+        _ = pthread_get_qos_class_np(std.c.pthread_self(), &qos, &rel);
+        std.debug.print("timing reference: output projection, 1 row, ms: {d:.3} {d:.3} {d:.3} {d:.3} {d:.3} median {d:.3}; thread qos 0x{x}\n", .{ times[0], times[1], times[2], times[3], times[4], sorted[2], qos });
     }
 
     /// MOTE_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
