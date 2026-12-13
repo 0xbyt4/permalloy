@@ -180,6 +180,10 @@ const Gate = struct {
 
     fn handle(gate: *Gate, conn: *http.Conn) void {
         if (gate.server.load(.acquire)) |server| return server.handle(conn);
+        // The request is read first: a socket closed with bytes unread is reset, and the client loses the answer.
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        _ = conn.read(arena.allocator()) catch return;
         conn.respond(503, "application/json", "{\"error\":{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\"}}");
     }
 };
