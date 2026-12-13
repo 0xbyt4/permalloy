@@ -635,37 +635,11 @@ pub const Run = struct {
         std.debug.print("pq {d} {e} {e} {e} {d}\n", .{ @intFromBool(r.slot.copying), px, q.of(draft), overlap, @intFromBool(token == draft) });
     }
 
-    /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` tokens the slot holds, prompt
-    /// included, as llama-server feeds its sampler the prompt) to `logits` in place. The changes, or null if none.
+    /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` text tokens the slot holds, prompt
+    /// included, as llama-server feeds its sampler the prompt's text) to `logits` in place. The changes, or null if
+    /// none.
     fn adjust(r: *Run, logits: []f32) !?[]const Change {
-        const p = r.penalty;
-        const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
-        if (r.bias.len == 0 and !penalised) return null;
-        const a = r.a.?;
-        var changes: std.ArrayList(Change) = .empty;
-        if (penalised) {
-            const ids = r.slot.st.ids.items;
-            const window = try a.dupe(u32, ids[ids.len - @min(ids.len, p.last_n) ..]);
-            std.mem.sortUnstable(u32, window, {}, std.sort.asc(u32));
-            var i: usize = 0;
-            while (i < window.len) {
-                var j = i + 1;
-                while (j < window.len and window[j] == window[i]) j += 1;
-                const id = window[i];
-                const old = logits[id];
-                var v = if (old <= 0) old * p.repeat else old / p.repeat;
-                v -= @as(f32, @floatFromInt(j - i)) * p.frequency + p.presence;
-                try changes.append(a, .{ .old = old, .new = v });
-                logits[id] = v;
-                i = j;
-            }
-        }
-        for (r.bias) |b| {
-            const old = logits[b.id];
-            logits[b.id] = old + b.by;
-            try changes.append(a, .{ .old = old, .new = logits[b.id] });
-        }
-        return changes.items;
+        return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias);
     }
 
     /// A line to stderr: what ran, and how fast.
@@ -689,6 +663,44 @@ pub const Bias = sample.Bias;
 pub const Penalty = sample.Penalty;
 
 const Change = struct { old: f32, new: f32 };
+
+/// `Run.adjust` on the next token's `logits` after `ids`, a slot's tokens with any pictures' ids among them: the
+/// penalties over the last `p.last_n` text tokens (a picture's ids are no token and index no logit), then `bias`.
+/// `a` holds the changes; null when nothing changes.
+fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias) !?[]const Change {
+    const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+    if (bias.len == 0 and !penalised) return null;
+    const a = a_.?;
+    var changes: std.ArrayList(Change) = .empty;
+    if (penalised) {
+        const tail = ids[sample.textTail(ids, p.last_n).at..];
+        const window = try a.alloc(u32, tail.len);
+        var n: usize = 0;
+        for (tail) |id| if (!model.isImage(id)) {
+            window[n] = id;
+            n += 1;
+        };
+        std.mem.sortUnstable(u32, window[0..n], {}, std.sort.asc(u32));
+        var i: usize = 0;
+        while (i < n) {
+            var j = i + 1;
+            while (j < n and window[j] == window[i]) j += 1;
+            const id = window[i];
+            const old = logits[id];
+            var v = if (old <= 0) old * p.repeat else old / p.repeat;
+            v -= @as(f32, @floatFromInt(j - i)) * p.frequency + p.presence;
+            try changes.append(a, .{ .old = old, .new = v });
+            logits[id] = v;
+            i = j;
+        }
+    }
+    for (bias) |b| {
+        const old = logits[b.id];
+        logits[b.id] = old + b.by;
+        try changes.append(a, .{ .old = old, .new = logits[b.id] });
+    }
+    return changes.items;
+}
 
 /// The share of a row's mass that `changes` add (negative: take off), for a row whose log-sum-exp was `lse`.
 fn rescaled(changes: []const Change, lse: f32) f64 {
@@ -1084,4 +1096,41 @@ test "a request's kept picture at a later pad is not evicted for a new picture a
     try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 2, &tower, &slots);
     try std.testing.expectEqual(@as(usize, 1), tower.runs);
     try std.testing.expectEqual(@as(usize, 1), slots.ids.items.len);
+}
+
+test "the penalties of a prompt with pictures read its text tokens alone, as the same prompt without them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pic: u32 = 1 << 31 | 12345;
+    const other: u32 = 1 << 31 | 777;
+    const p = Penalty{ .last_n = 6, .repeat = 1.3, .frequency = 0.5, .presence = 1.5 };
+    const bias = [_]Bias{ .{ .id = 3, .by = -2 }, .{ .id = 9, .by = -std.math.inf(f32) } };
+    // Text, a picture's rows, text, another picture's rows at the very end (a prompt that ends on a picture). The
+    // last 6 text tokens reach back past both pictures.
+    const with = [_]u32{ 1, 2, 2, 5, pic, pic, pic, pic, 3, 4, 4, other, other, other };
+    const without = [_]u32{ 1, 2, 2, 5, 3, 4, 4 };
+    for ([_]Penalty{ p, .{ .last_n = 64, .presence = 1.5 }, .{ .last_n = 1, .repeat = 1.1 } }) |pen| {
+        var l1: [16]f32 = undefined;
+        for (&l1, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) - 6;
+        var l2 = l1;
+        const c1 = (try adjustLogits(a, &l1, &with, pen, &bias)).?;
+        const c2 = (try adjustLogits(a, &l2, &without, pen, &bias)).?;
+        try std.testing.expectEqualSlices(f32, &l2, &l1);
+        try std.testing.expectEqual(c2.len, c1.len);
+        for (c1, c2) |x, y| try std.testing.expect(std.meta.eql(x, y));
+    }
+    // The window of the first: 2, 2, 5, 3, 4, 4. Token 1 is older than it; 4 twice.
+    var l: [16]f32 = @splat(2);
+    _ = try adjustLogits(a, &l, &with, p, &.{});
+    try std.testing.expectEqual(@as(f32, 2), l[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 2 * 0.5 - 1.5), l[4], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 0.5 - 1.5), l[5], 1e-6);
+    // Only pictures in reach: nothing to penalise, the bias still applies.
+    var lp: [16]f32 = @splat(0);
+    const only = (try adjustLogits(a, &lp, &[_]u32{ pic, pic, pic }, p, &bias)).?;
+    try std.testing.expectEqual(@as(usize, 2), only.len);
+    try std.testing.expectEqual(@as(f32, -2), lp[3]);
+    // No penalty and no bias: nothing to do.
+    try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}) == null);
 }

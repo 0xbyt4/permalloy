@@ -1,6 +1,7 @@
 //! Sampling, on the CPU over the best candidates of the GPU's logits: temperature, top-k, top-p, min-p, seed.
 const std = @import("std");
 const Cand = @import("model.zig").Cand;
+const isImage = @import("model.zig").isImage;
 
 /// Candidates read back per token: the widest top-k there is.
 pub const max_cands = 64;
@@ -117,11 +118,12 @@ pub const Sampler = struct {
             @memcpy(buf[0..raw.len], raw);
             return buf[0..raw.len];
         }
+        const window = if (penalised) history.window(p.last_n) else History{};
         var n: usize = 0;
         for (raw) |c| {
             var v = c.logit;
             if (penalised) {
-                const seen = history.count(c.id, p.last_n);
+                const seen = window.count(c.id);
                 if (seen > 0) {
                     v = if (v <= 0) v * p.repeat else v / p.repeat;
                     v -= @as(f32, @floatFromInt(seen)) * p.frequency + p.presence;
@@ -234,14 +236,27 @@ pub const History = struct {
     a: []const u32 = &.{},
     b: []const u32 = &.{},
 
-    /// How often `id` is among the last `last_n`.
-    fn count(h: History, id: u32, last_n: usize) usize {
-        const from_b = h.b[h.b.len - @min(h.b.len, last_n) ..];
-        const rest = last_n - from_b.len;
-        const from_a = h.a[h.a.len - @min(h.a.len, rest) ..];
-        return std.mem.count(u32, from_a, &.{id}) + std.mem.count(u32, from_b, &.{id});
+    /// The part of it that holds its last `last_n` text tokens (`textTail`): picture ids take no part.
+    fn window(h: History, last_n: usize) History {
+        const b = textTail(h.b, last_n);
+        return .{ .a = h.a[textTail(h.a, last_n - b.n).at..], .b = h.b[b.at..] };
+    }
+
+    /// How often `id`, a token, is in it: a picture id never equals one.
+    fn count(h: History, id: u32) usize {
+        return std.mem.count(u32, h.a, &.{id}) + std.mem.count(u32, h.b, &.{id});
     }
 };
+
+/// Where the last `last_n` text tokens of `ids` begin, and how many there are (fewer if `ids` holds fewer). A
+/// picture's ids (bit 31) are no token: the penalties' window is of text tokens alone, as llama-server's sampler is
+/// fed the prompt's text tokens and not its pictures. Its ids index no logit row.
+pub fn textTail(ids: []const u32, last_n: usize) struct { at: usize, n: usize } {
+    var at = ids.len;
+    var n: usize = 0;
+    while (at > 0 and n < last_n) : (at -= 1) n += @intFromBool(!isImage(ids[at - 1]));
+    return .{ .at = at, .n = n };
+}
 
 /// The distribution a draft was drawn from: the tokens it could have been and their chances.
 pub const Proposal = struct {
@@ -525,4 +540,37 @@ test "the head's candidates take the request's bans and penalties before a draft
     var none: Proposal = .{};
     s.proposeFor(&head, .{}, &none);
     try std.testing.expectEqual(@as(usize, 0), none.n);
+}
+
+test "the head's penalties read the text tokens alone, past any picture, as p's do" {
+    const head = testRow(1, true);
+    var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(43) };
+    s.penalty = .{ .last_n = 3, .repeat = 1.2, .frequency = 0.5, .presence = 1.5 };
+    const pic: u32 = 1 << 31 | 99;
+    const t = [_]u32{ head[1].id, head[2].id, head[3].id, head[4].id };
+    // The history with a picture's rows between and after its text, and the same without them: the same q. The
+    // last 3 text tokens are t[1], t[2] (from `a`, past the rows) and t[3] (`b`); t[0] is older.
+    var with: Proposal = .{};
+    s.proposeFor(&head, .{ .a = &.{ t[0], t[1], pic, pic, t[2], pic, pic, pic }, .b = &.{t[3]} }, &with);
+    var without: Proposal = .{};
+    s.proposeFor(&head, .{ .a = &.{ t[0], t[1], t[2] }, .b = &.{t[3]} }, &without);
+    try std.testing.expectEqual(without.n, with.n);
+    try std.testing.expectEqualSlices(u32, without.ids[0..without.n], with.ids[0..with.n]);
+    try std.testing.expectEqualSlices(f32, without.p[0..without.n], with.p[0..with.n]);
+    // t[0] is out of the window, t[1] in it.
+    var plain: Proposal = .{};
+    var none = s;
+    none.penalty = .{};
+    none.proposeFor(&head, .{}, &plain);
+    try std.testing.expect(with.of(t[1]) < plain.of(t[1]) * 0.5);
+    try std.testing.expect(with.of(t[0]) > plain.of(t[0]));
+    // The window's own walk: 2 and 3 text tokens back, past the rows.
+    const ids = [_]u32{ 5, 6, pic, pic, 7, pic };
+    try std.testing.expectEqual(@as(usize, 1), textTail(&ids, 2).at);
+    try std.testing.expectEqual(@as(usize, 2), textTail(&ids, 2).n);
+    try std.testing.expectEqual(@as(usize, 0), textTail(&ids, 3).at);
+    try std.testing.expectEqual(@as(usize, 3), textTail(&ids, 3).n);
+    try std.testing.expectEqual(@as(usize, 0), textTail(&ids, 9).at);
+    try std.testing.expectEqual(@as(usize, 3), textTail(&ids, 9).n);
+    try std.testing.expectEqual(@as(usize, 6), textTail(&ids, 0).at);
 }
