@@ -16,6 +16,35 @@ const Value = std.json.Value;
 const max_top_logprobs = 20;
 /// Images whose rows stay at hand: one more drops the one unused longest.
 const images_kept = 32;
+/// The 400s of a request with images, the same on both endpoints.
+const no_tower = "images need the model's vision tower: start mote with --mmproj";
+const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
+
+/// `GET /health` once the model has loaded: `images` is whether requests may hold pictures (a vision tower loaded).
+fn health(images: bool) []const u8 {
+    return if (images) "{\"status\":\"ok\",\"images\":true}" else "{\"status\":\"ok\",\"images\":false}";
+}
+
+/// A `/completion` request's pictures, or why they are refused.
+const Pictures = union(enum) { ok: []const Value, bad: []const u8 };
+
+/// The pictures of the `/completion` request `root`: its `multimodal_data`, a list of base64 `data:` URLs, one an
+/// `<|image_pad|>` id of the prompt `ids`, in prompt order. No field, null or an empty list: none, and the prompt
+/// is ids alone (a pad id in it stays a token, as before the field). `tower`: the server has a vision tower;
+/// `image_pad` is the pad's id then.
+fn picturesOf(a: std.mem.Allocator, root: Value, tower: bool, image_pad: u32, ids: []const u32) !Pictures {
+    const list: []const Value = switch (field(root, "multimodal_data") orelse .null) {
+        .null => &.{},
+        .array => |many| many.items,
+        else => return .{ .bad = "`multimodal_data` must be a list of base64 `data:` URLs" },
+    };
+    if (list.len == 0) return .{ .ok = &.{} };
+    if (!tower) return .{ .bad = no_tower };
+    var pads: usize = 0;
+    for (ids) |id| pads += @intFromBool(id == image_pad);
+    if (pads != list.len) return .{ .bad = try std.fmt.allocPrint(a, "`multimodal_data` holds {d} images and the prompt {d} `<|image_pad|>` tokens: one image a pad, in prompt order", .{ list.len, pads }) };
+    return .{ .ok = list };
+}
 
 pub const Server = struct {
     tok: *const Tokenizer,
@@ -44,7 +73,7 @@ pub const Server = struct {
             else => fail(conn, a, 400, null, "malformed request"),
         };
         const get = std.mem.eql(u8, req.method, "GET");
-        if (get and std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", "{\"status\":\"ok\"}");
+        if (get and std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", health(self.tower != null));
         if (get and std.mem.eql(u8, req.path, "/v1/models")) {
             var body: std.ArrayList(u8) = .empty;
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
@@ -109,8 +138,8 @@ pub const Server = struct {
         self.requests += 1;
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return switch (e) {
             error.OutOfMemory, error.GpuCommandFailed => e,
-            error.NoVisionTower => fail(conn, a, 400, null, "images need the model's vision tower: start mote with --mmproj"),
-            else => fail(conn, a, 400, null, "an image must be a base64 `data:` URL of a picture ImageIO reads"),
+            error.NoVisionTower => fail(conn, a, 400, null, no_tower),
+            else => fail(conn, a, 400, null, bad_image),
         };
         if (ids.items.len >= self.md.ctx) {
             const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
@@ -176,6 +205,10 @@ pub const Server = struct {
         if (field(root, "json_schema") != null or nonEmpty(field(root, "grammar"))) return fail(conn, a, 400, null, "`json_schema` and `grammar` are not supported");
         if (nonEmpty(field(root, "stop"))) return fail(conn, a, 400, null, "`stop` words are not supported");
         if ((number(field(root, "n_probs")) orelse 0) > 0) return fail(conn, a, 400, null, "`n_probs` is not supported");
+        const pictures = switch (try picturesOf(a, root, self.tower != null, self.md.image_pad, ids)) {
+            .ok => |list| list,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         const stream = boolean(field(root, "stream")) orelse false;
         const n_predict = number(field(root, "n_predict")) orelse -1;
         const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else @intFromFloat(n_predict);
@@ -226,12 +259,24 @@ pub const Server = struct {
         defer self.lock.unlock();
         if (conn.gone()) return;
         self.requests += 1;
-        if (ids.len >= self.md.ctx) {
-            const text = try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ ids.len, self.md.ctx });
+        // Each picture's `<|image_pad|>` becomes its rows, as in /v1/chat/completions: the prompt's length, cached
+        // part and `tokens_evaluated` count them.
+        var prompt: []const u32 = ids;
+        if (pictures.len > 0) {
+            var seen: std.ArrayList(u32) = .fromOwnedSlice(ids);
+            self.see(a, &seen, pictures) catch |e| return switch (e) {
+                error.OutOfMemory, error.GpuCommandFailed => e,
+                error.NoVisionTower => fail(conn, a, 400, null, no_tower),
+                else => fail(conn, a, 400, null, bad_image),
+            };
+            prompt = seen.items;
+        }
+        if (prompt.len >= self.md.ctx) {
+            const text = try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ prompt.len, self.md.ctx });
             return fail(conn, a, 400, "exceed_context_size_error", text);
         }
         if (stream) conn.sseStart();
-        var run = try self.start(ids, .{
+        var run = try self.start(prompt, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
             .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
@@ -272,7 +317,7 @@ pub const Server = struct {
         const predicted = run.made + @intFromBool(run.stop_token != null);
         const predicted_ms = os.msSince(run.clock);
         try buf.print(a, "],\"content\":\"\",\"stop\":true,\"stop_type\":\"{s}\",\"tokens_evaluated\":{d},\"timings\":{{\"cache_n\":{d},\"prompt_n\":{d},\"prompt_ms\":{d:.3},\"prompt_per_second\":{d:.3},\"predicted_n\":{d},\"predicted_ms\":{d:.3},\"predicted_per_second\":{d:.3}", .{
-            if (run.stop_token != null) "eos" else "limit", ids.len,                   run.cached,
+            if (run.stop_token != null) "eos" else "limit", prompt.len,                run.cached,
             run.prompt - run.cached,                       run.prompt_ms,               run.prefill_rate,
             predicted,                                     predicted_ms,                @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
         });
@@ -698,4 +743,58 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     if (code) |c| http.jsonString(a, &body, c) catch return else body.appendSlice(a, "null") catch return;
     body.appendSlice(a, "}}") catch return;
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
+}
+
+fn testPictures(a: std.mem.Allocator, body: []const u8, tower: bool, ids: []const u32) !Pictures {
+    return picturesOf(a, try std.json.parseFromSliceLeaky(Value, a, body, .{}), tower, 7, ids);
+}
+
+test "/completion takes no pictures without `multimodal_data`, null or an empty list, a pad id staying a token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "{\"prompt\":[1,7,2]}", "{\"multimodal_data\":null}", "{\"multimodal_data\":[]}" }) |body| {
+        for ([_]bool{ false, true }) |tower| {
+            const got = try testPictures(a, body, tower, &.{ 1, 7, 2 });
+            try std.testing.expectEqual(@as(usize, 0), got.ok.len);
+        }
+    }
+}
+
+test "/completion takes one picture a `<|image_pad|>` of the prompt, in order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const got = try testPictures(a, "{\"multimodal_data\":[\"data:image/png;base64,AA==\",\"data:image/png;base64,AQ==\"]}", true, &.{ 1, 7, 2, 7 });
+    try std.testing.expectEqual(@as(usize, 2), got.ok.len);
+    try std.testing.expectEqualStrings("data:image/png;base64,AQ==", string(got.ok[1]).?);
+}
+
+test "/completion refuses pictures that are not a list, without a tower, or not one a pad" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = "{\"multimodal_data\":[\"data:image/png;base64,AA==\"]}";
+    try std.testing.expectEqualStrings("`multimodal_data` must be a list of base64 `data:` URLs", (try testPictures(a, "{\"multimodal_data\":\"data:image/png;base64,AA==\"}", true, &.{7})).bad);
+    try std.testing.expectEqualStrings(no_tower, (try testPictures(a, one, false, &.{7})).bad);
+    try std.testing.expectEqualStrings(
+        "`multimodal_data` holds 1 images and the prompt 2 `<|image_pad|>` tokens: one image a pad, in prompt order",
+        (try testPictures(a, one, true, &.{ 7, 1, 7 })).bad,
+    );
+    try std.testing.expectEqualStrings(
+        "`multimodal_data` holds 1 images and the prompt 0 `<|image_pad|>` tokens: one image a pad, in prompt order",
+        (try testPictures(a, one, true, &.{ 1, 2 })).bad,
+    );
+}
+
+test "/health says whether requests may hold pictures, and keeps its status" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |images| {
+        const got = try std.json.parseFromSliceLeaky(Value, a, health(images), .{});
+        try std.testing.expectEqualStrings("ok", string(field(got, "status")).?);
+        try std.testing.expectEqual(images, boolean(field(got, "images")).?);
+        try std.testing.expectEqual(@as(usize, 2), got.object.count());
+    }
 }

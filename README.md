@@ -71,7 +71,8 @@ The border of the input box shows the pack, the tokens used of the context, the 
 |---|---|
 | `POST /v1/chat/completions` | streaming or not, tools, `reasoning_effort`, `logprobs`, `stop`, `seed`, images as base64 data URLs |
 | `GET /v1/models` | the loaded model |
-| `GET /health` | |
+| `POST /completion` | llama-server's token-id form; images as base64 data URLs in `multimodal_data`, one for each `<\|image_pad\|>` id of `prompt`, in order |
+| `GET /health` | `images`: true when a vision tower is loaded |
 
 One reply is generated at a time; other requests wait their turn.
 
