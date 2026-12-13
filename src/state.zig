@@ -15,6 +15,9 @@ const gpa = std.heap.page_allocator;
 
 /// How far before a prompt's end its second mark goes: room for a closing question.
 const tail = 256;
+/// Tokens of a reply between two of its marks, of which a slot keeps the last two: a follow-up that drops or changes
+/// the reply's last tokens picks up from the nearest rather than reading the whole reply again.
+const reply_interval = 1024;
 /// What a draft costs, in forwards of one token: its pass of the MTP head and its row of the forward.
 const draft_cost = 0.4;
 /// What a draft copied from the text costs where there are matrix units: only its row of the forward. The other
@@ -32,6 +35,8 @@ const Mark = struct {
     /// Tokens the state had seen.
     pos: usize,
     periodic: bool,
+    /// Made while a reply was decoded (`reply_interval`).
+    reply: bool = false,
     state: model.Recurrent,
 };
 
@@ -41,6 +46,8 @@ pub const Slot = struct {
     marks: std.ArrayList(Mark) = .empty,
     /// When a request last ran here.
     used: u64 = 0,
+    /// Where the reply's last mark went, or its prompt ended.
+    reply_mark: usize = 0,
     /// Decoding: the tokens the MTP head drafted behind the last one taken, which the last forward ran too, and how
     /// many of them have come since. Row `row` of that forward holds the next token's logits.
     drafts: [model.slots - 1]u32 = undefined,
@@ -61,7 +68,10 @@ pub const Slot = struct {
     /// all, the last forward's logits (its last row's) the first new token's.
     pub fn prefill(self: *Slot, md: *model.Model, prompt: []const u32, interval: usize) !bool {
         const at = self.st.ids.items.len;
-        if (at == prompt.len) return false;
+        if (at == prompt.len) {
+            self.reply_mark = at;
+            return false;
+        }
         self.drafted = 0;
         self.row = 0;
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `tail`
@@ -90,6 +100,7 @@ pub const Slot = struct {
     /// then comes as drafted has been run, the state after it in the slot after.
     pub fn next(self: *Slot, md: *model.Model, token: u32) !void {
         const st = &self.st;
+        if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
         if (self.row < self.drafted) {
             const came = self.drafts[self.row] == token;
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
@@ -195,6 +206,25 @@ pub const Slot = struct {
         try self.marks.append(gpa, m);
     }
 
+    /// Keeps the recurrent state after the tokens the slot holds, a reply's: the oldest of two such marks gives its
+    /// memory to this one.
+    fn markReply(self: *Slot, md: *model.Model) !void {
+        const pos = self.st.ids.items.len;
+        var replies: usize = 0;
+        for (self.marks.items) |m| replies += @intFromBool(m.reply);
+        const reused = if (replies >= 2) for (self.marks.items, 0..) |m, i| {
+            if (m.reply) break self.marks.orderedRemove(i).state;
+        } else null else null;
+        // Periodic: the prompt-end marks' reuse in `mark` leaves it be.
+        const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = reused orelse .{
+            .gdn = try md.dev.buffer(md.hp.gdnState()),
+            .hist = try md.dev.buffer(md.hp.histBytes()),
+        } };
+        md.copyRecurrent(m.state, self.st.recurrent(md, self.st.cur));
+        try self.marks.append(gpa, m);
+        self.reply_mark = pos;
+    }
+
     /// Cuts the slot back to its last state at or before `keep` tokens, unless it holds no more than that.
     fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
         while (self.marks.items.len > 0 and self.marks.getLast().pos > keep) {
@@ -208,9 +238,13 @@ pub const Slot = struct {
     }
 };
 
+pub const max_slots = 4;
+
 pub const Cache = struct {
     md: *model.Model,
-    slots: [4]?Slot = @splat(null),
+    slots: [max_slots]?Slot = @splat(null),
+    /// The slots in use, the first `count` (`--slots`).
+    count: usize = max_slots,
     clock: u64 = 0,
     /// Tokens between periodic marks: 8,192, more where the context would take over 16 of them.
     interval: usize,
@@ -240,7 +274,7 @@ pub const Cache = struct {
         var shared: [4]usize = undefined;
         var best: usize = 0;
         var oldest: usize = 0;
-        for (&self.slots, 0..) |*s, i| {
+        for (self.slots[0..self.count], 0..) |*s, i| {
             shared[i] = if (s.*) |x| std.mem.indexOfDiff(u32, x.st.ids.items, prompt) orelse prompt.len else 0;
             if (shared[i] > shared[best]) best = i;
             if ((if (s.*) |x| x.used else 0) < (if (self.slots[oldest]) |x| x.used else 0)) oldest = i;
