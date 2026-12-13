@@ -324,16 +324,10 @@ fn decode(bytes: []const u8) !Pixels {
     defer CFRelease(data);
     const source = CGImageSourceCreateWithData(data, null) orelse return error.UnreadableImage;
     defer CFRelease(source);
-    // The size the file declares, from its header, before ImageIO makes an image of it or anything is allocated.
-    const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
-    defer CFRelease(props);
-    try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
-    const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
+    const image = try firstImage(source);
     defer CFRelease(image);
-    const w = CGImageGetWidth(image);
-    const h = CGImageGetHeight(image);
     // The image's own size too: it sets the bitmap's.
-    try checkSize(w, h);
+    const w, const h = try imageSize(image);
     const px = try scratch.alloc(u8, w * h * 4);
     errdefer scratch.free(px);
     const space = CGColorSpaceCreateDeviceRGB();
@@ -346,6 +340,22 @@ fn decode(bytes: []const u8) !Pixels {
     CGContextFillRect(ctx, all);
     CGContextDrawImage(ctx, all, image);
     return .{ .px = px, .w = w, .h = h };
+}
+
+/// The first image of `source` (a `CGImageSource`), the caller's to release. The size its file declares in its
+/// header is checked first, before ImageIO makes an image of it or anything is allocated.
+fn firstImage(source: ?*anyopaque) !?*anyopaque {
+    const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
+    defer CFRelease(props);
+    try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
+    return CGImageSourceCreateImageAtIndex(source, 0, null) orelse error.UnreadableImage;
+}
+
+/// The width and height of `image` (a `CGImage`), within `checkSize`'s limits.
+fn imageSize(image: ?*anyopaque) ![2]usize {
+    const size = [2]usize{ CGImageGetWidth(image), CGImageGetHeight(image) };
+    try checkSize(size[0], size[1]);
+    return size;
 }
 
 /// One side of the image the header properties `props` describe; none, or not a positive whole number: unreadable.
@@ -539,6 +549,13 @@ fn zlibZeros(a: std.mem.Allocator, n: usize) ![]u8 {
     return b.out.items;
 }
 
+/// An image source of the file `bytes`.
+fn testSource(bytes: []const u8) !?*anyopaque {
+    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
+    defer CFRelease(data);
+    return CGImageSourceCreateWithData(data, null) orelse error.UnreadableImage;
+}
+
 test "a picture is decoded only within the declared-size limits, and a small one still is" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -558,8 +575,29 @@ test "a picture is decoded only within the declared-size limits, and a small one
     try std.testing.expectError(error.ImageTooLarge, decode(bomb));
     try std.testing.expect(os.msSince(clock) < 100);
     // Past one side, and past the pixels in all.
-    try std.testing.expectError(error.ImageTooLarge, decode(try testPng(a, 16_385, 1, 8, try zlibZeros(a, 16_386))));
-    try std.testing.expectError(error.ImageTooLarge, decode(try testPng(a, 8192, 8193, 1, try zlibZeros(a, 8193 * 1025))));
+    const wide = try testPng(a, 16_385, 1, 8, try zlibZeros(a, 16_386));
+    const many = try testPng(a, 8192, 8193, 1, try zlibZeros(a, 8193 * 1025));
+    try std.testing.expectError(error.ImageTooLarge, decode(wide));
+    try std.testing.expectError(error.ImageTooLarge, decode(many));
+    // Each check on its own, so that either one refuses these without the other: no image is made of a file whose
+    // header declares too many pixels, and an image of too many is refused by its own size.
+    for ([_][]const u8{ bomb, wide, many }) |png| {
+        const source = try testSource(png);
+        defer CFRelease(source);
+        try std.testing.expectError(error.ImageTooLarge, firstImage(source));
+    }
+    for ([_][]const u8{ wide, many }) |png| {
+        const source = try testSource(png);
+        defer CFRelease(source);
+        const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
+        defer CFRelease(image);
+        try std.testing.expectError(error.ImageTooLarge, imageSize(image));
+    }
+    const fine = try testSource(try testPng(a, 8192, 8192, 1, try zlibZeros(a, 8192 * 1025)));
+    defer CFRelease(fine);
+    const fine_image = try firstImage(fine);
+    defer CFRelease(fine_image);
+    try std.testing.expectEqual([2]usize{ 8192, 8192 }, try imageSize(fine_image));
     // The limits themselves.
     try checkSize(max_side, max_decoded / max_side);
     try checkSize(8192, 8192);
