@@ -173,6 +173,11 @@ pub const Tower = struct {
         try t.weights.put(gpa, stem, .{ .buf = sum, .off = 0, .k = k, .n = t.dim });
     }
 
+    /// The fewest rows a picture becomes in this tower.
+    pub fn leastRows(t: *const Tower) usize {
+        return minRows(t.patch);
+    }
+
     /// The image in `bytes`, of any format ImageIO reads, as the trunk's rows, which are `a`'s.
     pub fn embed(t: *Tower, a: std.mem.Allocator, bytes: []const u8) !Rows {
         const clock = os.nowNs();
@@ -355,6 +360,12 @@ fn dimension(props: ?*anyopaque, key: ?*const anyopaque) !usize {
 fn checkSize(w: usize, h: usize) !void {
     if (w == 0 or h == 0) return error.UnreadableImage;
     if (w > max_side or h > max_side or w * h > max_decoded) return error.ImageTooLarge;
+}
+
+/// The fewest rows any picture becomes for a tower of `patch`-pixel patches: `fit` brings it to at least
+/// `min_pixels`, and each row is a 2 x 2 block of patches.
+pub fn minRows(patch: usize) usize {
+    return min_pixels / (4 * patch * patch);
 }
 
 /// The height and width an `h` x `w` image is resized to: multiples of `unit` near its own, scaled together to
@@ -556,4 +567,15 @@ test "a picture is decoded only within the declared-size limits, and a small one
     try std.testing.expectError(error.ImageTooLarge, checkSize(1, max_side + 1));
     try std.testing.expectError(error.ImageTooLarge, checkSize(8193, 8192));
     try std.testing.expectError(error.UnreadableImage, checkSize(0, 5));
+}
+
+test "every picture becomes at least minRows rows" {
+    try std.testing.expectEqual(@as(usize, 64), minRows(16));
+    // Sizes around each branch of fit: tiny, thin (up to the 200:1 the tower takes), at the lower bound, large.
+    const sides = [_]usize{ 1, 2, 7, 31, 32, 100, 255, 256, 257, 300, 1000, 1536, 2000, 8192, 16384 };
+    for (sides) |h| for (sides) |w| {
+        const size = fit(h, w, 32) catch continue;
+        try std.testing.expect(size[0] * size[1] / 1024 >= minRows(16));
+        try std.testing.expect(size[0] * size[1] <= max_pixels);
+    };
 }

@@ -21,4 +21,8 @@ pub const Tower = struct {
     pub fn embed(_: *Tower, _: std.mem.Allocator, _: []const u8) Error!Rows {
         return error.NoVisionTower;
     }
+
+    pub fn leastRows(_: *const Tower) usize {
+        return 1;
+    }
 };

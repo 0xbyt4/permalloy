@@ -14,11 +14,13 @@ const Value = std.json.Value;
 
 /// `top_logprobs` at most (OpenAI's own limit).
 const max_top_logprobs = 20;
-/// Images whose rows stay at hand: one more drops the one unused longest.
+/// Images whose rows stay at hand (one more drops the one unused longest), and the most one request may hold, so
+/// that a request never needs more of them at once than are kept.
 const images_kept = 32;
 /// The 400s of a request with images, the same on both endpoints.
 const no_tower = "images need the model's vision tower: start mote with --mmproj";
 const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
+const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
 
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
@@ -27,6 +29,7 @@ fn refusal(e: anyerror) ?[]const u8 {
         error.OutOfMemory, error.GpuCommandFailed => null,
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
+        error.TooManyImages => too_many,
         else => bad_image,
     };
 }
@@ -36,25 +39,52 @@ fn health(images: bool) []const u8 {
     return if (images) "{\"status\":\"ok\",\"images\":true}" else "{\"status\":\"ok\",\"images\":false}";
 }
 
-/// A `/completion` request's pictures, or why they are refused.
-const Pictures = union(enum) { ok: []const Value, bad: []const u8 };
+/// What a request's pictures are checked against, where the server has a vision tower: the pad's id, the fewest rows
+/// a picture becomes, and the context.
+const Sight = struct { image_pad: u32, least_rows: usize, ctx: usize };
+
+/// The fewest tokens a prompt of `len` ids comes to once each of its `pads` pictures is its rows.
+fn leastTokens(len: usize, pads: usize, least_rows: usize) usize {
+    return len - pads + least_rows * pads;
+}
+
+/// A `/completion` request's pictures, or why they are refused: `too_long` is the fewest tokens the prompt would
+/// take, at or past the context.
+const Pictures = union(enum) { ok: []const Value, bad: []const u8, too_long: usize };
 
 /// The pictures of the `/completion` request `root`: its `multimodal_data`, a list of base64 `data:` URLs, one an
-/// `<|image_pad|>` id of the prompt `ids`, in prompt order. No field, null or an empty list: none, and the prompt
-/// is ids alone (a pad id in it stays a token, as before the field). `tower`: the server has a vision tower;
-/// `image_pad` is the pad's id then.
-fn picturesOf(a: std.mem.Allocator, root: Value, tower: bool, image_pad: u32, ids: []const u32) !Pictures {
+/// `<|image_pad|>` id of the prompt `ids`, in prompt order, `images_kept` at most. No field, null or an empty list:
+/// none, and the prompt is ids alone (a pad id in it stays a token, as before the field). `sight`: null without a
+/// vision tower. A prompt that cannot fit the context even with the smallest pictures is refused before any is
+/// decoded.
+fn picturesOf(a: std.mem.Allocator, root: Value, sight: ?Sight, ids: []const u32) !Pictures {
     const list: []const Value = switch (field(root, "multimodal_data") orelse .null) {
         .null => &.{},
         .array => |many| many.items,
         else => return .{ .bad = "`multimodal_data` must be a list of base64 `data:` URLs" },
     };
     if (list.len == 0) return .{ .ok = &.{} };
-    if (!tower) return .{ .bad = no_tower };
+    const s = sight orelse return .{ .bad = no_tower };
+    if (list.len > images_kept) return .{ .bad = too_many };
     var pads: usize = 0;
-    for (ids) |id| pads += @intFromBool(id == image_pad);
+    for (ids) |id| pads += @intFromBool(id == s.image_pad);
     if (pads != list.len) return .{ .bad = try std.fmt.allocPrint(a, "`multimodal_data` holds {d} images and the prompt {d} `<|image_pad|>` tokens: one image a pad, in prompt order", .{ list.len, pads }) };
+    const least = leastTokens(ids.len, pads, s.least_rows);
+    if (least >= s.ctx) return .{ .too_long = least };
     return .{ .ok = list };
+}
+
+/// Frees the rows of the kept images unused longest until `kept` holds at most `most`. One that request `now` uses
+/// stays: a request's own images are never freed under it.
+fn evictTo(kept: *std.ArrayList(model.Image), most: usize, now: u64) void {
+    while (kept.items.len > most) {
+        var oldest: usize = 0;
+        for (kept.items, 0..) |image, i| if (image.used < kept.items[oldest].used) {
+            oldest = i;
+        };
+        if (kept.items[oldest].used == now) return;
+        std.heap.c_allocator.free(kept.swapRemove(oldest).rows);
+    }
 }
 
 pub const Server = struct {
@@ -72,6 +102,12 @@ pub const Server = struct {
     eos: [2]u32,
     lock: os.Mutex = .{},
     requests: u64 = 0,
+
+    /// What pictures are checked against; null: no vision tower.
+    fn sight(self: *const Server) ?Sight {
+        const tower = self.tower orelse return null;
+        return .{ .image_pad = self.md.image_pad, .least_rows = tower.leastRows(), .ctx = self.md.ctx };
+    }
 
     pub fn handle(self: *Server, conn: *http.Conn) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -142,6 +178,13 @@ pub const Server = struct {
             error.OutOfMemory => e,
             else => fail(conn, a, 400, null, @errorName(e)),
         };
+        // Pictures as /completion takes them: at most `images_kept`, and a prompt that fits with the smallest.
+        if (images.items.len > 0) {
+            const s = self.sight() orelse return fail(conn, a, 400, null, no_tower);
+            if (images.items.len > images_kept) return fail(conn, a, 400, null, too_many);
+            const least = leastTokens(ids.items.len, images.items.len, s.least_rows);
+            if (least >= s.ctx) return fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is at least {d} tokens with its pictures, the context {d} (--ctx)", .{ least, s.ctx }));
+        }
 
         self.lock.lock();
         defer self.lock.unlock();
@@ -212,9 +255,10 @@ pub const Server = struct {
         if (field(root, "json_schema") != null or nonEmpty(field(root, "grammar"))) return fail(conn, a, 400, null, "`json_schema` and `grammar` are not supported");
         if (nonEmpty(field(root, "stop"))) return fail(conn, a, 400, null, "`stop` words are not supported");
         if ((number(field(root, "n_probs")) orelse 0) > 0) return fail(conn, a, 400, null, "`n_probs` is not supported");
-        const pictures = switch (try picturesOf(a, root, self.tower != null, self.md.image_pad, ids)) {
+        const pictures = switch (try picturesOf(a, root, self.sight(), ids)) {
             .ok => |list| list,
             .bad => |text| return fail(conn, a, 400, null, text),
+            .too_long => |least| return fail(conn, a, 400, "exceed_context_size_error", try std.fmt.allocPrint(a, "request (at least {d} tokens with its pictures) exceeds the available context size ({d} tokens), try increasing it", .{ least, self.md.ctx })),
         };
         const stream = boolean(field(root, "stream")) orelse false;
         const n_predict = number(field(root, "n_predict")) orelse -1;
@@ -351,7 +395,11 @@ pub const Server = struct {
     /// work once, while the model keeps them.
     fn see(self: *Server, a: std.mem.Allocator, ids: *std.ArrayList(u32), images: []const Value) !void {
         const tower = self.tower orelse return error.NoVisionTower;
+        // The callers refuse more first; a request never needs more images at once than are kept.
+        if (images.len > images_kept) return error.TooManyImages;
         const kept = &self.md.images;
+        // Back to `images_kept` whatever came of the request.
+        defer evictTo(kept, images_kept, self.requests);
         const prompt = try a.dupe(u32, ids.items);
         ids.clearRetainingCapacity();
         var next: usize = 0;
@@ -373,12 +421,8 @@ pub const Server = struct {
                 if (image.id == key) break image;
             } else new: {
                 const rows = try tower.embed(std.heap.c_allocator, bytes);
-                // Room for it: the image unused longest goes, unless this prompt holds that one too.
-                var oldest: usize = 0;
-                for (kept.items, 0..) |image, i| if (image.used < kept.items[oldest].used) {
-                    oldest = i;
-                };
-                if (kept.items.len >= images_kept and kept.items[oldest].used != self.requests) std.heap.c_allocator.free(kept.swapRemove(oldest).rows);
+                errdefer std.heap.c_allocator.free(rows.rows);
+                evictTo(kept, images_kept - 1, self.requests);
                 try kept.append(self.md.gpa, .{ .id = key, .gh = rows.gh, .gw = rows.gw, .rows = rows.rows, .used = 0 });
                 break :new &kept.items[kept.items.len - 1];
             };
@@ -748,8 +792,18 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
 }
 
+/// A `/completion` body with `n` pictures.
+fn testBody(a: std.mem.Allocator, n: usize) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "{\"multimodal_data\":[");
+    for (0..n) |i| try body.appendSlice(a, if (i > 0) ",\"data:image/png;base64,AA==\"" else "\"data:image/png;base64,AA==\"");
+    try body.appendSlice(a, "]}");
+    return body.items;
+}
+
 fn testPictures(a: std.mem.Allocator, body: []const u8, tower: bool, ids: []const u32) !Pictures {
-    return picturesOf(a, try std.json.parseFromSliceLeaky(Value, a, body, .{}), tower, 7, ids);
+    const sight: ?Sight = if (tower) .{ .image_pad = 7, .least_rows = 64, .ctx = 4096 } else null;
+    return picturesOf(a, try std.json.parseFromSliceLeaky(Value, a, body, .{}), sight, ids);
 }
 
 test "/completion takes no pictures without `multimodal_data`, null or an empty list, a pad id staying a token" {
@@ -809,4 +863,63 @@ test "a picture refused for its size, or as unreadable, is a 400; the server's o
     try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
     try std.testing.expect(refusal(error.OutOfMemory) == null);
     try std.testing.expect(refusal(error.GpuCommandFailed) == null);
+}
+
+test "/completion takes at most images_kept pictures, and refuses a prompt the smallest pictures could not fit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ids: std.ArrayList(u32) = .empty;
+    for (0..images_kept + 1) |_| try ids.appendSlice(a, &.{ 1, 7 });
+    // 33 pictures and 33 pads: refused for the count, before any picture is looked at.
+    try std.testing.expectEqualStrings(too_many, (try testPictures(a, try testBody(a, images_kept + 1), true, ids.items)).bad);
+    // 32 are taken: 32 x 2 ids, 32 x 64 rows at the fewest, within 4,096.
+    try std.testing.expectEqual(@as(usize, images_kept), (try testPictures(a, try testBody(a, images_kept), true, ids.items[0 .. 2 * images_kept])).ok.len);
+    // The context: 4,000 text ids and one picture are at least 3,999 + 64 = 4,063 tokens, which fit 4,096; 4,040
+    // text ids are at least 4,103, which do not.
+    const one = "{\"multimodal_data\":[\"data:image/png;base64,AA==\"]}";
+    var long: std.ArrayList(u32) = .empty;
+    try long.appendNTimes(a, 1, 4040);
+    long.items[0] = 7;
+    try std.testing.expectEqual(@as(usize, 4103), (try testPictures(a, one, true, long.items)).too_long);
+    try std.testing.expectEqual(@as(usize, 1), (try testPictures(a, one, true, long.items[0..4000])).ok.len);
+    try std.testing.expectEqual(@as(usize, 4095), leastTokens(4032, 1, 64));
+    try std.testing.expectEqual(@as(usize, 4096), (try testPictures(a, one, true, long.items[0..4033])).too_long);
+}
+
+fn testImage(id: u32, used: u64) !model.Image {
+    return .{ .id = id, .gh = 1, .gw = 1, .rows = try std.heap.c_allocator.alloc(f32, 4), .used = used };
+}
+
+test "the kept images go back to images_kept after a request, and a request's own stay" {
+    var kept: std.ArrayList(model.Image) = .empty;
+    defer {
+        for (kept.items) |image| std.heap.c_allocator.free(image.rows);
+        kept.deinit(std.testing.allocator);
+    }
+    // Requests 1 to 40 each bring one new picture, as see() admits it: room first, then the picture.
+    for (1..41) |now| {
+        evictTo(&kept, images_kept - 1, now);
+        try kept.append(std.testing.allocator, try testImage(@intCast(1000 + now), now));
+        evictTo(&kept, images_kept, now);
+        try std.testing.expect(kept.items.len <= images_kept);
+    }
+    try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
+    // The 32 kept are the last 32 requests' pictures.
+    for (kept.items) |image| try std.testing.expect(image.used >= 9);
+    // A request that uses 32 new pictures: each comes in place of one of the old ones, never of its own.
+    for (0..images_kept) |i| {
+        evictTo(&kept, images_kept - 1, 41);
+        try kept.append(std.testing.allocator, try testImage(@intCast(5000 + i), 41));
+    }
+    evictTo(&kept, images_kept, 41);
+    try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
+    for (kept.items) |image| try std.testing.expectEqual(@as(u64, 41), image.used);
+    // A store left above 32 (as before the limit) goes back to 32 after the next request, which keeps its own.
+    for (0..5) |i| try kept.append(std.testing.allocator, try testImage(@intCast(9000 + i), 42));
+    evictTo(&kept, images_kept, 42);
+    try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
+    var own: usize = 0;
+    for (kept.items) |image| own += @intFromBool(image.used == 42);
+    try std.testing.expectEqual(@as(usize, 5), own);
 }
