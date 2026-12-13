@@ -276,8 +276,10 @@ pub const Server = struct {
             run.prompt - run.cached,                       run.prompt_ms,               run.prefill_rate,
             predicted,                                     predicted_ms,                @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
         });
-        const drafted = run.slot.made - run.drafts[1];
-        if (drafted > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d}", .{ drafted, run.slot.came - run.drafts[0] });
+        // draft_n: draft rows this reply verified (a token was sampled at a row with a draft behind it);
+        // draft_n_accepted: those whose token was the draft, a stop token included. Rows drafted but never reached
+        // (after a rejection, or when the reply ended) count in neither.
+        if (run.verified > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d}", .{ run.verified, run.accepted });
         try buf.appendSlice(a, "}}");
         if (stream) conn.event(buf.items) else conn.respond(200, "application/json", buf.items);
     }
@@ -353,7 +355,6 @@ pub const Server = struct {
             .prefill_rate = rate(ids.len - cached, clock),
             .prompt_ms = os.msSince(clock),
             .clock = os.nowNs(),
-            .drafts = .{ slot.came, slot.made },
         };
     }
 
@@ -391,9 +392,12 @@ pub const Run = struct {
     cached: usize,
     prefill_rate: f64,
     prompt_ms: f64,
-    /// When the prompt had run, and the slot's drafts (those that came, those made) by then.
+    /// When the prompt had run.
     clock: u64,
-    drafts: [2]usize,
+    /// Draft rows this reply verified (a token sampled at a row with a draft behind it), and of those, the ones whose
+    /// token was the draft (a stop token included): `timings.draft_n` and `draft_n_accepted`.
+    verified: usize = 0,
+    accepted: usize = 0,
     /// The reply's tokens so far; the last of them is run when the one after it is asked for.
     made: usize = 0,
     last: ?u32 = null,
@@ -444,6 +448,10 @@ pub const Run = struct {
             tm.tokens += 1;
         }
         const token = r.cands[r.pick].id;
+        if (r.slot.row < r.slot.drafted) {
+            r.verified += 1;
+            r.accepted += @intFromBool(token == r.slot.drafts[r.slot.row]);
+        }
         if (model.bench and md.pq_log and r.slot.row < r.slot.drafted and md.speculative) r.pqLog(token);
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
         if (r.ended) {
@@ -514,7 +522,7 @@ pub const Run = struct {
 
     pub fn log(r: *const Run) void {
         std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came\n", .{
-            r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.slot.came - r.drafts[0], r.slot.made - r.drafts[1],
+            r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified,
         });
         r.server.md.report();
         r.server.md.timingReport();
