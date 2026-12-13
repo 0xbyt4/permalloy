@@ -75,6 +75,41 @@ const early_steps = 32;
 /// image's grid from there.
 pub const Pos = [3]u32;
 
+/// MOTE_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
+/// and per reply token (`Run.next`). Printed and reset after each request.
+pub const Clock = struct {
+    on: bool = false,
+    forwards: [3]u64 = @splat(0),
+    rows: [3]u64 = @splat(0),
+    prep_ns: [3]u64 = @splat(0),
+    ngrams_ns: [3]u64 = @splat(0),
+    embd_ns: [3]u64 = @splat(0),
+    encode_ns: [3]u64 = @splat(0),
+    wait_ns: [3]u64 = @splat(0),
+    gpu_ns: [3]u64 = @splat(0),
+    run_ns: [3]u64 = @splat(0),
+    cmdbufs: [3]u64 = @splat(0),
+    dispatches: [3]u64 = @splat(0),
+    blits: u64 = 0,
+    top_ns: u64 = 0,
+    tops: u64 = 0,
+    draft_ns: u64 = 0,
+    drafts: u64 = 0,
+    step_ns: u64 = 0,
+    pick_ns: u64 = 0,
+    next_ns: u64 = 0,
+    tokens: u64 = 0,
+
+    fn kind(which: Program) usize {
+        return switch (which) {
+            .chunk, .chunk_small => 1,
+            .draft, .chain => 2,
+            else => 0,
+        };
+    }
+};
+pub var clock: Clock = .{};
+
 /// An image as a prompt holds it: `gh * gw` tokens of id `id`, row by row of its grid, each embedded as its row
 /// of `rows` (src/vision.zig makes them).
 pub const Image = struct {
@@ -603,6 +638,7 @@ pub const Model = struct {
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
+        clock.on = std.c.getenv("MOTE_TIMING") != null;
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
@@ -1355,6 +1391,34 @@ pub const Model = struct {
         }
     }
 
+    /// MOTE_TIMING: the request's time by part, then reset.
+    pub fn timingReport(_: *Model) void {
+        if (!clock.on) return;
+        const t = &clock;
+        const names = [_][]const u8{ "decode", "prefill", "mtp-head" };
+        for (names, 0..) |name, k| {
+            const n = t.forwards[k];
+            if (n == 0) continue;
+            std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each\n", .{
+                name, n, per(t.rows[k], n), ms(t.prep_ns[k], n), ms(t.ngrams_ns[k], n), ms(t.embd_ns[k], n), ms(t.encode_ns[k], n),
+                ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n),
+            });
+        }
+        std.debug.print("timing tokens: {d}, ms per token: next {d:.3} (slot step {d:.3}, top {d:.3}, pick {d:.4}); top {d:.3} ms a call; drafts {d}, {d:.3} ms each (head run + top); state copies {d}\n", .{
+            t.tokens, ms(t.next_ns, t.tokens), ms(t.step_ns, t.tokens), ms(t.top_ns, t.tokens), ms(t.pick_ns, t.tokens),
+            ms(t.top_ns, t.tops), t.drafts, ms(t.draft_ns, t.drafts), t.blits,
+        });
+        t.* = .{ .on = true };
+    }
+
+    fn ms(ns: u64, n: u64) f64 {
+        return @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(@max(n, 1)));
+    }
+
+    fn per(x: u64, n: u64) f64 {
+        return @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(@max(n, 1)));
+    }
+
     /// Builds the forwards now rather than in the first request.
     pub fn warm(md: *Model) !void {
         for (0..Program.count) |i| {
@@ -1437,6 +1501,7 @@ pub const Model = struct {
         const pos = st.ids.items.len;
         std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
+        const t_fwd = os.nowNs();
         var which = Program.of(ids.len, md.slots);
         const small_cap: usize = if (md.nax) nax_small_chunk_rows else small_chunk_rows;
         if (which == .chunk and ids.len <= small_cap) which = .chunk_small;
@@ -1481,8 +1546,16 @@ pub const Model = struct {
                 if (at % c == c - 1) md.angles(&head.block_cos[r], &head.block_sin[r], st.where.items[at + 2 - c]);
             }
         }
+        const t_ng = os.nowNs();
         md.stageNgrams(st.ids.items, ids);
+        const t_em = os.nowNs();
         md.stageEmbd(ids, false);
+        if (clock.on) {
+            const k = Clock.kind(which);
+            clock.prep_ns[k] += t_ng - t_fwd;
+            clock.ngrams_ns[k] += t_em - t_ng;
+            clock.embd_ns[k] += os.nowNs() - t_em;
+        }
         md.publishCtl(md.ctl, ids.len);
         if (hp.mtp) md.publishCtl(md.head_ctl, ids.len - @intFromBool(pos == 0));
         try md.run(which, st, pos, ids.len, logits);
@@ -1493,6 +1566,11 @@ pub const Model = struct {
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head
     /// has drafted since the last forward (it has run each of those, in order).
     pub fn draft(md: *Model, st: *const State, token: u32, ahead: usize) !u32 {
+        const t_draft = os.nowNs();
+        defer if (clock.on) {
+            clock.draft_ns += os.nowNs() - t_draft;
+            clock.drafts += 1;
+        };
         const c = md.hp.compress;
         // The place in the head's history of the token before `token`.
         const at = st.ids.items.len - 1 + ahead;
@@ -1567,6 +1645,8 @@ pub const Model = struct {
 
         const pool = metal.Pool.open();
         defer pool.close();
+        const t0 = os.nowNs();
+        var dispatched: u64 = 0;
         var cmds = md.dev.concurrent();
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
@@ -1592,6 +1672,7 @@ pub const Model = struct {
             if (wait) cmds.barrier();
             wait = false;
             cmds.dispatch(groups, step.launch.group);
+            dispatched += 1;
             if (md.profile) |*tables| {
                 cmds.commit();
                 try cmds.wait();
@@ -1606,13 +1687,29 @@ pub const Model = struct {
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         cmds.commit();
+        const t_commit = os.nowNs();
         if (first) |f| try f.wait();
         try cmds.wait();
+        if (clock.on) {
+            const k = Clock.kind(which);
+            const t_end = os.nowNs();
+            clock.forwards[k] += 1;
+            clock.rows[k] += n;
+            clock.encode_ns[k] += t_commit - t0;
+            clock.wait_ns[k] += t_end - t_commit;
+            clock.run_ns[k] += t_end - t0;
+            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(first != null));
+            clock.dispatches[k] += dispatched;
+            var gpu = cmds.gpuSeconds();
+            if (first) |f| gpu += f.gpuSeconds();
+            clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
+        }
         md.forwards[@intFromEnum(which)] += 1;
     }
 
     /// to = from, on the GPU.
     pub fn copyRecurrent(md: *const Model, to: Recurrent, from: Recurrent) void {
+        if (clock.on) clock.blits += 2;
         md.dev.copy(to.gdn, to.gdn_at, from.gdn, from.gdn_at, md.hp.gdnState());
         md.dev.copy(to.hist, to.hist_at, from.hist, from.hist_at, md.hp.histBytes());
     }

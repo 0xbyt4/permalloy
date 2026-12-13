@@ -255,11 +255,24 @@ pub const Run = struct {
     /// The reply's next token: null once the model ends it (`ended`) or the context is full.
     pub fn next(r: *Run) !?u32 {
         const md = r.server.md;
+        const tm = &model.clock;
+        const t0 = os.nowNs();
         if (r.last) |token| try r.slot.next(md, token);
+        const t1 = os.nowNs();
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
         r.lse = md.top(r.slot.row, &r.cands);
+        const t2 = os.nowNs();
         r.pick = r.sampler.pick(&r.cands);
+        if (tm.on) {
+            const t3 = os.nowNs();
+            tm.step_ns += t1 - t0;
+            tm.top_ns += t2 - t1;
+            tm.tops += 1;
+            tm.pick_ns += t3 - t2;
+            tm.next_ns += t3 - t0;
+            tm.tokens += 1;
+        }
         const token = r.cands[r.pick].id;
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
         if (r.ended) return null;
@@ -279,6 +292,7 @@ pub const Run = struct {
             r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.slot.came - r.drafts[0], r.slot.made - r.drafts[1],
         });
         r.server.md.report();
+        r.server.md.timingReport();
     }
 };
 
