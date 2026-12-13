@@ -102,7 +102,7 @@ pub const Slot = struct {
         const st = &self.st;
         if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
         if (self.row < self.drafted) {
-            const came = self.drafts[self.row] == token;
+            const came = stands(self.drafts[self.row], token);
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
             if (came and !self.copying and model.clock.on) {
@@ -303,3 +303,70 @@ pub const Cache = struct {
         return slot;
     }
 };
+
+/// The accept rule of a verify forward: a draft stands when the token sampled from the forward's row for its place
+/// is the draft itself. That row is the model's distribution after the tokens that stood before it, and the token is
+/// drawn from it as it would be without drafts (the same sampler, one random draw a token), so drafting changes
+/// which tokens a forward runs, never which tokens come: at temperature 0 and at any other.
+pub fn stands(draft: u32, sampled: u32) bool {
+    return draft == sampled;
+}
+
+test "drafts never change the tokens that come" {
+    const vocab = 6;
+    // A made-up model: the distribution of the next token depends on the last one.
+    const Target = struct {
+        fn sample(last: u32, u: f32) u32 {
+            var w: [vocab]f32 = undefined;
+            var total: f32 = 0;
+            for (&w, 0..) |*x, i| {
+                x.* = @floatFromInt(1 + (last * 7 + @as(u32, @intCast(i)) * 3) % 5);
+                total += x.*;
+            }
+            var acc: f32 = 0;
+            for (w, 0..) |x, i| {
+                acc += x / total;
+                if (u < acc) return @intCast(i);
+            }
+            return vocab - 1;
+        }
+    };
+    const len = 64;
+    var stood: usize = 0;
+    for (0..300) |trial| {
+        // Without drafts: one draw a token.
+        var plain_rng = std.Random.DefaultPrng.init(trial);
+        var plain: [len]u32 = undefined;
+        var last: u32 = 0;
+        for (&plain) |*t| {
+            t.* = Target.sample(last, plain_rng.random().float(f32));
+            last = t.*;
+        }
+        // With drafts from an unrelated guesser: a forward runs the last token and up to 3 drafts; row j samples
+        // from the distribution after draft j - 1 (the last token for j = 0), and a row counts only while every
+        // draft before it stood.
+        var rng = std.Random.DefaultPrng.init(trial);
+        var guess = std.Random.DefaultPrng.init(trial + 1000);
+        var out: [len]u32 = undefined;
+        var n: usize = 0;
+        last = 0;
+        while (n < len) {
+            var drafts: [3]u32 = undefined;
+            const k = guess.random().uintAtMost(usize, 3);
+            for (drafts[0..k], 0..) |*d, j| d.* = if (guess.random().boolean()) Target.sample(if (j == 0) last else drafts[j - 1], 0.5) else guess.random().uintLessThan(u32, vocab);
+            var j: usize = 0;
+            while (n < len) : (j += 1) {
+                const before = if (j == 0) last else drafts[j - 1];
+                const t = Target.sample(before, rng.random().float(f32));
+                out[n] = t;
+                n += 1;
+                last = t;
+                if (j == k or !stands(drafts[j], t)) break;
+                stood += 1;
+            }
+        }
+        try std.testing.expectEqualSlices(u32, &plain, &out);
+    }
+    // The drafts did stand, often: the test ran forwards of several tokens.
+    try std.testing.expect(stood > 1000);
+}
