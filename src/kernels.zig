@@ -2,6 +2,7 @@
 //! `.metal` file specialised by integer macros (TY, K, N, M, ...): constant loop bounds, no per-dispatch shape
 //! buffers. Pipelines are cached by (file, macros).
 const std = @import("std");
+const model = @import("model.zig");
 const metal = @import("gpu.zig");
 const os = @import("os.zig");
 
@@ -112,7 +113,7 @@ pub const Kernels = struct {
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
         // MOTE_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
-        if (std.c.getenv("MOTE_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
+        if (model.knob("MOTE_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = try std.fmt.allocPrint(gpa, "{s}/kernels", .{try os.exeDir(&buf)});
         return .{ .gpa = gpa, .dev = dev, .dir = dir };
@@ -170,7 +171,7 @@ pub const Kernels = struct {
         // (MOTE_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
         // rows of activations cost simdgroups in flight. MOTE_MV_COLS_ROWS overrides it (exploration only).
         const cols_default: usize = if (self.dev.matrixUnits()) 1 else 2;
-        const cols_rows: usize = if (std.c.getenv("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
+        const cols_rows: usize = if (model.knob("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
@@ -186,7 +187,7 @@ pub const Kernels = struct {
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
         var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
         // MOTE_MV_RPT (exploration only): weight rows a simdgroup of a plain matvec of more than one activation row.
-        if (std.c.getenv("MOTE_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
+        if (model.knob("MOTE_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
             rpt = std.fmt.parseInt(usize, std.mem.span(v), 10) catch rpt;
         };
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.

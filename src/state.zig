@@ -141,7 +141,11 @@ pub const Slot = struct {
             }
             if (came and !self.copying and model.clock.on) {
                 model.clock.came += 1;
-                for (model.shortlists, &model.clock.short_came) |l, *c| c.* += @intFromBool(!model.inShortlist(l, token, st.ids.items, &.{}));
+                if (model.bench) {
+                    for (model.shortlists, &model.clock.short_came) |l, *c| {
+                        c.* += @intFromBool(!model.inShortlist(l, token, st.ids.items, &.{}));
+                    }
+                }
             }
             if (came) {
                 self.row += 1;
@@ -200,7 +204,11 @@ pub const Slot = struct {
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
                 model.clock.made += 1;
-                for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+                if (model.bench) {
+                    for (model.shortlists, &model.clock.short_made) |l, *c| {
+                        c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+                    }
+                }
             }
         }
         const t0 = @TypeOf(md.*).nowMs();
@@ -289,7 +297,11 @@ pub const Slot = struct {
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
                 model.clock.made += 1;
-                for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+                if (model.bench) {
+                    for (model.shortlists, &model.clock.short_made) |l, *c| {
+                        c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+                    }
+                }
             }
             // After the draw, the drawn draft's own chance conditions only the choice of the next draw.
             const comes = self.by_chance[chanceBin(self.chance[i - 1])];

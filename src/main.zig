@@ -1,6 +1,10 @@
 //! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) as a coding agent in the terminal, or behind an OpenAI
 //! chat-completions endpoint.
 const std = @import("std");
+/// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how mote
+/// runs (MOTE_ROWS, MOTE_SKIP, MOTE_SHARE, MOTE_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
+/// the bench build's root.
+pub const mote_bench = false;
 pub const gguf = @import("gguf.zig");
 pub const quants = @import("quants.zig");
 pub const metal = @import("gpu.zig");

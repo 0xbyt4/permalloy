@@ -8,6 +8,17 @@ const quants = @import("quants.zig");
 const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
+const root = @import("root");
+
+/// The bench build (src/bench.zig; tests too): the MOTE_* knobs that measure or change how mote runs are read, and
+/// MOTE_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
+pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
+
+/// A MOTE_* knob of the bench build; null in the product build.
+pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
+    if (!bench) return null;
+    return std.c.getenv(name);
+}
 
 const Buf = metal.Buffer;
 const Macro = kernels.Macro;
@@ -726,22 +737,22 @@ pub const Model = struct {
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
-            .skip = if (std.c.getenv("MOTE_SKIP")) |v| std.mem.span(v) else null,
-            .share = if (std.c.getenv("MOTE_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
+            .skip = if (knob("MOTE_SKIP")) |v| std.mem.span(v) else null,
+            .share = if (knob("MOTE_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
             md.draft_below = draft_below_default;
-            if (std.c.getenv("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
+            if (knob("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
             if (md.draft_below >= special_from) md.draft_below = 0;
         }
-        md.qos = if (std.c.getenv("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
-        md.spin = std.c.getenv("MOTE_SPIN") != null;
-        if (std.c.getenv("MOTE_POLICY")) |v| md.policy_old = std.mem.eql(u8, std.mem.span(v), "old");
-        md.draft_log = std.c.getenv("MOTE_DRAFTLOG") != null;
-        if (std.c.getenv("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
-        if (std.c.getenv("MOTE_ROWS")) |v| {
+        md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
+        md.spin = knob("MOTE_SPIN") != null;
+        if (knob("MOTE_POLICY")) |v| md.policy_old = std.mem.eql(u8, std.mem.span(v), "old");
+        md.draft_log = knob("MOTE_DRAFTLOG") != null;
+        if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (knob("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
                 if (md.force_count == md.force_rows.len) break;
@@ -1520,7 +1531,8 @@ pub const Model = struct {
     pub fn timingReport(md: *Model) void {
         if (!clock.on) return;
         const t = &clock;
-        md.reference() catch {};
+        // The bench build's check of the GPU's speed (a slow period shows apart from code changes).
+        if (bench) md.reference() catch {};
         const names = [_][]const u8{ "decode", "prefill", "mtp-head" };
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
