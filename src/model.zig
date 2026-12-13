@@ -21,6 +21,8 @@ pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
 }
 
 const Buf = metal.Buffer;
+/// The most candidates a draft reads (sample.max_cands, which imports this file).
+const sample_cands = 64;
 const Macro = kernels.Macro;
 
 /// Tokens one forward takes: of the row family (a matvec's rows), and of the chunk family.
@@ -702,6 +704,14 @@ pub const Model = struct {
     /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
     draft_log: bool = false,
+    /// Bench evidence dumps, to stderr. MOTE_TWIN: before each 2-row decode forward, the same token and draft run as
+    /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
+    /// MOTE_PQLOG: a line per verified draft with p(draft), q(draft), sum min(p, q) and whether it stood
+    /// (`api.Run.next`). MOTE_SHORTCHECK: each shortlist draft pass is run again over the full head, and the
+    /// shortlist's logits and candidates are compared with the full head's at the shortlist's ids (`shortCheck`).
+    twin: bool = false,
+    pq_log: bool = false,
+    short_check: bool = false,
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
@@ -773,6 +783,9 @@ pub const Model = struct {
         if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
+        md.twin = knob("MOTE_TWIN") != null;
+        md.pq_log = knob("MOTE_PQLOG") != null;
+        md.short_check = knob("MOTE_SHORTCHECK") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (knob("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
@@ -1771,7 +1784,45 @@ pub const Model = struct {
             out[at] = .{ .id = @intCast(if (i < md.draft_below) i else special_from + i - md.draft_below), .logit = v };
             if (n < out.len) n += 1;
         }
+        if (bench and md.short_check) try md.shortCheck(st, token, ahead, out[0..n]);
         return n;
+    }
+
+    /// MOTE_SHORTCHECK (bench): the shortlist pass just run for `token` against the full head's pass on the same
+    /// state. Prints `shortcheck <ahead> <candidates same: 0/1> <shortlist ids whose logit differs> <max |diff|>`:
+    /// the shortlist's logits must be the full head's logits at the shortlist's ids, and `cands` (the shortlist's best)
+    /// the full head's best among those ids, best first, the lower id on a tie.
+    fn shortCheck(md: *Model, st: *const State, token: u32, ahead: usize, cands: []const Cand) !void {
+        const below = md.draft_below;
+        const len = below + md.hp.vocab - special_from;
+        const short = try md.gpa.dupe(f32, md.scratch.logits.as(f32)[0..len]);
+        defer md.gpa.free(short);
+        md.draft_below = 0;
+        defer md.draft_below = below;
+        if (try md.runDraft(st, token, ahead)) return error.ShortlistStillOn;
+        const full = md.scratch.logits.as(f32)[0..md.hp.vocab];
+        var differ: usize = 0;
+        var worst: f32 = 0;
+        var best: [sample_cands]Cand = undefined;
+        var n: usize = 0;
+        for (short, 0..) |v, i| {
+            const id = if (i < below) i else special_from + i - below;
+            const w = full[id];
+            if (@as(u32, @bitCast(v)) != @as(u32, @bitCast(w))) {
+                differ += 1;
+                worst = @max(worst, @abs(v - w));
+            }
+            if (n == cands.len and w <= best[n - 1].logit) continue;
+            var at = if (n < cands.len) n else n - 1;
+            while (at > 0 and best[at - 1].logit < w) : (at -= 1) best[at] = best[at - 1];
+            best[at] = .{ .id = @intCast(id), .logit = w };
+            if (n < cands.len) n += 1;
+        }
+        var same = n == cands.len;
+        if (same) for (cands, best[0..n]) |a, b| {
+            if (a.id != b.id or @as(u32, @bitCast(a.logit)) != @as(u32, @bitCast(b.logit))) same = false;
+        };
+        std.debug.print("shortcheck {d} {d} {d} {e}\n", .{ ahead, @intFromBool(same), differ, worst });
     }
 
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head

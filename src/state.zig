@@ -83,6 +83,9 @@ pub const Slot = struct {
     /// Each draft's chance under the head that drew it and the head's best chance, for MOTE_DRAFTLOG.
     chance: [model.slots - 1]f32 = undefined,
     top_chance: [model.slots - 1]f32 = undefined,
+    /// MOTE_TWIN (bench, `twin`): a spare copy of the recurrent state, and the 1-row forwards' logits rows.
+    twin_save: ?model.Recurrent = null,
+    twin_rows: []f32 = &.{},
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
     runs: usize = 0,
     made: usize = 0,
@@ -224,9 +227,12 @@ pub const Slot = struct {
                 }
             }
         }
+        const twin = if (comptime @TypeOf(md) == *model.Model) model.bench and md.twin and n == 2 else false;
+        if (twin) try self.twinRows(md, ids[0..2]);
         const t0 = @TypeOf(md.*).nowMs();
         try md.forward(st, ids[0..n], 0, true);
         average(&self.forward_ms[n - 1], @floatCast(@TypeOf(md.*).nowMs() - t0));
+        if (twin) self.twinCompare(md, st.ids.items.len - 2);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
         st.cur = 0;
@@ -237,6 +243,57 @@ pub const Slot = struct {
     }
 
     const Plan = struct { n: usize, rate: f32 };
+
+    /// MOTE_TWIN (bench): runs `ids` (the token and its draft) as two forwards of one row from the slot's state, keeps
+    /// each one's logits, and puts the state back as it was: the 2-row forward that follows starts from the same
+    /// state, so its rows can be compared with these (`twinCompare`). The 2-row forward overwrites the keys, values
+    /// and head history the 1-row forwards wrote.
+    fn twinRows(self: *Slot, md: *model.Model, ids: []const u32) !void {
+        const st = &self.st;
+        const vocab = md.hp.vocab;
+        if (self.twin_save == null) {
+            self.twin_save = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+            self.twin_rows = try gpa.alloc(f32, 2 * vocab);
+        }
+        const pos = st.ids.items.len;
+        const cur = st.cur;
+        md.copyRecurrent(self.twin_save.?, st.recurrent(md, cur));
+        for (ids, 0..) |id, m| {
+            try md.forward(st, &.{id}, 0, true);
+            @memcpy(self.twin_rows[m * vocab ..][0..vocab], md.logitsRow(0));
+        }
+        st.ids.shrinkRetainingCapacity(pos);
+        md.copyRecurrent(st.recurrent(md, cur), self.twin_save.?);
+        st.cur = cur;
+    }
+
+    /// MOTE_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
+    /// state. A line a row: `twin <position> <row> <logits whose bits differ> <max |diff|> <argmax 1-row> <argmax
+    /// 2-row> <1-row gap between its best two logits>`.
+    fn twinCompare(self: *Slot, md: *model.Model, pos: usize) void {
+        const vocab = md.hp.vocab;
+        for (0..2) |m| {
+            const one = self.twin_rows[m * vocab ..][0..vocab];
+            const two = md.logitsRow(m);
+            var differ: usize = 0;
+            var worst: f32 = 0;
+            var a1: usize = 0;
+            var a2: usize = 0;
+            var second: f32 = -std.math.inf(f32);
+            for (one, two, 0..) |x, y, i| {
+                if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) {
+                    differ += 1;
+                    worst = @max(worst, @abs(x - y));
+                }
+                if (x > one[a1]) {
+                    second = one[a1];
+                    a1 = i;
+                } else if (i != a1 and x > second) second = x;
+                if (y > two[a2]) a2 = i;
+            }
+            std.debug.print("twin {d} {d} {d} {e} {d} {d} {d:.5}\n", .{ pos + m, m, differ, worst, a1, a2, one[a1] - second });
+        }
+    }
 
     /// The draft count (as a run's tokens, 1 to `limit`) that makes the most tokens a millisecond: a run of n has 1 +
     /// sum over k < n of the chance that the first k drafts all come, and costs the forward of n rows and n - 1

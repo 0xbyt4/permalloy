@@ -444,6 +444,7 @@ pub const Run = struct {
             tm.tokens += 1;
         }
         const token = r.cands[r.pick].id;
+        if (model.bench and md.pq_log and r.slot.row < r.slot.drafted and md.speculative) r.pqLog(token);
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
         if (r.ended) {
             r.stop_token = token;
@@ -452,6 +453,24 @@ pub const Run = struct {
         r.last = token;
         r.made += 1;
         return token;
+    }
+
+    /// MOTE_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
+    /// <stood 0/1>`, p the row's distribution as `speculate` used it, q the draft's. Over many rows the share that
+    /// stood must match the mean of sum min(p, q).
+    fn pqLog(r: *Run, token: u32) void {
+        const row = r.slot.row;
+        const draft = r.slot.drafts[row];
+        const q = &r.slot.proposals[row];
+        var p: [sample.max_cands]f32 = undefined;
+        const n = r.sampler.dist(&r.cands, if (r.whole) r.lse else null, &p);
+        var px: f32 = 0;
+        var overlap: f64 = 0;
+        for (r.cands[0..n], p[0..n]) |c, w| {
+            if (c.id == draft) px = w;
+            overlap += @min(w, q.of(c.id));
+        }
+        std.debug.print("pq {d} {e} {e} {e} {d}\n", .{ @intFromBool(r.slot.copying), px, q.of(draft), overlap, @intFromBool(token == draft) });
     }
 
     /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` tokens the slot holds, prompt
