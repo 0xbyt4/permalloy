@@ -106,6 +106,7 @@ pub const Clock = struct {
     short_came: [shortlists.len]u64 = @splat(0),
     made: u64 = 0,
     came: u64 = 0,
+    short_drafts: u64 = 0,
     /// Decode forwards by their rows (index: rows - 1): how many, their GPU time and their wait.
     by_rows: [slots]u64 = @splat(0),
     by_rows_gpu_ns: [slots]u64 = @splat(0),
@@ -114,12 +115,23 @@ pub const Clock = struct {
     fn kind(which: Program) usize {
         return switch (which) {
             .chunk, .chunk_small => 1,
-            .draft, .chain => 2,
+            .draft, .chain, .draft_short, .chain_short => 2,
             else => 0,
         };
     }
 };
 pub var clock: Clock = .{};
+
+/// The first special token's id (<|endoftext|>): the specials and the padding rows after it are few.
+const special_from = 248044;
+/// The MTP head's shortlist by default: ids below this, which hold nearly every draft that comes in English prose,
+/// code and tool calls (MOTE_TIMING shortlists, N01: 2 of 430 that came fell outside), plus the specials.
+const draft_below_default = 98304;
+/// A conversation whose last `short_window` tokens hold more than `short_far` ids between the shortlist and the
+/// specials drafts over every id: words of some languages, for one, sit all over the vocabulary's last block (a non-English reply:
+/// 15-20% of its tokens; English prose and code: about 1%, which a longer window or a lower bar would trip on).
+const short_window = 64;
+const short_far = 2;
 
 /// MOTE_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
 /// specials, and with `seen` every token of the conversation so far.
@@ -489,10 +501,17 @@ const Program = enum(usize) {
     /// A chunk of at most `small_chunk_rows`: the same forward, its expert banks in tiles of fewer rows and its
     /// linears straight off the weights' blocks.
     chunk_small,
+    /// `draft` and `chain` with the head's output over the shortlist only (`Model.draft_below`).
+    draft_short,
+    chain_short,
     /// Below `slots`: the trunk's forward of one row more than that.
     _,
 
-    const count = slots + 5;
+    const count = slots + 7;
+
+    fn drafting(p: Program) bool {
+        return p == .draft or p == .chain or p == .draft_short or p == .chain_short;
+    }
 
     fn of(n: usize, live: usize) Program {
         return if (n <= live) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
@@ -500,7 +519,7 @@ const Program = enum(usize) {
 
     fn rows(p: Program, chunk_rows: usize) usize {
         return switch (p) {
-            .draft, .chain => 1,
+            .draft, .chain, .draft_short, .chain_short => 1,
             .few => max_rows,
             .chunk, .chunk_small => chunk_rows,
             _ => @intFromEnum(p) + 1,
@@ -623,6 +642,9 @@ pub const Model = struct {
     /// Drafts copied from the text where it repeats (`--no-copy`: none; with `--no-mtp`, no drafting at all).
     copy_drafts: bool = true,
     forwards: [Program.count]usize = @splat(0),
+    /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
+    /// projection is most of a draft's time. MOTE_DRAFT_SHORT=<n> sets it, 0 turns it off.
+    draft_below: usize = 0,
     /// MOTE_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
     /// and the head's drafts (empty: the slot's own plan).
     force_rows: [8]u8 = @splat(0),
@@ -678,6 +700,12 @@ pub const Model = struct {
             .share = if (std.c.getenv("MOTE_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
+        // Only where the specials start at `special_from`, as in this tokenizer.
+        if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
+            md.draft_below = draft_below_default;
+            if (std.c.getenv("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
+            if (md.draft_below >= special_from) md.draft_below = 0;
+        }
         if (std.c.getenv("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
@@ -894,6 +922,8 @@ pub const Model = struct {
         quant: ?Quantized = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
+        /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
+        short: usize = 0,
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
@@ -949,7 +979,7 @@ pub const Model = struct {
 
         /// out = act(x wt^T): `o` carries what the kernel needs beyond the weight's own shape. `per`: rows a token,
         /// side by side in x and in out.
-        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1 }) !void {
+        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, out_off: usize = 0 }) !void {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
@@ -980,7 +1010,7 @@ pub const Model = struct {
             var nb: usize = 3;
             binds[0] = .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off };
             binds[1] = x_bind;
-            binds[2] = fx(2, out);
+            binds[2] = .{ .index = 2, .src = .{ .fixed = out }, .off = o.out_off };
             if (o.gate) |g| {
                 binds[nb] = fx(3, g);
                 nb += 1;
@@ -1358,7 +1388,19 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.hcRead(norm, down, up, add_y);
-            try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), s.x, s.logits, .{});
+            const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            if (b.short != 0) {
+                // The shortlist: the first `short` rows, then the specials' rows behind them in the logits.
+                var first = out;
+                first.rows = b.short;
+                try b.linear(first, s.x, s.logits, .{});
+                var tail = out;
+                tail.off += special_from * kernels.rowBytes(out.ty, out.k);
+                tail.rows = out.rows - special_from;
+                try b.linear(tail, s.x, s.logits, .{ .out_off = b.short * 4 });
+                return;
+            }
+            try b.linear(out, s.x, s.logits, .{});
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
         }
 
@@ -1477,7 +1519,7 @@ pub const Model = struct {
             ms(t.top_ns, t.tops), t.drafts, ms(t.draft_ns, t.drafts), t.blits,
         });
         if (t.made > 0) {
-            std.debug.print("timing shortlists: head drafts {d} made, {d} came; missed made/came:", .{ t.made, t.came });
+            std.debug.print("timing shortlists: head drafts {d} made, {d} came, {d} over the shortlist; missed made/came:", .{ t.made, t.came, t.short_drafts });
             for (shortlists, t.short_made, t.short_came) |l, m, c| std.debug.print(" <{d}{s} {d}/{d}", .{ l.below / 1024, if (l.seen) "K+seen" else "K", m, c });
             std.debug.print("\n", .{});
         }
@@ -1496,7 +1538,8 @@ pub const Model = struct {
     pub fn warm(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
-            if ((p == .draft or p == .chain) and !md.hp.mtp) continue;
+            if (p.drafting() and !md.hp.mtp) continue;
+            if ((p == .draft_short or p == .chain_short) and md.draft_below == 0) continue;
             _ = try md.program(p);
         }
     }
@@ -1511,10 +1554,11 @@ pub const Model = struct {
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
-        if (which == .draft or which == .chain) {
+        if (which.drafting()) {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
-            try b.head(true, if (which == .draft) sl(2, .hist, last) else fx(2, s.h));
+            if (which == .draft_short or which == .chain_short) b.short = md.draft_below;
+            try b.head(true, if (which == .draft or which == .draft_short) sl(2, .hist, last) else fx(2, s.h));
             markWaits(b.steps.items);
             md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
             return md.programs[@intFromEnum(which)].?;
@@ -1663,10 +1707,29 @@ pub const Model = struct {
             md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
         }
         md.publishCtl(md.head_ctl, 1);
+        if (md.draft_below != 0 and md.shortFits(st)) {
+            try md.run(if (ahead == 0) .draft_short else .chain_short, st, at, 1, false);
+            if (clock.on) clock.short_drafts += 1;
+            // The shortlist's best, the lower id on a tie, as `top`.
+            const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
+            var best: usize = 0;
+            for (row, 0..) |v, i| if (v > row[best]) {
+                best = i;
+            };
+            return @intCast(if (best < md.draft_below) best else special_from + best - md.draft_below);
+        }
         try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
         var best: [1]Cand = undefined;
         _ = md.top(0, &best);
         return best[0].id;
+    }
+
+    /// Whether the shortlist serves the conversation in `st`: few of its last tokens fall outside it.
+    fn shortFits(md: *const Model, st: *const State) bool {
+        const ids = st.ids.items;
+        var far: usize = 0;
+        for (ids[ids.len -| short_window..]) |id| far += @intFromBool(id >= md.draft_below and id < special_from);
+        return far <= short_far;
     }
 
     /// Sends the first `n` rows of control block `ctl` to the GPU (a no-op where the CPU and GPU share memory).
