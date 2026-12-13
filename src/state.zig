@@ -462,7 +462,10 @@ pub const Slot = struct {
             }
         }
         if (best < copy_match) return .{ .n = 0, .bucket = 0 };
-        const n = @min(ids.len - from, out.len);
+        // Text only: a picture's id is no token a reply can have, and it would run as a draft it is not.
+        var n: usize = 0;
+        while (n < @min(ids.len - from, out.len) and !model.isImage(ids[from + n])) n += 1;
+        if (n == 0) return .{ .n = 0, .bucket = 0 };
         @memcpy(out[0..n], ids[from..][0..n]);
         return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3 };
     }
@@ -1027,4 +1030,20 @@ test "forget cuts each slot holding an image id back to its last mark before the
     try std.testing.expectEqualSlices(u32, a[0..8], s[0].?.st.ids.items);
     try expectRecurrent(&s[0].?.st, &md, 8, 8);
     try std.testing.expectEqualSlices(u32, a[0..10], s[3].?.st.ids.items);
+}
+
+test "a copied draft stops at a picture: its ids are no token a reply can have" {
+    const pic: u32 = 1 << 31 | 5;
+    var out: [model.slots - 1]u32 = undefined;
+    // The reply repeats "10 11 12", which a picture's rows followed: nothing to copy.
+    const right_after = [_]u32{ 10, 11, 12, pic, pic, 20, 10, 11 };
+    try std.testing.expectEqual(@as(usize, 0), Slot.copied(&right_after, 12, &out).n);
+    // One token then the rows: that token alone.
+    const one_before = [_]u32{ 10, 11, 12, 13, pic, pic, 20, 10, 11 };
+    const m = Slot.copied(&one_before, 12, &out);
+    try std.testing.expectEqual(@as(usize, 1), m.n);
+    try std.testing.expectEqual(@as(u32, 13), out[0]);
+    // Text all the way: as many as fit, as before.
+    const text = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 20, 10, 11 };
+    try std.testing.expectEqual(@min(out.len, 5), Slot.copied(&text, 12, &out).n);
 }
