@@ -1763,10 +1763,10 @@ pub const Model = struct {
                     @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
                 }
             }.work;
-            // A decode step's few rows are copied sooner than a queue's workers wake.
-            if (ids.len <= 4) {
-                for (0..ids.len * hp.ple_heads) |i| row(&ctx, i);
-            } else os.parallelFor(ids.len * hp.ple_heads, &ctx, row);
+            // In parallel even for a decode step's 16 rows: a row is a random page of a table far larger than the
+            // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
+            // in a few microseconds (MOTE_TIMING: 1.15 ms a decode step one row after another).
+            os.parallelFor(ids.len * hp.ple_heads, &ctx, row);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
             os.parallelFor(ids.len, &ctx, struct {
