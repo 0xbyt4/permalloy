@@ -20,11 +20,23 @@ const scratch = std.heap.c_allocator;
 /// as mlx-serve caps it.
 const min_pixels = 256 * 256;
 const max_pixels = 1536 * 1536;
+/// The most a picture's file may declare, checked before anything is decoded: a side, and the pixels in all (8192 x
+/// 8192, 256 MiB at four bytes a pixel, the bitmap it is drawn into). Real photos fit; the tower takes at most 1536 x
+/// 1536 of any of them. With both sides at most 16,384 their product and its four bytes a pixel stay far within a usize.
+pub const max_side = 16384;
+pub const max_decoded = 8192 * 8192;
 
 extern "c" fn CFDataCreate(allocator: ?*anyopaque, bytes: [*]const u8, len: isize) ?*anyopaque;
 extern "c" fn CFRelease(object: ?*anyopaque) void;
 extern "c" fn CGImageSourceCreateWithData(data: ?*anyopaque, options: ?*anyopaque) ?*anyopaque;
 extern "c" fn CGImageSourceCreateImageAtIndex(source: ?*anyopaque, index: usize, options: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGImageSourceCopyPropertiesAtIndex(source: ?*anyopaque, index: usize, options: ?*anyopaque) ?*anyopaque;
+extern "c" fn CFDictionaryGetValue(dict: ?*anyopaque, key: ?*const anyopaque) ?*anyopaque;
+extern "c" fn CFNumberGetValue(number: ?*anyopaque, kind: isize, out: *i64) bool;
+extern "c" const kCGImagePropertyPixelWidth: ?*const anyopaque;
+extern "c" const kCGImagePropertyPixelHeight: ?*const anyopaque;
+/// CFNumberType kCFNumberSInt64Type.
+const cf_sint64 = 4;
 extern "c" fn CGImageGetWidth(image: ?*anyopaque) usize;
 extern "c" fn CGImageGetHeight(image: ?*anyopaque) usize;
 extern "c" fn CGColorSpaceCreateDeviceRGB() ?*anyopaque;
@@ -307,11 +319,16 @@ fn decode(bytes: []const u8) !Pixels {
     defer CFRelease(data);
     const source = CGImageSourceCreateWithData(data, null) orelse return error.UnreadableImage;
     defer CFRelease(source);
+    // The size the file declares, from its header, before ImageIO makes an image of it or anything is allocated.
+    const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
+    defer CFRelease(props);
+    try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
     const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
     defer CFRelease(image);
     const w = CGImageGetWidth(image);
     const h = CGImageGetHeight(image);
-    if (w == 0 or h == 0) return error.UnreadableImage;
+    // The image's own size too: it sets the bitmap's.
+    try checkSize(w, h);
     const px = try scratch.alloc(u8, w * h * 4);
     errdefer scratch.free(px);
     const space = CGColorSpaceCreateDeviceRGB();
@@ -324,6 +341,20 @@ fn decode(bytes: []const u8) !Pixels {
     CGContextFillRect(ctx, all);
     CGContextDrawImage(ctx, all, image);
     return .{ .px = px, .w = w, .h = h };
+}
+
+/// One side of the image the header properties `props` describe; none, or not a positive whole number: unreadable.
+fn dimension(props: ?*anyopaque, key: ?*const anyopaque) !usize {
+    var n: i64 = 0;
+    const v = CFDictionaryGetValue(props, key) orelse return error.UnreadableImage;
+    if (!CFNumberGetValue(v, cf_sint64, &n) or n <= 0) return error.UnreadableImage;
+    return @intCast(n);
+}
+
+/// A `w` x `h` picture is decoded only within `max_side` and `max_decoded`.
+fn checkSize(w: usize, h: usize) !void {
+    if (w == 0 or h == 0) return error.UnreadableImage;
+    if (w > max_side or h > max_side or w * h > max_decoded) return error.ImageTooLarge;
 }
 
 /// The height and width an `h` x `w` image is resized to: multiples of `unit` near its own, scaled together to
@@ -416,4 +447,113 @@ fn resize(image: Pixels, w: usize, h: usize) ![]u8 {
         out[(y * w + x) * 4 + c] = if (h == image.h) mid[(y * w + x) * 4 + c] else down.at(y, mid.ptr + x * 4 + c, w * 4, image.h);
     };
     return out;
+}
+
+/// A PNG of `w` x `h` gray pixels of `depth` bits whose zlib stream is `z`.
+fn testPng(a: std.mem.Allocator, w: u32, h: u32, depth: u8, z: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "\x89PNG\r\n\x1a\n");
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    ihdr[8..13].* = .{ depth, 0, 0, 0, 0 };
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |c| {
+        var n: [4]u8 = undefined;
+        std.mem.writeInt(u32, &n, @intCast(c[1].len), .big);
+        try out.appendSlice(a, &n);
+        try out.appendSlice(a, c[0]);
+        try out.appendSlice(a, c[1]);
+        var crc = std.hash.Crc32.init();
+        crc.update(c[0]);
+        crc.update(c[1]);
+        std.mem.writeInt(u32, &n, crc.final(), .big);
+        try out.appendSlice(a, &n);
+    }
+    return out.items;
+}
+
+/// `raw` as a zlib stream of one stored block.
+fn zlibStored(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var z: std.ArrayList(u8) = .empty;
+    try z.appendSlice(a, &.{ 0x78, 0x01, 0x01 });
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u16, len[0..2], @intCast(raw.len), .little);
+    std.mem.writeInt(u16, len[2..4], ~@as(u16, @intCast(raw.len)), .little);
+    try z.appendSlice(a, &len);
+    try z.appendSlice(a, raw);
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(raw), .big);
+    try z.appendSlice(a, &adler);
+    return z.items;
+}
+
+/// `n` zero bytes as a zlib stream: one fixed-Huffman block, a literal 0 then copies of 258 bytes a distance of 1
+/// back (13 bits each), about 160 times smaller than the data.
+fn zlibZeros(a: std.mem.Allocator, n: usize) ![]u8 {
+    const Bits = struct {
+        out: std.ArrayList(u8) = .empty,
+        acc: u64 = 0,
+        held: u6 = 0,
+        fn put(b: *@This(), al: std.mem.Allocator, value: u64, count: u6) !void {
+            b.acc |= value << b.held;
+            b.held += count;
+            while (b.held >= 8) {
+                try b.out.append(al, @truncate(b.acc));
+                b.acc >>= 8;
+                b.held -= 8;
+            }
+        }
+        /// A Huffman code goes most significant bit first.
+        fn code(b: *@This(), al: std.mem.Allocator, value: u64, count: u6) !void {
+            var r: u64 = 0;
+            for (0..count) |i| r |= (value >> @intCast(i) & 1) << @intCast(count - 1 - i);
+            try b.put(al, r, count);
+        }
+    };
+    var b = Bits{};
+    try b.out.appendSlice(a, &.{ 0x78, 0x01 });
+    try b.put(a, 0b011, 3); // the last block, fixed Huffman
+    try b.code(a, 0x30, 8); // literal 0
+    var left = n - 1;
+    while (left >= 258) : (left -= 258) {
+        try b.code(a, 0xC5, 8); // length 258 (symbol 285)
+        try b.code(a, 0, 5); // distance 1
+    }
+    for (0..left) |_| try b.code(a, 0x30, 8);
+    try b.code(a, 0, 7); // end of block
+    try b.put(a, 0, 7); // to a byte's end
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, @intCast((n % 65521) << 16 | 1), .big);
+    try b.out.appendSlice(a, &adler);
+    return b.out.items;
+}
+
+test "a picture is decoded only within the declared-size limits, and a small one still is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 2 x 2 picture decodes; so does one of zeros through the copy stream.
+    const small = try decode(try testPng(a, 2, 2, 8, try zlibStored(a, &.{ 0, 10, 20, 0, 30, 40 })));
+    defer scratch.free(small.px);
+    try std.testing.expectEqual(@as(usize, 2), small.w);
+    try std.testing.expectEqual(@as(usize, 20), small.px[4]);
+    const zeros = try decode(try testPng(a, 300, 200, 8, try zlibZeros(a, 200 * 301)));
+    defer scratch.free(zeros.px);
+    try std.testing.expectEqual(@as(usize, 0), zeros.px[4 * 301]);
+    // About 8 MB that are a whole valid 100,000 x 100,000 picture (1 bit a pixel; 40 GB as the bitmap decode draws
+    // into): refused from the header, before ImageIO makes an image or anything is allocated for it.
+    const bomb = try testPng(a, 100_000, 100_000, 1, try zlibZeros(a, 100_000 * 12_501));
+    const clock = os.nowNs();
+    try std.testing.expectError(error.ImageTooLarge, decode(bomb));
+    try std.testing.expect(os.msSince(clock) < 100);
+    // Past one side, and past the pixels in all.
+    try std.testing.expectError(error.ImageTooLarge, decode(try testPng(a, 16_385, 1, 8, try zlibZeros(a, 16_386))));
+    try std.testing.expectError(error.ImageTooLarge, decode(try testPng(a, 8192, 8193, 1, try zlibZeros(a, 8193 * 1025))));
+    // The limits themselves.
+    try checkSize(max_side, max_decoded / max_side);
+    try checkSize(8192, 8192);
+    try std.testing.expectError(error.ImageTooLarge, checkSize(max_side + 1, 1));
+    try std.testing.expectError(error.ImageTooLarge, checkSize(1, max_side + 1));
+    try std.testing.expectError(error.ImageTooLarge, checkSize(8193, 8192));
+    try std.testing.expectError(error.UnreadableImage, checkSize(0, 5));
 }

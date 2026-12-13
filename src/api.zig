@@ -19,6 +19,17 @@ const images_kept = 32;
 /// The 400s of a request with images, the same on both endpoints.
 const no_tower = "images need the model's vision tower: start mote with --mmproj";
 const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
+const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
+
+/// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
+fn refusal(e: anyerror) ?[]const u8 {
+    return switch (e) {
+        error.OutOfMemory, error.GpuCommandFailed => null,
+        error.NoVisionTower => no_tower,
+        error.ImageTooLarge => too_large,
+        else => bad_image,
+    };
+}
 
 /// `GET /health` once the model has loaded: `images` is whether requests may hold pictures (a vision tower loaded).
 fn health(images: bool) []const u8 {
@@ -136,11 +147,7 @@ pub const Server = struct {
         defer self.lock.unlock();
         if (conn.gone()) return;
         self.requests += 1;
-        if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return switch (e) {
-            error.OutOfMemory, error.GpuCommandFailed => e,
-            error.NoVisionTower => fail(conn, a, 400, null, no_tower),
-            else => fail(conn, a, 400, null, bad_image),
-        };
+        if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
         if (ids.items.len >= self.md.ctx) {
             const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
             return fail(conn, a, 400, "context_length_exceeded", text);
@@ -264,11 +271,7 @@ pub const Server = struct {
         var prompt: []const u32 = ids;
         if (pictures.len > 0) {
             var seen: std.ArrayList(u32) = .fromOwnedSlice(ids);
-            self.see(a, &seen, pictures) catch |e| return switch (e) {
-                error.OutOfMemory, error.GpuCommandFailed => e,
-                error.NoVisionTower => fail(conn, a, 400, null, no_tower),
-                else => fail(conn, a, 400, null, bad_image),
-            };
+            self.see(a, &seen, pictures) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
             prompt = seen.items;
         }
         if (prompt.len >= self.md.ctx) {
@@ -797,4 +800,13 @@ test "/health says whether requests may hold pictures, and keeps its status" {
         try std.testing.expectEqual(images, boolean(field(got, "images")).?);
         try std.testing.expectEqual(@as(usize, 2), got.object.count());
     }
+}
+
+test "a picture refused for its size, or as unreadable, is a 400; the server's own failures are not" {
+    try std.testing.expectEqualStrings(too_large, refusal(error.ImageTooLarge).?);
+    try std.testing.expectEqualStrings("a picture may be at most 16384 pixels on a side and 67108864 pixels in all", too_large);
+    try std.testing.expectEqualStrings(bad_image, refusal(error.UnreadableImage).?);
+    try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
+    try std.testing.expect(refusal(error.OutOfMemory) == null);
+    try std.testing.expect(refusal(error.GpuCommandFailed) == null);
 }

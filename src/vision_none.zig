@@ -9,6 +9,10 @@ const Error = error{ NoVisionTower, OutOfMemory, GpuCommandFailed };
 
 pub const Rows = struct { gh: u32, gw: u32, rows: []f32 };
 
+/// vision.zig's limits on a picture's declared size (no picture gets that far here).
+pub const max_side = 16384;
+pub const max_decoded = 8192 * 8192;
+
 pub const Tower = struct {
     pub fn load(_: std.mem.Allocator, _: gpu.Device, _: *kernels.Kernels, _: []const u8, _: usize) Error!*Tower {
         return error.NoVisionTower;
