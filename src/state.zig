@@ -162,7 +162,7 @@ pub const Slot = struct {
         const match = copied(st.ids.items, token, &copy);
         const found = match.n;
         self.bucket = match.bucket;
-        const room = @min(md.slots, md.ctx - st.ids.items.len);
+        const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, md.ctx - st.ids.items.len);
         const dyn = md.dev.dynamicCaching();
         const no_copy = !md.copy_drafts;
         const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else if (md.policy_old) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else self.fastest(&self.comes, self.draftMs(), room);
@@ -632,6 +632,7 @@ const RH = struct {
         ctx: usize = 1 << 20,
         copy_drafts: bool = true,
         policy_old: bool = false,
+        max_rows: usize = 0,
         speculative: bool = true,
         draft_log: bool = false,
         gpa: std.mem.Allocator = std.heap.page_allocator,

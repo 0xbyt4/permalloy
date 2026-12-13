@@ -680,6 +680,8 @@ pub const Model = struct {
     /// forward and draft times. MOTE_DRAFTLOG: a line per verified draft of the head (its place, its chance under the
     /// head, the head's best chance, whether it came), for the calibration of those chances.
     policy_old: bool = false,
+    /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
+    max_rows: usize = 0,
     draft_log: bool = false,
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
@@ -749,6 +751,7 @@ pub const Model = struct {
         }
         md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("MOTE_SPIN") != null;
+        if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("MOTE_POLICY")) |v| md.policy_old = std.mem.eql(u8, std.mem.span(v), "old");
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
