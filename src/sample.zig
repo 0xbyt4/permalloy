@@ -273,7 +273,7 @@ test "speculative sampling of one row keeps the row's distribution, with a short
     }
 }
 
-test "speculative sampling over chains of 1 to 3 drafts gives the sequences their chances without drafts" {
+test "speculative sampling over chains of 1 to 3 drafts, stopped on their chances, keeps the sequences' chances" {
     // Three tokens after token 0, with and without drafts: the 125 sequences' counts against each other.
     const len = 3;
     const trials = 300_000;
@@ -298,12 +298,17 @@ test "speculative sampling over chains of 1 to 3 drafts gives the sequences thei
         var last: u32 = 0;
         while (n < len) {
             // A forward: the last token and k drafts, each from the head after the one before.
-            const k = 1 + guess.random().uintLessThan(usize, 3);
+            // Up to 1-3 drafts, and the chain stops early after a draft the head gives under 0.4: a stop that
+            // depends on the drafts drawn, as `state.Slot.draftStepwise` makes. Every draft drawn is verified.
+            const cap = 1 + guess.random().uintLessThan(usize, 3);
             var drafts: [3]u32 = undefined;
             var qs: [3]Proposal = undefined;
-            for (0..k) |j| {
-                const head = testRow(if (j == 0) last else drafts[j - 1], true);
-                drafts[j] = s.draft(head[0 .. 2 + j], &qs[j]);
+            var k: usize = 0;
+            while (k < cap) {
+                const head = testRow(if (k == 0) last else drafts[k - 1], true);
+                drafts[k] = s.draft(head[0 .. 2 + k], &qs[k]);
+                k += 1;
+                if (qs[k - 1].of(drafts[k - 1]) < 0.4) break;
             }
             var j: usize = 0;
             while (n < len) : (j += 1) {
@@ -345,4 +350,33 @@ test "speculative sampling at temperature 0 takes the draft exactly when it is t
     try std.testing.expectEqual(@as(usize, 0), s.speculate(&row, null, row[0].id, &q1));
     const q2 = Proposal.one(row[1].id);
     try std.testing.expectEqual(@as(usize, 0), s.speculate(&row, null, row[1].id, &q2));
+}
+
+test "leaving a drawn draft out by its chance biases the tokens" {
+    // One row after token 0: the draft is drawn from the head's 3 best, and the row speculates on it.
+    const trials = 300_000;
+    const row = testRow(0, false);
+    const head = testRow(0, true);
+    var s = Sampler{ .temperature = 1, .top_k = 4, .top_p = 1, .rng = .init(21) };
+    var p: [max_cands]f32 = undefined;
+    const n = s.dist(&row, null, &p);
+    var want: [test_vocab]f64 = @splat(0);
+    for (row[0..n], p[0..n]) |c, w| want[c.id] = w;
+    // `drop`: a draft the head gives under 0.3 is left out, and the row draws from p alone.
+    for ([_]bool{ false, true }) |drop| {
+        var got: [test_vocab]f64 = @splat(0);
+        for (0..trials) |_| {
+            var q: Proposal = .{};
+            const d = s.draft(head[0..3], &q);
+            const t = if (drop and q.of(d) < 0.3) row[s.pick(&row, null)].id else row[s.speculate(&row, null, d, &q)].id;
+            got[t] += 1;
+        }
+        var chi: f64 = 0;
+        for (want, got) |w, g| {
+            if (w == 0) continue;
+            chi += (g - w * trials) * (g - w * trials) / (w * trials);
+        }
+        // At most 4 cells: chi-square's 0.999 point at 3 degrees of freedom is 16.3.
+        if (drop) try std.testing.expect(chi > 16.3) else try std.testing.expect(chi < 16.3);
+    }
 }

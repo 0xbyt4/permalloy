@@ -231,8 +231,9 @@ pub const Slot = struct {
     /// head says how likely it is to come (`by_chance`, measured as the slot goes) far better than its place in the run:
     /// on prose, a draft the head gives 0.9 or more comes 0.92 of the time, one under 0.1 comes 0.39. So the run
     /// goes on while one more draft, at the chance the run's drafts have come at that place (`comes`) times the chance
-    /// that all those before it come, adds tokens faster than the run makes them; then it keeps the drafts (a prefix)
-    /// that make the most tokens a millisecond, the time of the drafts made counted either way. A first draft is
+    /// that all those before it come, adds tokens faster than the run makes them. Greedy drafts are then cut to the
+    /// prefix that makes the most tokens a millisecond, the time of the drafts made counted either way; drawn drafts
+    /// all stay (see the end). A first draft is
     /// made only while the first drafts made lately were worth it (`first_comes`), and every 16th run all the same.
     fn draftStepwise(self: *Slot, md: *model.Model, ids: *[model.slots]u32, room: usize, drawn: bool) !usize {
         const st = &self.st;
@@ -275,6 +276,11 @@ pub const Slot = struct {
             tokens[i] = tokens[i - 1] + chance;
             k = i;
         }
+        // Drafts drawn for speculative sampling all go into the forward. A draft left out for its value (its chance
+        // under the head, or the drafts after it) would bias the tokens: the acceptance rule is exact only for a draft
+        // that is verified whatever it is. Whether to draw one more may depend on the drafts before; leaving one out
+        // may not. Greedy drafts, and drafts that stand only when the row's own draw gives them, may be left out.
+        if (drawn) return k + 1;
         // The prefix of the drafts made that makes the most tokens a millisecond.
         const made: f32 = @floatFromInt(k);
         var keep: usize = 0;
