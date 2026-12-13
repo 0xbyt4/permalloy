@@ -665,6 +665,11 @@ pub const Model = struct {
     qos: bool = false,
     /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
+    /// MOTE_POLICY=old: the draft count from the fixed cost of a draft (`state.Slot.plan`), not from the measured
+    /// forward and draft times. MOTE_DRAFTLOG: a line per verified draft of the head (its place, its chance under the
+    /// head, the head's best chance, whether it came), for the calibration of those chances.
+    policy_old: bool = false,
+    draft_log: bool = false,
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
@@ -733,6 +738,8 @@ pub const Model = struct {
         }
         md.qos = if (std.c.getenv("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = std.c.getenv("MOTE_SPIN") != null;
+        if (std.c.getenv("MOTE_POLICY")) |v| md.policy_old = std.mem.eql(u8, std.mem.span(v), "old");
+        md.draft_log = std.c.getenv("MOTE_DRAFTLOG") != null;
         if (std.c.getenv("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
@@ -1971,6 +1978,11 @@ pub const Model = struct {
         var rel: c_int = 0;
         _ = pthread_get_qos_class_np(std.c.pthread_self(), &qos, &rel);
         std.debug.print("timing reference: output projection, 1 row, ms: {d:.3} {d:.3} {d:.3} {d:.3} {d:.3} median {d:.3}; thread qos 0x{x}\n", .{ times[0], times[1], times[2], times[3], times[4], sorted[2], qos });
+    }
+
+    /// The host's clock, in milliseconds.
+    pub fn nowMs() f64 {
+        return metal.hostSeconds() * 1000;
     }
 
     /// MOTE_ROWS: the rows of the next decode forward, 0 for the slot's own plan.

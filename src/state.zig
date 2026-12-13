@@ -31,6 +31,12 @@ const copy_window = 8192;
 /// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
 const copy_far = 32;
 const copy_buckets = 4;
+/// A decode forward's time by its rows (1 to `model.slots`), against one row's, as measured on an M5 Pro at 7K tokens:
+/// 11.3, 15.4, 19.3 and 23.8 ms, then 0.38 more a row. Only for row counts not timed yet: the slot times what it runs.
+const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87 };
+/// Until it is timed: one row's forward, and a pass of the MTP head against it.
+const forward_prior_ms = 11.3;
+const draft_ratio = 0.11;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -65,6 +71,18 @@ pub const Slot = struct {
     copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
     copying: bool = false,
     bucket: usize = 0,
+    /// Moving averages of the slot's decode forwards' times by rows (0: not timed yet) and of a pass of the MTP head,
+    /// in ms; the draft count is the one that makes the most tokens a millisecond by them (`fastest`).
+    forward_ms: [model.slots]f32 = @splat(0),
+    draft_ms: f32 = 0,
+    /// How often a head draft comes by its chance under the head (tenths): a moving average, from the rates measured
+    /// on prose (`draftStepwise`). And the expected rate of the first draft of a run, as those predict it, over the
+    /// runs that made one.
+    by_chance: [10]f32 = .{ 0.3, 0.45, 0.5, 0.55, 0.57, 0.58, 0.6, 0.65, 0.7, 0.9 },
+    first_comes: f32 = 0.8,
+    /// Each draft's chance under the head that drew it and the head's best chance, for MOTE_DRAFTLOG.
+    chance: [model.slots - 1]f32 = undefined,
+    top_chance: [model.slots - 1]f32 = undefined,
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
     runs: usize = 0,
     made: usize = 0,
@@ -109,8 +127,15 @@ pub const Slot = struct {
         if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
         if (self.row < self.drafted) {
             const came = stands(self.drafts[self.row], token);
+            if (md.draft_log and !self.copying) {
+                std.debug.print("draftlog {d} {d:.4} {d:.4} {d}\n", .{ self.row + 1, self.chance[self.row], self.top_chance[self.row], @intFromBool(came) });
+            }
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
+            if (!self.copying) {
+                const bin = &self.by_chance[chanceBin(self.chance[self.row])];
+                bin.* += (@as(f32, @floatFromInt(@intFromBool(came))) - bin.*) / 32;
+            }
             if (came and !self.copying and model.clock.on) {
                 model.clock.came += 1;
                 for (model.shortlists, &model.clock.short_came) |l, *c| c.* += @intFromBool(!model.inShortlist(l, token, st.ids.items, &.{}));
@@ -132,9 +157,9 @@ pub const Slot = struct {
         self.bucket = match.bucket;
         const room = @min(md.slots, md.ctx - st.ids.items.len);
         const dyn = md.dev.dynamicCaching();
-        const by_head = if (md.hp.mtp) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else Plan{ .n = 1, .rate = 1 };
         const no_copy = !md.copy_drafts;
-        const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found));
+        const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else if (md.policy_old) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else self.fastest(&self.comes, self.draftMs(), room);
+        const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else if (md.policy_old) plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found)) else self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
         self.copying = by_copy.rate > by_head.rate;
         var n = if (self.copying) by_copy.n else by_head.n;
         // Every so often one more is made all the same: its chance is only known from trying.
@@ -146,10 +171,14 @@ pub const Slot = struct {
             self.copying = false;
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
+        const stepwise = md.hp.mtp and !md.policy_old and !self.copying and forced == 0;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
             for (1..n) |i| self.proposals[i - 1] = .one(ids[i]);
+        } else if (stepwise) {
+            n = try self.draftStepwise(md, &ids, room, drawn);
         } else for (1..n) |i| {
+            const t0 = model.Model.nowMs();
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
@@ -158,12 +187,17 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
+            average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
+            self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
                 model.clock.made += 1;
                 for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
             }
         }
+        const t0 = model.Model.nowMs();
         try md.forward(st, ids[0..n], 0, true);
+        average(&self.forward_ms[n - 1], @floatCast(model.Model.nowMs() - t0));
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
         st.cur = 0;
@@ -174,6 +208,111 @@ pub const Slot = struct {
     }
 
     const Plan = struct { n: usize, rate: f32 };
+
+    /// The draft count (as a run's tokens, 1 to `limit`) that makes the most tokens a millisecond: a run of n has 1 +
+    /// sum over k < n of the chance that the first k drafts all come, and costs the forward of n rows and n - 1
+    /// drafts of `draft` ms each. The rate is in tokens a forward of one row's time, as `plan`'s.
+    fn fastest(self: *const Slot, comes: []const f32, draft: f32, limit: usize) Plan {
+        const one = self.forwardMs(1);
+        var chance: f32 = 1;
+        var tokens: f32 = 1;
+        var out = Plan{ .n = 1, .rate = 1 };
+        var n: usize = 2;
+        while (n <= limit) : (n += 1) {
+            chance *= comes[n - 2];
+            tokens += chance;
+            const rate = tokens * one / (self.forwardMs(n) + @as(f32, @floatFromInt(n - 1)) * draft);
+            if (rate > out.rate) out = .{ .n = n, .rate = rate };
+        }
+        return out;
+    }
+
+    /// The head's drafts behind `ids[0]`, one at a time, into `ids[1..]`: the run's rows. A draft's chance under the
+    /// head says how likely it is to come (`by_chance`, measured as the slot goes) far better than its place in the run:
+    /// on prose, a draft the head gives 0.9 or more comes 0.92 of the time, one under 0.1 comes 0.39. So the run
+    /// goes on while one more draft, at the chance the run's drafts have come at that place (`comes`) times the chance
+    /// that all those before it come, adds tokens faster than the run makes them; then it keeps the drafts (a prefix)
+    /// that make the most tokens a millisecond, the time of the drafts made counted either way. A first draft is
+    /// made only while the first drafts made lately were worth it (`first_comes`), and every 16th run all the same.
+    fn draftStepwise(self: *Slot, md: *model.Model, ids: *[model.slots]u32, room: usize, drawn: bool) !usize {
+        const st = &self.st;
+        const draft = self.draftMs();
+        const one = self.forwardMs(1);
+        // A first draft pays when it comes more often than its row and its pass cost against a forward of one row.
+        if (room < 2) return 1;
+        if (self.first_comes * one < self.forwardMs(2) - one + draft and self.runs % 16 != 0) return 1;
+        var tokens: [model.slots]f32 = undefined;
+        tokens[0] = 1;
+        var chance: f32 = 1;
+        var k: usize = 0;
+        while (k + 1 < room) {
+            // One more: worth it while what it adds beats the run's rate so far.
+            if (k > 0) {
+                const gain = chance * self.comes[k];
+                const time = self.forwardMs(k + 1) + @as(f32, @floatFromInt(k)) * draft;
+                if (gain * time < tokens[k] * (self.forwardMs(k + 2) - self.forwardMs(k + 1) + draft)) break;
+            }
+            const t0 = model.Model.nowMs();
+            const i = k + 1;
+            if (drawn) {
+                var cands: [sample.max_cands]model.Cand = undefined;
+                const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
+                ids[i] = self.sampler.?.draft(cands[0..got], &self.proposals[i - 1]);
+            } else {
+                ids[i] = try md.draft(st, ids[i - 1], i - 1);
+                self.proposals[i - 1] = .one(ids[i]);
+            }
+            average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
+            self.top_chance[i - 1] = self.proposals[i - 1].p[0];
+            if (model.clock.on) {
+                model.clock.made += 1;
+                for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+            }
+            const comes = self.by_chance[chanceBin(self.chance[i - 1])];
+            if (i == 1) self.first_comes += (comes - self.first_comes) / 16;
+            chance *= comes;
+            tokens[i] = tokens[i - 1] + chance;
+            k = i;
+        }
+        // The prefix of the drafts made that makes the most tokens a millisecond.
+        const made: f32 = @floatFromInt(k);
+        var keep: usize = 0;
+        var best_rate: f32 = 0;
+        for (0..k + 1) |m| {
+            const rate = tokens[m] / (self.forwardMs(m + 1) + made * draft);
+            if (rate > best_rate) {
+                best_rate = rate;
+                keep = m;
+            }
+        }
+        return keep + 1;
+    }
+
+    fn chanceBin(chance: f32) usize {
+        return @min(9, @as(usize, @intFromFloat(@max(0, chance) * 10)));
+    }
+
+    /// A forward of `rows` rows, in ms: as timed, else from the nearest row count timed (or the prior) by `row_ratio`.
+    fn forwardMs(self: *const Slot, rows: usize) f32 {
+        if (self.forward_ms[rows - 1] != 0) return self.forward_ms[rows - 1];
+        var near: ?usize = null;
+        for (self.forward_ms, 1..) |ms, r| {
+            if (ms == 0) continue;
+            if (near == null or @abs(@as(isize, @intCast(r)) - @as(isize, @intCast(rows))) < @abs(@as(isize, @intCast(near.?)) - @as(isize, @intCast(rows)))) near = r;
+        }
+        const r = near orelse return forward_prior_ms * row_ratio[rows - 1];
+        return self.forward_ms[r - 1] * row_ratio[rows - 1] / row_ratio[r - 1];
+    }
+
+    fn draftMs(self: *const Slot) f32 {
+        return if (self.draft_ms != 0) self.draft_ms else draft_ratio * self.forwardMs(1);
+    }
+
+    /// A moving average over about the last 8 values; the first value starts it.
+    fn average(avg: *f32, value: f32) void {
+        avg.* = if (avg.* == 0) value else avg.* + (value - avg.*) / 8;
+    }
 
     /// How many tokens a run has with a source of drafts that come as often as `comes` says (those before one too),
     /// each costing `cost` forwards of one token, at most `limit` tokens: one more draft is worth its cost while the
@@ -384,4 +523,18 @@ test "drafts never change the tokens that come" {
     }
     // The drafts did stand, often: the test ran forwards of several tokens.
     try std.testing.expect(stood > 1000);
+}
+
+test "the draft count makes the most tokens a millisecond, and none when drafts rarely come" {
+    var slot: Slot = .{ .st = undefined };
+    // The times measured at 7K: 11.3, 15.4, 19.3 and 23.8 ms for 1 to 4 rows; a draft 1.25 ms.
+    slot.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 0, 0 };
+    // 0.7 a draft: 2 rows make 1.7 tokens in 16.65 ms (0.102 a ms), 3 rows 2.19 in 21.8 (0.100).
+    try std.testing.expectEqual(@as(usize, 2), slot.fastest(&@as([model.slots - 1]f32, @splat(0.7)), 1.25, 4).n);
+    // 0.78: 3 rows make 2.39 tokens in 21.8 ms (0.110 a ms), more than 2 rows (0.107) or 4 (0.104).
+    try std.testing.expectEqual(@as(usize, 3), slot.fastest(&@as([model.slots - 1]f32, @splat(0.78)), 1.25, 4).n);
+    // 0.3: a draft is not worth its time (1.3 tokens in 16.65 ms against 1 in 11.3).
+    try std.testing.expectEqual(@as(usize, 1), slot.fastest(&@as([model.slots - 1]f32, @splat(0.3)), 1.25, 4).n);
+    // A row count not timed yet comes from the nearest timed one by the ratios measured: 5 rows from 4.
+    try std.testing.expectApproxEqAbs(@as(f32, 23.8 * 2.49 / 2.106), slot.forwardMs(5), 1e-3);
 }
