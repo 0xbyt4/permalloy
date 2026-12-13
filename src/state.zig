@@ -185,7 +185,12 @@ pub const Slot = struct {
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
-                ids[i] = self.sampler.?.draft(cands[0..got], &self.proposals[i - 1]);
+                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[1..i] }, &self.proposals[i - 1]);
+                if (self.proposals[i - 1].n == 0) {
+                    n = i;
+                    break;
+                }
+                ids[i] = self.sampler.?.drawFrom(&self.proposals[i - 1]);
             } else {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
@@ -262,13 +267,15 @@ pub const Slot = struct {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
                 const q = &self.proposals[i - 1];
-                self.sampler.?.propose(cands[0..got], q);
+                self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[1..i] }, q);
                 average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
                 // Before the draw: the chance this draft comes as q predicts it (each token's chance under q, through
                 // `by_chance`, weighted by q). The draft goes into the forward only if that pays its row, the head's
                 // pass being spent either way. This looks at q, not at the draft, so it keeps the sampling exact.
                 var expected: f32 = 0;
                 for (q.p[0..q.n]) |w| expected += w * self.by_chance[chanceBin(w)];
+                // Every candidate banned: nothing to draw.
+                if (q.n == 0) break;
                 if (i == 1) self.first_comes += (expected - self.first_comes) / 16;
                 const time = self.forwardMs(i) + @as(f32, @floatFromInt(i)) * draft;
                 if (chance * expected * time < tokens[k] * (self.forwardMs(i + 1) - self.forwardMs(i))) break;

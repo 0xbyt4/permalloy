@@ -416,7 +416,9 @@ pub const Run = struct {
         const md = r.server.md;
         const tm = &model.clock;
         const t0 = os.nowNs();
-        // The slot draws its drafts with this request's sampler.
+        // The slot draws its drafts with this request's sampler, its bias and penalties included.
+        r.sampler.bias = r.bias;
+        r.sampler.penalty = r.penalty;
         r.slot.sampler = &r.sampler;
         if (r.last) |token| try r.slot.next(md, token);
         const t1 = os.nowNs();
@@ -501,11 +503,9 @@ pub const Run = struct {
 };
 
 /// A logit `/completion` adds to (false in a request: never sampled).
-pub const Bias = struct { id: u32, by: f32 };
+pub const Bias = sample.Bias;
 
-/// llama.cpp's penalties sampler: over the last `last_n` tokens, each one's logit is divided by `repeat` (multiplied
-/// where not positive), less `frequency` per time it occurs and `presence` once.
-pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
+pub const Penalty = sample.Penalty;
 
 const Change = struct { old: f32, new: f32 };
 

@@ -20,6 +20,10 @@ pub const Sampler = struct {
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
     order: []const Stage = &mote_order,
+    /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
+    /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
+    bias: []const Bias = &.{},
+    penalty: Penalty = .{},
 
     /// Which of `cands` (best first) to emit. `lse`: the log of the sum of every token's exponential at temperature
     /// 1, given when the candidates stand for the whole vocabulary: a top-p before any cut then takes its share of
@@ -69,6 +73,18 @@ pub const Sampler = struct {
     /// The chain's distribution over the head's candidates `cands` (best first), into `q`, nothing drawn yet: a
     /// caller may decide on `q` whether to draw a draft at all (`draftFrom`), as that does not depend on the draft.
     pub fn propose(self: *const Sampler, cands: []const Cand, q: *Proposal) void {
+        self.proposeFor(cands, .{}, q);
+    }
+
+    /// As `propose`, after the request's penalties (over `history`, the tokens before the draft) and logit bias: a
+    /// banned candidate (bias -inf) is left out. q is still exactly the distribution `drawFrom` draws from.
+    pub fn proposeFor(self: *const Sampler, raw: []const Cand, history: History, q: *Proposal) void {
+        var buf: [max_cands]Cand = undefined;
+        const cands = self.adjusted(raw, history, &buf);
+        if (cands.len == 0) {
+            q.n = 0;
+            return;
+        }
         var p: [max_cands]f32 = undefined;
         const n = self.dist(cands, null, &p);
         q.n = n;
@@ -87,6 +103,39 @@ pub const Sampler = struct {
             if (left < 0) return id;
         }
         return q.ids[q.n - 1];
+    }
+
+    /// `raw` (best first) after the penalties and the bias, best first again, banned ones left out, into `buf`.
+    fn adjusted(self: *const Sampler, raw: []const Cand, history: History, buf: *[max_cands]Cand) []Cand {
+        const p = self.penalty;
+        const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+        if (self.bias.len == 0 and !penalised) {
+            @memcpy(buf[0..raw.len], raw);
+            return buf[0..raw.len];
+        }
+        var n: usize = 0;
+        for (raw) |c| {
+            var v = c.logit;
+            if (penalised) {
+                const seen = history.count(c.id, p.last_n);
+                if (seen > 0) {
+                    v = if (v <= 0) v * p.repeat else v / p.repeat;
+                    v -= @as(f32, @floatFromInt(seen)) * p.frequency + p.presence;
+                }
+            }
+            for (self.bias) |b| if (b.id == c.id) {
+                v += b.by;
+            };
+            if (std.math.isNegativeInf(v) or std.math.isNan(v)) continue;
+            buf[n] = .{ .id = c.id, .logit = v };
+            n += 1;
+        }
+        std.mem.sort(Cand, buf[0..n], {}, struct {
+            fn better(_: void, a: Cand, b: Cand) bool {
+                return a.logit > b.logit or (a.logit == b.logit and a.id < b.id);
+            }
+        }.better);
+        return buf[0..n];
     }
 
     /// The token of a row that has a draft behind it: speculative sampling. The row's own distribution p is the
@@ -163,6 +212,27 @@ pub const Sampler = struct {
             },
         };
         return .{ .n = n, .temp = temp };
+    }
+};
+
+/// A logit change of `/completion`'s logit_bias (-inf: a ban).
+pub const Bias = struct { id: u32, by: f32 };
+
+/// llama.cpp's penalties sampler: over the last `last_n` tokens, each one's logit is divided by `repeat` (multiplied
+/// where not positive), less `frequency` per time it occurs and `presence` once.
+pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
+
+/// The tokens before a draft: the state's (`a`), then the drafts before it in the run (`b`).
+pub const History = struct {
+    a: []const u32 = &.{},
+    b: []const u32 = &.{},
+
+    /// How often `id` is among the last `last_n`.
+    fn count(h: History, id: u32, last_n: usize) usize {
+        const from_b = h.b[h.b.len - @min(h.b.len, last_n) ..];
+        const rest = last_n - from_b.len;
+        const from_a = h.a[h.a.len - @min(h.a.len, rest) ..];
+        return std.mem.count(u32, from_a, &.{id}) + std.mem.count(u32, from_b, &.{id});
     }
 };
 
@@ -394,4 +464,31 @@ test "leaving a drawn draft out by its chance biases the tokens" {
         // At most 4 cells: chi-square's 0.999 point at 3 degrees of freedom is 16.3.
         if (drop) try std.testing.expect(chi > 16.3) else try std.testing.expect(chi < 16.3);
     }
+}
+
+test "the head's candidates take the request's bans and penalties before a draft is drawn" {
+    const head = testRow(1, true);
+    const banned = head[0].id;
+    var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(41) };
+    s.bias = &.{.{ .id = banned, .by = -std.math.inf(f32) }};
+    var q: Proposal = .{};
+    s.proposeFor(&head, .{}, &q);
+    try std.testing.expectEqual(@as(f32, 0), q.of(banned));
+    for (0..1000) |_| try std.testing.expect(s.drawFrom(&q) != banned);
+    // A presence penalty on the token seen in the history (here among the drafts before) lowers its chance.
+    s.bias = &.{};
+    var plain: Proposal = .{};
+    s.proposeFor(&head, .{}, &plain);
+    s.penalty = .{ .last_n = 4, .presence = 1.5 };
+    var after: Proposal = .{};
+    s.proposeFor(&head, .{ .a = &.{ 7, 7 }, .b = &.{head[1].id} }, &after);
+    try std.testing.expect(after.of(head[1].id) < plain.of(head[1].id));
+    // Every candidate banned: nothing to draw.
+    var all: [test_vocab]Bias = undefined;
+    for (&all, head) |*b, c| b.* = .{ .id = c.id, .by = -std.math.inf(f32) };
+    s.bias = &all;
+    s.penalty = .{};
+    var none: Proposal = .{};
+    s.proposeFor(&head, .{}, &none);
+    try std.testing.expectEqual(@as(usize, 0), none.n);
 }
