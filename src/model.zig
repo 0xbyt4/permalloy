@@ -1788,7 +1788,8 @@ pub const Model = struct {
         var wait = false;
         var first: ?metal.Commands = null;
         for (steps, 0..) |step, i| {
-            if (i == early_steps and md.profile == null) {
+            // A draft's few dispatches go in one command buffer: a second one only adds its commit and wait.
+            if (i == early_steps and md.profile == null and !which.drafting()) {
                 cmds.commit();
                 first = cmds;
                 cmds = md.dev.concurrent();
