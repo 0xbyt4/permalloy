@@ -166,8 +166,11 @@ pub const Kernels = struct {
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
         // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
-        // MOTE_MV_COLS_ROWS (exploration only): the most activation rows the column-major walk takes (default 2).
-        const cols_rows: usize = if (std.c.getenv("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
+        // The most activation rows the column-major walk takes. On an M5 a verify forward's 2 rows run faster striped
+        // (MOTE_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
+        // rows of activations cost simdgroups in flight. MOTE_MV_COLS_ROWS overrides it (exploration only).
+        const cols_default: usize = if (self.dev.matrixUnits()) 1 else 2;
+        const cols_rows: usize = if (std.c.getenv("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
