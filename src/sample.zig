@@ -94,15 +94,19 @@ pub const Sampler = struct {
         }
     }
 
-    /// A draft drawn from `q` (as `propose` filled it).
+    /// A draft drawn from `q` (as `propose` filled it). When rounding leaves the draw past every weight, the last
+    /// candidate with a weight above 0: never one q gives no chance.
     pub fn drawFrom(self: *Sampler, q: *const Proposal) u32 {
         if (q.n == 1) return q.ids[0];
         var left = self.rng.random().float(f32);
+        var last: u32 = q.ids[0];
         for (q.p[0..q.n], q.ids[0..q.n]) |w, id| {
+            if (w <= 0) continue;
+            last = id;
             left -= w;
             if (left < 0) return id;
         }
-        return q.ids[q.n - 1];
+        return last;
     }
 
     /// `raw` (best first) after the penalties and the bias, best first again, banned ones left out, into `buf`.
@@ -153,6 +157,8 @@ pub const Sampler = struct {
             if (c.id == draft_id) break i;
         } else null;
         const q_draft = q.of(draft_id);
+        // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
+        if (q_draft <= 0) return self.pick(cands, lse);
         if (at) |i| {
             if (p[i] >= q_draft) return i;
             if (self.rng.random().float(f32) * q_draft < p[i]) return i;
@@ -464,6 +470,33 @@ test "leaving a drawn draft out by its chance biases the tokens" {
         // At most 4 cells: chi-square's 0.999 point at 3 degrees of freedom is 16.3.
         if (drop) try std.testing.expect(chi > 16.3) else try std.testing.expect(chi < 16.3);
     }
+}
+
+test "a draw never gives a candidate q gives no chance, and a draft q gave none leaves the row to p" {
+    var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(31) };
+    // Weights that sum short of 1, as rounding can leave them: the draw often runs past them all.
+    var q = Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 0, 1, 2 };
+    q.p[0..3].* = .{ 0.3, 0.3, 0 };
+    for (0..10_000) |_| try std.testing.expect(s.drawFrom(&q) != 2);
+    // A draft with q 0 on it: the row's token must have p's distribution, not be the draft every time.
+    const row = testRow(2, false);
+    var p: [max_cands]f32 = undefined;
+    const n = s.dist(&row, null, &p);
+    var want: [test_vocab]f64 = @splat(0);
+    for (row[0..n], p[0..n]) |c, w| want[c.id] = w;
+    var zero = Proposal{ .n = 1 };
+    zero.ids[0] = row[1].id;
+    zero.p[0] = 0;
+    const trials = 100_000;
+    var got: [test_vocab]f64 = @splat(0);
+    for (0..trials) |_| got[row[s.speculate(&row, null, row[0].id, &zero)].id] += 1;
+    var chi: f64 = 0;
+    for (want, got) |w, g| if (w > 0) {
+        chi += (g - w * trials) * (g - w * trials) / (w * trials);
+    };
+    // 5 cells, 4 degrees of freedom: chi-square's 0.999 point is 18.5.
+    try std.testing.expect(chi < 18.5);
 }
 
 test "the head's candidates take the request's bans and penalties before a draft is drawn" {
