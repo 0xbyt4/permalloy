@@ -101,6 +101,15 @@ pub const Clock = struct {
     pick_ns: u64 = 0,
     next_ns: u64 = 0,
     tokens: u64 = 0,
+    /// Head drafts, made and come, whose token a candidate shortlist of the head's output would miss (`shortlists`).
+    short_made: [shortlists.len]u64 = @splat(0),
+    short_came: [shortlists.len]u64 = @splat(0),
+    made: u64 = 0,
+    came: u64 = 0,
+    /// Decode forwards by their rows (index: rows - 1): how many, their GPU time and their wait.
+    by_rows: [slots]u64 = @splat(0),
+    by_rows_gpu_ns: [slots]u64 = @splat(0),
+    by_rows_wait_ns: [slots]u64 = @splat(0),
 
     fn kind(which: Program) usize {
         return switch (which) {
@@ -111,6 +120,19 @@ pub const Clock = struct {
     }
 };
 pub var clock: Clock = .{};
+
+/// MOTE_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
+/// specials, and with `seen` every token of the conversation so far.
+pub const Shortlist = struct { below: u32, seen: bool };
+pub const shortlists = [_]Shortlist{ .{ .below = 32768, .seen = false }, .{ .below = 65536, .seen = false }, .{ .below = 98304, .seen = false }, .{ .below = 16384, .seen = true }, .{ .below = 32768, .seen = true }, .{ .below = 65536, .seen = true } };
+
+/// Whether shortlist `l` holds `id` when the conversation is `past` then `more`. Specials (ids from 248044) are in
+/// every one.
+pub fn inShortlist(l: Shortlist, id: u32, past: []const u32, more: []const u32) bool {
+    if (id < l.below or id >= 248044) return true;
+    if (!l.seen) return false;
+    return std.mem.indexOfScalar(u32, past, id) != null or std.mem.indexOfScalar(u32, more, id) != null;
+}
 
 /// An image as a prompt holds it: `gh * gw` tokens of id `id`, row by row of its grid, each embedded as its row
 /// of `rows` (src/vision.zig makes them).
@@ -601,6 +623,17 @@ pub const Model = struct {
     /// Drafts copied from the text where it repeats (`--no-copy`: none; with `--no-mtp`, no drafting at all).
     copy_drafts: bool = true,
     forwards: [Program.count]usize = @splat(0),
+    /// MOTE_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
+    /// and the head's drafts (empty: the slot's own plan).
+    force_rows: [8]u8 = @splat(0),
+    force_count: usize = 0,
+    force_at: usize = 0,
+    /// MOTE_SKIP (benchmarks only, the output is then wrong): comma-separated step-name prefixes a decode forward
+    /// leaves out, so that a family's share of a forward is the time it saves.
+    skip: ?[]const u8 = null,
+    /// MOTE_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
+    /// share_counts[m * 64 + distinct].
+    share: ?Buf = null,
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
@@ -641,7 +674,17 @@ pub const Model = struct {
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
+            .skip = if (std.c.getenv("MOTE_SKIP")) |v| std.mem.span(v) else null,
+            .share = if (std.c.getenv("MOTE_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
+        if (md.share) |b| @memset(b.bytes(), 0);
+        if (std.c.getenv("MOTE_ROWS")) |v| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            while (it.next()) |r| : (md.force_count += 1) {
+                if (md.force_count == md.force_rows.len) break;
+                md.force_rows[md.force_count] = std.fmt.parseInt(u8, r, 10) catch 1;
+            }
+        }
         clock.on = std.c.getenv("MOTE_TIMING") != null;
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
@@ -1210,6 +1253,9 @@ pub const Model = struct {
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
                 fx(0, s.route), fx(1, s.pick), fx(2, s.x), try b.param(3, "ffn_gate_inp_shexp.weight"), fx(4, s.shared_gate),
             });
+            if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
+                try b.kernel("moe_share", &.{mac("PICKS", hp.picks)}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{ fx(0, s.pick), fx(1, counts), fx(2, b.ctl) });
+            };
             try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
             if (b.m > max_rows) {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
@@ -1394,7 +1440,7 @@ pub const Model = struct {
     }
 
     /// MOTE_TIMING: the request's time by part, then reset.
-    pub fn timingReport(_: *Model) void {
+    pub fn timingReport(md: *Model) void {
         if (!clock.on) return;
         const t = &clock;
         const names = [_][]const u8{ "decode", "prefill", "mtp-head" };
@@ -1406,10 +1452,35 @@ pub const Model = struct {
                 ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n),
             });
         }
+        for (t.by_rows, 0..) |n, i| {
+            if (n == 0) continue;
+            std.debug.print("timing decode rows {d}: {d} forwards, ms each: gpu {d:.3} wait {d:.3}\n", .{ i + 1, n, ms(t.by_rows_gpu_ns[i], n), ms(t.by_rows_wait_ns[i], n) });
+        }
+        if (md.share) |b| {
+            const counts = b.as(u32);
+            for (2..slots + 1) |m| {
+                var layers: u64 = 0;
+                var sum: u64 = 0;
+                for (0..64) |u| {
+                    layers += counts[m * 64 + u];
+                    sum += @as(u64, counts[m * 64 + u]) * u;
+                }
+                if (layers == 0) continue;
+                std.debug.print("timing share rows {d}: {d} layer-forwards, {d:.2} distinct experts of {d} picks; histogram", .{ m, layers, per(sum, layers), m * md.hp.picks });
+                for (0..64) |u| if (counts[m * 64 + u] != 0) std.debug.print(" {d}:{d}", .{ u, counts[m * 64 + u] });
+                std.debug.print("\n", .{});
+            }
+            @memset(b.bytes(), 0);
+        }
         std.debug.print("timing tokens: {d}, ms per token: next {d:.3} (slot step {d:.3}, top {d:.3}, pick {d:.4}); top {d:.3} ms a call; drafts {d}, {d:.3} ms each (head run + top); state copies {d}\n", .{
             t.tokens, ms(t.next_ns, t.tokens), ms(t.step_ns, t.tokens), ms(t.top_ns, t.tokens), ms(t.pick_ns, t.tokens),
             ms(t.top_ns, t.tops), t.drafts, ms(t.draft_ns, t.drafts), t.blits,
         });
+        if (t.made > 0) {
+            std.debug.print("timing shortlists: head drafts {d} made, {d} came; missed made/came:", .{ t.made, t.came });
+            for (shortlists, t.short_made, t.short_came) |l, m, c| std.debug.print(" <{d}{s} {d}/{d}", .{ l.below / 1024, if (l.seen) "K+seen" else "K", m, c });
+            std.debug.print("\n", .{});
+        }
         t.* = .{ .on = true };
     }
 
@@ -1664,6 +1735,7 @@ pub const Model = struct {
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when != .always and !sparse) continue;
+            if (md.skip) |skip| if (which != .chunk and which != .chunk_small and skipped(skip, step.name)) continue;
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
             if (step.rows) |r| groups[r.axis] = (n * r.mul + r.per - 1) / r.per + r.plus;
             cmds.setPipeline(step.launch.pipeline);
@@ -1705,8 +1777,27 @@ pub const Model = struct {
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
+            if (k == 0 and n <= slots) {
+                clock.by_rows[n - 1] += 1;
+                clock.by_rows_gpu_ns[n - 1] += @intFromFloat(gpu * 1e9);
+                clock.by_rows_wait_ns[n - 1] += t_end - t_commit;
+            }
         }
         md.forwards[@intFromEnum(which)] += 1;
+    }
+
+    /// MOTE_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
+    pub fn forcedRows(md: *Model) usize {
+        if (md.force_count == 0) return 0;
+        defer md.force_at += 1;
+        return md.force_rows[md.force_at % md.force_count];
+    }
+
+    /// Whether MOTE_SKIP's list `skip` has a prefix of step `name`.
+    fn skipped(skip: []const u8, name: []const u8) bool {
+        var it = std.mem.tokenizeScalar(u8, skip, ',');
+        while (it.next()) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
+        return false;
     }
 
     /// to = from, on the GPU.

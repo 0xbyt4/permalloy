@@ -166,7 +166,9 @@ pub const Kernels = struct {
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
         // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
-        const cols_want: usize = if (!coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
+        // MOTE_MV_COLS_ROWS (exploration only): the most activation rows the column-major walk takes (default 2).
+        const cols_rows: usize = if (std.c.getenv("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2 else 2;
+        const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
         // ssm_beta_alpha [2048, 64]) starve cores with 1 simdgroup/row: split K across KSG simdgroups in a threadgroup.
@@ -180,6 +182,10 @@ pub const Kernels = struct {
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
         var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        // MOTE_MV_RPT (exploration only): weight rows a simdgroup of a plain matvec of more than one activation row.
+        if (std.c.getenv("MOTE_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
+            rpt = std.fmt.parseInt(usize, std.mem.span(v), 10) catch rpt;
+        };
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;

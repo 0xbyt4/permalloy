@@ -105,6 +105,10 @@ pub const Slot = struct {
             const came = self.drafts[self.row] == token;
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
+            if (came and !self.copying and model.clock.on) {
+                model.clock.came += 1;
+                for (model.shortlists, &model.clock.short_came) |l, *c| c.* += @intFromBool(!model.inShortlist(l, token, st.ids.items, &.{}));
+            }
             if (came) {
                 self.row += 1;
                 self.came += 1;
@@ -130,9 +134,20 @@ pub const Slot = struct {
         // Every so often one more is made all the same: its chance is only known from trying.
         self.runs += 1;
         if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
+        const forced = md.forcedRows();
+        if (forced != 0 and md.hp.mtp) {
+            n = @max(1, @min(forced, room));
+            self.copying = false;
+        }
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
-        } else for (1..n) |i| ids[i] = try md.draft(st, ids[i - 1], i - 1);
+        } else for (1..n) |i| {
+            ids[i] = try md.draft(st, ids[i - 1], i - 1);
+            if (model.clock.on) {
+                model.clock.made += 1;
+                for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
+            }
+        }
         try md.forward(st, ids[0..n], 0, true);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
