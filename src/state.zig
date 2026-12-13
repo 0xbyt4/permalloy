@@ -917,3 +917,114 @@ test "the real slot loop at temperature 0 gives the greedy tokens" {
         std.debug.print("review greedy {s} slots {d} copy {}: drafts made {d} came {d}\n", .{ @tagName(policy), slots, copy, slot.made, slot.came });
     };
 }
+
+/// A model with only what `Cache.forget` reaches: a Metal device and a tiny recurrent state (40 bytes of GDN state,
+/// 16 of n-gram window).
+fn forgetModel() !model.Model {
+    var hp: model.Hparams = undefined;
+    hp.layers = 2;
+    hp.interval = 2;
+    hp.nk = 1;
+    hp.nv = 1;
+    hp.dk = 2;
+    hp.taps = 2;
+    hp.ple_taps = 2;
+    hp.ngram = 1;
+    hp.hc = 1;
+    hp.dim = 2;
+    var md: model.Model = undefined;
+    md.hp = hp;
+    md.ctx = 64;
+    md.dev = try @import("gpu.zig").Device.init();
+    return md;
+}
+
+/// A slot holding `ids`, with marks at `marks` and its own recurrent state, each filled with a byte of its own:
+/// a mark's its position, the slot's 0xff.
+fn forgetSlot(md: *model.Model, ids: []const u32, marks: []const usize) !Slot {
+    const hp = md.hp;
+    var slot: Slot = .{ .st = .{ .gdn = try md.dev.buffer(hp.gdnState()), .hist = try md.dev.buffer(hp.histBytes()), .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+    try slot.st.ids.appendSlice(gpa, ids);
+    const fill = try md.dev.buffer(hp.gdnState() + hp.histBytes());
+    defer fill.deinit();
+    const from: model.Recurrent = .{ .gdn = fill, .hist = fill, .hist_at = hp.gdnState() };
+    for (marks) |pos| {
+        @memset(fill.bytes(), @intCast(pos));
+        // Periodic: `mark` gives a prompt-end mark's memory to the next, and these stay.
+        try slot.mark(md, true, pos, from);
+    }
+    @memset(slot.st.gdn.bytes(), 0xff);
+    @memset(slot.st.hist.bytes(), 0xff);
+    return slot;
+}
+
+fn expectRecurrent(st: *const model.State, md: *const model.Model, gdn: u8, hist: u8) !void {
+    for (st.gdn.bytes()[0..md.hp.gdnState()]) |b| try std.testing.expectEqual(gdn, b);
+    for (st.hist.bytes()[0..md.hp.histBytes()]) |b| try std.testing.expectEqual(hist, b);
+}
+
+fn expectMarks(slot: *const Slot, pos: []const usize) !void {
+    try std.testing.expectEqual(pos.len, slot.marks.items.len);
+    for (slot.marks.items, pos) |m, p| {
+        try std.testing.expectEqual(p, m.pos);
+        for (m.state.gdn.bytes()) |b| try std.testing.expectEqual(@as(u8, @intCast(p)), b);
+    }
+}
+
+test "forget cuts each slot holding an image id back to its last mark before the image, and leaves the others" {
+    var md = try forgetModel();
+    try std.testing.expectEqual(@as(usize, 40), md.hp.gdnState());
+    try std.testing.expectEqual(@as(usize, 16), md.hp.histBytes());
+    const x: u32 = 1 << 31 | 77;
+    const y: u32 = 1 << 31 | 99;
+    var cache: Cache = .{ .md = &md, .interval = 8192 };
+    defer for (&cache.slots) |*s| if (s.*) |*slot| {
+        for (slot.marks.items) |m| {
+            m.state.gdn.deinit();
+            m.state.hist.deinit();
+        }
+        slot.marks.deinit(gpa);
+        slot.st.ids.deinit(gpa);
+        slot.st.gdn.deinit();
+        slot.st.hist.deinit();
+    };
+    // Text, the picture's 6 rows at 10 to 15, text; marks in the text before it, in its rows, and after it.
+    const a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, x, x, x, x, x, x, 11, 12, 13, 14 };
+    cache.slots[0] = try forgetSlot(&md, &a, &.{ 4, 8, 12, 19 });
+    // Text and another picture: no `x`.
+    const b = [_]u32{ 1, 2, 3, 4, 5, y, y, y, y, 6, 7 };
+    cache.slots[1] = try forgetSlot(&md, &b, &.{7});
+    // The picture first.
+    const c = [_]u32{ x, x, x, x, x, x, 1, 2, 3, 4 };
+    cache.slots[2] = try forgetSlot(&md, &c, &.{ 3, 9 });
+    // A mark just before the picture's first row, and one after its first row.
+    cache.slots[3] = try forgetSlot(&md, &a, &.{ 10, 11, 14 });
+
+    cache.forget(x);
+    const s = &cache.slots;
+    try std.testing.expectEqualSlices(u32, a[0..8], s[0].?.st.ids.items);
+    try expectMarks(&s[0].?, &.{ 4, 8 });
+    try expectRecurrent(&s[0].?.st, &md, 8, 8);
+    // Untouched: its tokens, its marks and its state.
+    try std.testing.expectEqualSlices(u32, &b, s[1].?.st.ids.items);
+    try expectMarks(&s[1].?, &.{7});
+    try expectRecurrent(&s[1].?.st, &md, 0xff, 0xff);
+    // No mark before position 0: no tokens, and the GDN state zeroed (the n-gram window is never read before the
+    // first token).
+    try std.testing.expectEqual(@as(usize, 0), s[2].?.st.ids.items.len);
+    try expectMarks(&s[2].?, &.{});
+    try expectRecurrent(&s[2].?.st, &md, 0, 0xff);
+    try std.testing.expectEqualSlices(u32, a[0..10], s[3].?.st.ids.items);
+    try expectMarks(&s[3].?, &.{10});
+    try expectRecurrent(&s[3].?.st, &md, 10, 10);
+    for (s) |slot| try std.testing.expect(std.mem.indexOfScalar(u32, slot.?.st.ids.items, x) == null);
+
+    // The other picture, behind text with no mark before it: back to no tokens; the others hold no `y` and stay.
+    cache.forget(y);
+    try std.testing.expectEqual(@as(usize, 0), s[1].?.st.ids.items.len);
+    try expectMarks(&s[1].?, &.{});
+    try expectRecurrent(&s[1].?.st, &md, 0, 0xff);
+    try std.testing.expectEqualSlices(u32, a[0..8], s[0].?.st.ids.items);
+    try expectRecurrent(&s[0].?.st, &md, 8, 8);
+    try std.testing.expectEqualSlices(u32, a[0..10], s[3].?.st.ids.items);
+}
