@@ -115,6 +115,56 @@ fn evictTo(kept: *std.ArrayList(model.Image), most: usize, now: u64, slots: anyt
     }
 }
 
+/// A request's picture: its bytes, their SHA-256 and the image id from it.
+const Picture = struct { bytes: []const u8, digest: [32]u8, id: u32 };
+
+/// The picture of a message part: a `data:` URL, or an object with one as `url`.
+fn picture(a: std.mem.Allocator, part: Value) !Picture {
+    const url = string(part) orelse string(field(part, "url")) orelse return error.BadImage;
+    const marker = ";base64,";
+    if (!std.mem.startsWith(u8, url, "data:")) return error.BadImage;
+    const text = url[(std.mem.indexOf(u8, url, marker) orelse return error.BadImage) + marker.len ..];
+    const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
+    try std.base64.standard.Decoder.decode(bytes, text);
+    var p: Picture = .{ .bytes = bytes, .digest = undefined, .id = undefined };
+    std.crypto.hash.sha2.Sha256.hash(bytes, &p.digest, .{});
+    p.id = imageId(&p.digest);
+    return p;
+}
+
+/// Gives each of `pictures`, request `now`'s, its kept image in `kept` (allocated with `gpa`), `tower` embedding
+/// the new ones, and writes its row count to `rows`. `tower` is a `vision.Tower` or a stand-in with its `embed`;
+/// `slots` as `drop` takes. The kept images go back to `images_kept` after.
+fn place(gpa: std.mem.Allocator, kept: *std.ArrayList(model.Image), pictures: []const Picture, rows: []usize, now: u64, tower: anytype, slots: anytype) !void {
+    // Back to `images_kept` whatever came of the request.
+    defer evictTo(kept, images_kept, now, slots);
+    // The request's kept pictures are its own before any is evicted: a new picture at an earlier pad must not
+    // evict one that a later pad uses.
+    for (pictures) |p| switch (admit(kept.items, p.id, &p.digest, p.bytes.len, now)) {
+        .reuse => |i| kept.items[i].used = now,
+        .collide, .replace, .new => {},
+    };
+    for (pictures, rows) |p, *n| {
+        // Another picture under the same id (2^-31 a pair): it goes, and the slots with it, unless this request
+        // holds it too.
+        const found = admit(kept.items, p.id, &p.digest, p.bytes.len, now);
+        switch (found) {
+            .collide => return error.ImageIdCollision,
+            .replace => |i| drop(kept, i, slots),
+            .reuse, .new => {},
+        }
+        const image = if (found == .reuse) &kept.items[found.reuse] else new: {
+            const made = try tower.embed(std.heap.c_allocator, p.bytes);
+            errdefer std.heap.c_allocator.free(made.rows);
+            evictTo(kept, images_kept - 1, now, slots);
+            try kept.append(gpa, .{ .id = p.id, .digest = p.digest, .len = p.bytes.len, .gh = made.gh, .gw = made.gw, .rows = made.rows, .used = 0 });
+            break :new &kept.items[kept.items.len - 1];
+        };
+        image.used = now;
+        n.* = image.gh * image.gw;
+    }
+}
+
 pub const Server = struct {
     tok: *const Tokenizer,
     md: *model.Model,
@@ -425,9 +475,11 @@ pub const Server = struct {
         const tower = self.tower orelse return error.NoVisionTower;
         // The callers refuse more first; a request never needs more images at once than are kept.
         if (images.len > images_kept) return error.TooManyImages;
-        const kept = &self.md.images;
-        // Back to `images_kept` whatever came of the request.
-        defer evictTo(kept, images_kept, self.requests, &self.cache);
+        if (std.mem.countScalar(u32, ids.items, self.md.image_pad) != images.len) return error.BadImage;
+        const pictures = try a.alloc(Picture, images.len);
+        for (images, pictures) |image, *p| p.* = try picture(a, image);
+        const rows = try a.alloc(usize, images.len);
+        try place(self.md.gpa, &self.md.images, pictures, rows, self.requests, tower, &self.cache);
         const prompt = try a.dupe(u32, ids.items);
         ids.clearRetainingCapacity();
         var next: usize = 0;
@@ -436,34 +488,8 @@ pub const Server = struct {
                 try ids.append(a, id);
                 continue;
             }
-            if (next == images.len) return error.BadImage;
-            const url = string(images[next]) orelse string(field(images[next], "url")) orelse return error.BadImage;
+            try ids.appendNTimes(a, pictures[next].id, rows[next]);
             next += 1;
-            const marker = ";base64,";
-            if (!std.mem.startsWith(u8, url, "data:")) return error.BadImage;
-            const text = url[(std.mem.indexOf(u8, url, marker) orelse return error.BadImage) + marker.len ..];
-            const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
-            try std.base64.standard.Decoder.decode(bytes, text);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-            const key = imageId(&digest);
-            // Another picture under the same id (2^-31 a pair): it goes, and the slots with it, unless this request
-            // holds it too.
-            const found = admit(kept.items, key, &digest, bytes.len, self.requests);
-            switch (found) {
-                .collide => return error.ImageIdCollision,
-                .replace => |i| drop(kept, i, &self.cache),
-                .reuse, .new => {},
-            }
-            const image = if (found == .reuse) &kept.items[found.reuse] else new: {
-                const rows = try tower.embed(std.heap.c_allocator, bytes);
-                errdefer std.heap.c_allocator.free(rows.rows);
-                evictTo(kept, images_kept - 1, self.requests, &self.cache);
-                try kept.append(self.md.gpa, .{ .id = key, .digest = digest, .len = bytes.len, .gh = rows.gh, .gw = rows.gw, .rows = rows.rows, .used = 0 });
-                break :new &kept.items[kept.items.len - 1];
-            };
-            image.used = self.requests;
-            try ids.appendNTimes(a, key, image.gh * image.gw);
         }
     }
 
@@ -1008,4 +1034,54 @@ test "a picture under a kept picture's id is not taken for it: the old one goes 
         try kept.append(std.testing.allocator, try testImage(@intCast(2000 + now), now));
     }
     try std.testing.expectEqualSlices(u32, &.{ id, 2001, 2002 }, slots.ids.items);
+}
+
+/// A stand-in for the tower: counts its runs, each a picture of one row.
+const TestTower = struct {
+    runs: usize = 0,
+    fn embed(t: *TestTower, a: std.mem.Allocator, _: []const u8) !vision.Rows {
+        t.runs += 1;
+        return .{ .gh = 1, .gw = 1, .rows = try a.alloc(f32, 4) };
+    }
+};
+
+fn testPicture(name: []const u8) Picture {
+    var p: Picture = .{ .bytes = name, .digest = undefined, .id = undefined };
+    std.crypto.hash.sha2.Sha256.hash(name, &p.digest, .{});
+    p.id = imageId(&p.digest);
+    return p;
+}
+
+test "a request's kept picture at a later pad is not evicted for a new picture at an earlier one" {
+    var kept: std.ArrayList(model.Image) = .empty;
+    var slots: TestSlots = .{};
+    defer slots.ids.deinit(std.testing.allocator);
+    defer {
+        for (kept.items) |image| std.heap.c_allocator.free(image.rows);
+        kept.deinit(std.testing.allocator);
+    }
+    // A full store: picture i last used by request i + 1, picture 0 unused longest.
+    var names: [images_kept][8]u8 = undefined;
+    for (&names, 0..) |*name, i| {
+        _ = try std.fmt.bufPrint(name, "kept {d:0>3}", .{i});
+        const p = testPicture(name);
+        try kept.append(std.testing.allocator, .{ .id = p.id, .digest = p.digest, .len = p.bytes.len, .gh = 1, .gw = 2, .rows = try std.heap.c_allocator.alloc(f32, 4), .used = i + 1 });
+    }
+    const old = testPicture(&names[0]);
+    // Request 33: a new picture first, then the kept picture unused longest.
+    const pictures = [_]Picture{ testPicture("new picture"), old };
+    var rows: [2]usize = undefined;
+    var tower: TestTower = .{};
+    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 1, &tower, &slots);
+    try std.testing.expectEqual(@as(usize, 1), tower.runs);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, &rows);
+    try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
+    // The kept one stays, its slots untouched; the next unused longest went for the new one.
+    try std.testing.expectEqual(Admit{ .reuse = 0 }, admit(kept.items, old.id, &old.digest, old.bytes.len, 0));
+    try std.testing.expectEqualSlices(u32, &.{testPicture(&names[1]).id}, slots.ids.items);
+    for (kept.items) |image| if (image.id == old.id or image.id == pictures[0].id) try std.testing.expectEqual(@as(u64, images_kept + 1), image.used);
+    // The same request again: nothing is embedded or evicted.
+    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 2, &tower, &slots);
+    try std.testing.expectEqual(@as(usize, 1), tower.runs);
+    try std.testing.expectEqual(@as(usize, 1), slots.ids.items.len);
 }
