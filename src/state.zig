@@ -122,9 +122,12 @@ pub const Slot = struct {
     /// Takes `token`, the next of the reply: row `row` of the model's logits is then the token's after it. With an
     /// MTP head, the head drafts the tokens to follow and one forward runs the token and its drafts; a token that
     /// then comes as drafted has been run, the state after it in the slot after.
-    pub fn next(self: *Slot, md: *model.Model, token: u32) !void {
+    /// `md` is a `*model.Model`, or a stand-in with the same fields and functions (the tests' fake model).
+    pub fn next(self: *Slot, md: anytype, token: u32) !void {
         const st = &self.st;
-        if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
+        if (comptime @TypeOf(md) == *model.Model) {
+            if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
+        }
         if (self.row < self.drafted) {
             const came = stands(self.drafts[self.row], token);
             if (md.draft_log and !self.copying) {
@@ -178,7 +181,7 @@ pub const Slot = struct {
         } else if (stepwise) {
             n = try self.draftStepwise(md, &ids, room, drawn);
         } else for (1..n) |i| {
-            const t0 = model.Model.nowMs();
+            const t0 = @TypeOf(md.*).nowMs();
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
@@ -187,7 +190,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            if (!drawn) average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            if (!drawn) average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -195,9 +198,9 @@ pub const Slot = struct {
                 for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
             }
         }
-        const t0 = model.Model.nowMs();
+        const t0 = @TypeOf(md.*).nowMs();
         try md.forward(st, ids[0..n], 0, true);
-        average(&self.forward_ms[n - 1], @floatCast(model.Model.nowMs() - t0));
+        average(&self.forward_ms[n - 1], @floatCast(@TypeOf(md.*).nowMs() - t0));
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
         st.cur = 0;
@@ -235,7 +238,7 @@ pub const Slot = struct {
     /// prefix that makes the most tokens a millisecond, the time of the drafts made counted either way; drawn drafts
     /// all stay (see the end). A first draft is
     /// made only while the first drafts made lately were worth it (`first_comes`), and every 16th run all the same.
-    fn draftStepwise(self: *Slot, md: *model.Model, ids: *[model.slots]u32, room: usize, drawn: bool) !usize {
+    fn draftStepwise(self: *Slot, md: anytype, ids: *[model.slots]u32, room: usize, drawn: bool) !usize {
         const st = &self.st;
         const draft = self.draftMs();
         const one = self.forwardMs(1);
@@ -253,14 +256,14 @@ pub const Slot = struct {
                 const time = self.forwardMs(k + 1) + @as(f32, @floatFromInt(k)) * draft;
                 if (gain * time < tokens[k] * (self.forwardMs(k + 2) - self.forwardMs(k + 1) + draft)) break;
             }
-            const t0 = model.Model.nowMs();
+            const t0 = @TypeOf(md.*).nowMs();
             const i = k + 1;
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
                 const q = &self.proposals[i - 1];
                 self.sampler.?.propose(cands[0..got], q);
-                average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+                average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
                 // Before the draw: the chance this draft comes as q predicts it (each token's chance under q, through
                 // `by_chance`, weighted by q). The draft goes into the forward only if that pays its row, the head's
                 // pass being spent either way. This looks at q, not at the draft, so it keeps the sampling exact.
@@ -274,7 +277,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            if (!drawn) average(&self.draft_ms, @floatCast(model.Model.nowMs() - t0));
+            if (!drawn) average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -555,4 +558,231 @@ test "the draft count makes the most tokens a millisecond, and none when drafts 
     try std.testing.expectEqual(@as(usize, 1), slot.fastest(&@as([model.slots - 1]f32, @splat(0.3)), 1.25, 4).n);
     // A row count not timed yet comes from the nearest timed one by the ratios measured: 5 rows from 4.
     try std.testing.expectApproxEqAbs(@as(f32, 23.8 * 2.49 / 2.106), slot.forwardMs(5), 1e-3);
+}
+
+// The slot loop over a fake model: the real `Slot.next` and `draftStepwise`, with `api.Run.next`'s row logic.
+const RH = struct {
+    const V = 5;
+    const prompt = [_]u32{ 0, 1, 2, 3, 0, 1 };
+    const L = 4;
+    const cells = V * V * V * V;
+    const presence: f32 = 0.7;
+    const last_n = 3;
+
+    fn better(_: void, a: model.Cand, b: model.Cand) bool {
+        return a.logit > b.logit or (a.logit == b.logit and a.id < b.id);
+    }
+    /// The target's row after (prev, cur), with a presence penalty over `window`, best first.
+    fn target(prev: u32, cur: u32, win: []const u32) [V]model.Cand {
+        var out: [V]model.Cand = undefined;
+        for (&out, 0..) |*c, i| {
+            const k: u32 = @intCast(i);
+            const raw: f32 = @floatFromInt((prev * 3 + cur * 5 + k * 7 + prev * k) % 9);
+            var l = raw * 0.45;
+            if (std.mem.indexOfScalar(u32, win, k) != null) l -= presence;
+            c.* = .{ .id = k, .logit = l };
+        }
+        std.mem.sort(model.Cand, &out, {}, better);
+        return out;
+    }
+    /// The head: sees only the last token (and its place in the chain), no penalty.
+    fn head(prev: u32, token: u32, ahead: usize) [V]model.Cand {
+        var out: [V]model.Cand = undefined;
+        for (&out, 0..) |*c, i| {
+            const k: u32 = @intCast(i);
+            const raw: f32 = @floatFromInt((prev * 3 + token * 5 + k * 7 + prev * k) % 9);
+            const noise: f32 = @floatFromInt((token * 2 + k * 3 + @as(u32, @intCast(ahead))) % 3);
+            c.* = .{ .id = k, .logit = raw * 0.5 + noise * 0.3 };
+        }
+        std.mem.sort(model.Cand, &out, {}, better);
+        return out;
+    }
+    fn window(ids: []const u32) []const u32 {
+        return ids[ids.len - @min(ids.len, last_n) ..];
+    }
+
+    const Fake = struct {
+        pub const Dev = struct {
+            pub fn dynamicCaching(_: Dev) bool {
+                return true;
+            }
+        };
+        hp: struct { mtp: bool = true } = .{},
+        dev: Dev = .{},
+        slots: usize = 4,
+        ctx: usize = 1 << 20,
+        copy_drafts: bool = true,
+        policy_old: bool = false,
+        speculative: bool = true,
+        draft_log: bool = false,
+        gpa: std.mem.Allocator = std.heap.page_allocator,
+        rows: [model.slots][2]u32 = undefined,
+        short: usize = 4,
+        prev: u32 = 0,
+        var now: f64 = 0;
+        pub fn nowMs() f64 {
+            return now;
+        }
+        pub fn forcedRows(_: *Fake) usize {
+            return 0;
+        }
+        pub fn forward(self: *Fake, st: *model.State, ids: []const u32, keep: usize, logits: bool) !void {
+            _ = keep;
+            _ = logits;
+            for (ids, 0..) |id, m| self.rows[m] = .{ if (m == 0) st.ids.items[st.ids.items.len - 1] else ids[m - 1], id };
+            try st.ids.appendSlice(self.gpa, ids);
+            st.cur = @intCast(ids.len - 1);
+            now += 11.3 * row_ratio[ids.len - 1];
+        }
+        pub fn draftCands(self: *Fake, st: *const model.State, token: u32, ahead: usize, out: []model.Cand) !usize {
+            now += 1.25;
+            const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
+            self.prev = token;
+            const c = head(before, token, ahead);
+            @memcpy(out[0..self.short], c[0..self.short]);
+            return self.short;
+        }
+        pub fn draft(self: *Fake, st: *const model.State, token: u32, ahead: usize) !u32 {
+            now += 1.25;
+            const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
+            self.prev = token;
+            return head(before, token, ahead)[0].id;
+        }
+    };
+
+    /// api.Run.next's part: feed the last token to the slot, then the row's token by speculate or pick.
+    fn step(slot: *Slot, fm: *Fake, s: *sample.Sampler, last: ?u32) !u32 {
+        slot.sampler = s;
+        if (last) |t| try slot.next(fm, t);
+        const row = slot.row;
+        const ids = slot.st.ids.items;
+        // The row read must follow the tokens the slot holds.
+        try std.testing.expectEqual(ids[ids.len - 1], fm.rows[row][1]);
+        try std.testing.expectEqual(ids[ids.len - 2], fm.rows[row][0]);
+        const cands = target(fm.rows[row][0], fm.rows[row][1], window(ids));
+        const pick = if (row < slot.drafted and fm.speculative) s.speculate(&cands, null, slot.drafts[row], &slot.proposals[row]) else s.pick(&cands, null);
+        return cands[pick].id;
+    }
+
+    fn expected(s: *const sample.Sampler) [cells]f64 {
+        var out: [cells]f64 = undefined;
+        for (&out, 0..) |*e, idx| {
+            var ctx: [prompt.len + L]u32 = undefined;
+            @memcpy(ctx[0..prompt.len], &prompt);
+            var x = idx;
+            for (0..L) |i| {
+                ctx[prompt.len + L - 1 - i] = @intCast(x % V);
+                x /= V;
+            }
+            var prob: f64 = 1;
+            for (0..L) |i| {
+                const at = prompt.len + i;
+                const c = target(ctx[at - 2], ctx[at - 1], window(ctx[0..at]));
+                var p: [sample.max_cands]f32 = undefined;
+                const n = s.dist(&c, null, &p);
+                const w = for (c[0..n], p[0..n]) |cc, pp| {
+                    if (cc.id == ctx[at]) break pp;
+                } else 0;
+                prob *= w;
+            }
+            e.* = prob;
+        }
+        return out;
+    }
+
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy_old: bool = false, short: usize = 4 };
+
+    fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, deep: [model.slots]usize } {
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy_old = cfg.policy_old, .short = cfg.short };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
+        const want = expected(&s);
+        var got: [cells]f64 = @splat(0);
+        var deep: [model.slots]usize = @splat(0);
+        for (0..trials) |_| {
+            slot.st.ids.clearRetainingCapacity();
+            try slot.st.ids.appendSlice(fm.gpa, &prompt);
+            slot.drafted = 0;
+            slot.row = 0;
+            fm.rows[0] = .{ prompt[prompt.len - 2], prompt[prompt.len - 1] };
+            var last: ?u32 = null;
+            var idx: usize = 0;
+            for (0..L) |_| {
+                const t = try step(&slot, &fm, &s, last);
+                if (slot.row < model.slots) deep[slot.row] += 1;
+                idx = idx * V + t;
+                last = t;
+            }
+            got[idx] += 1;
+        }
+        var chi: f64 = 0;
+        var df: usize = 0;
+        var pool_e: f64 = 0;
+        var pool_g: f64 = 0;
+        const nt: f64 = @floatFromInt(trials);
+        for (want, got) |w, g| {
+            const e = w * nt;
+            if (w == 0) {
+                if (g != 0) return error.ImpossibleSequence;
+                continue;
+            }
+            if (e < 5) {
+                pool_e += e;
+                pool_g += g;
+                continue;
+            }
+            chi += (g - e) * (g - e) / e;
+            df += 1;
+        }
+        if (pool_e > 0) {
+            chi += (pool_g - pool_e) * (pool_g - pool_e) / pool_e;
+            df += 1;
+        }
+        df -= 1;
+        const d: f64 = @floatFromInt(df);
+        const z = 3.09; // 0.999
+        const a = 2.0 / (9.0 * d);
+        const crit = d * std.math.pow(f64, 1 - a + z * @sqrt(a), 3);
+        return .{ .chi = chi, .crit = crit, .df = df, .stood = slot.came, .made = slot.made, .deep = deep };
+    }
+};
+
+test "the real slot loop with speculative sampling keeps the sequences' distribution" {
+    const configs = [_]RH.Config{
+        .{ .name = "T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true },
+        .{ .name = "T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false },
+        .{ .name = "T0.7 min_p0.1 slots4 nocopy short3", .temperature = 0.7, .top_k = 0, .top_p = 1, .min_p = 0.1, .slots = 4, .copy = false, .short = 3 },
+        .{ .name = "T0.9 spec=0 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .spec = false },
+        .{ .name = "T0.9 policy old slots4 nocopy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = false, .policy_old = true },
+    };
+    const trials = 400_000;
+    var failed = false;
+    for (configs, 0..) |cfg, i| {
+        const r = try RH.run(cfg, trials, 1000 + i);
+        std.debug.print("review harness [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; drafts made {d} came {d}; tokens read at row 0..5: {any}\n", .{ cfg.name, r.chi, r.df, r.crit, r.made, r.stood, r.deep });
+        if (r.chi > r.crit) failed = true;
+    }
+    try std.testing.expect(!failed);
+}
+
+test "the real slot loop at temperature 0 gives the greedy tokens" {
+    for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
+        var fm = RH.Fake{ .slots = slots, .copy_drafts = copy };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        slot.st.ids.clearRetainingCapacity();
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        var ctx: std.ArrayList(u32) = .empty;
+        try ctx.appendSlice(fm.gpa, &RH.prompt);
+        var last: ?u32 = null;
+        for (0..400) |_| {
+            const t = try RH.step(&slot, &fm, &s, last);
+            const c = RH.target(ctx.items[ctx.items.len - 2], ctx.items[ctx.items.len - 1], RH.window(ctx.items));
+            try std.testing.expectEqual(c[0].id, t);
+            try ctx.append(fm.gpa, t);
+            last = t;
+        }
+        std.debug.print("review greedy slots {d} copy {}: drafts made {d} came {d}\n", .{ slots, copy, slot.made, slot.came });
+    };
 }
