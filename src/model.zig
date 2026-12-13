@@ -194,9 +194,12 @@ pub fn inShortlist(l: Shortlist, id: u32, past: []const u32, more: []const u32) 
 /// An image as a prompt holds it: `gh * gw` tokens of id `id`, row by row of its grid, each embedded as its row
 /// of `rows` (src/vision.zig makes them).
 pub const Image = struct {
-    /// The high bit, which no token has, then a hash of the image's bytes: a prompt with another image in the
-    /// same place is another prompt to the prefix cache.
+    /// The high bit, which no token has, then 31 bits of the SHA-256 of the image's bytes: a prompt with another image
+    /// in the same place is another prompt to the prefix cache.
     id: u32,
+    /// The whole SHA-256 and the byte count: two pictures whose ids alone agree are not taken for one.
+    digest: [32]u8,
+    len: usize,
     gh: u32,
     gw: u32,
     rows: []const f32,

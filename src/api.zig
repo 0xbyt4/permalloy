@@ -21,6 +21,7 @@ const images_kept = 32;
 const no_tower = "images need the model's vision tower: start mote with --mmproj";
 const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
+const collision = "two pictures of this request share an image id: send them in separate requests";
 const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
 
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
@@ -30,6 +31,7 @@ fn refusal(e: anyerror) ?[]const u8 {
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
         error.TooManyImages => too_many,
+        error.ImageIdCollision => collision,
         else => bad_image,
     };
 }
@@ -74,16 +76,42 @@ fn picturesOf(a: std.mem.Allocator, root: Value, sight: ?Sight, ids: []const u32
     return .{ .ok = list };
 }
 
-/// Frees the rows of the kept images unused longest until `kept` holds at most `most`. One that request `now` uses
-/// stays: a request's own images are never freed under it.
-fn evictTo(kept: *std.ArrayList(model.Image), most: usize, now: u64) void {
+/// The id of the picture whose bytes have SHA-256 `digest`: the high bit, which no token has, then 31 bits of it.
+fn imageId(digest: *const [32]u8) u32 {
+    return 1 << 31 | std.mem.readInt(u32, digest[0..4], .little) >> 1;
+}
+
+/// What the kept images make of a picture of `len` bytes, SHA-256 `digest` and id `id` in request `now`: the same
+/// picture kept (`reuse`), a kept one of another picture under the same id that this request uses too (`collide`),
+/// or that it does not (`replace`), or none (`new`).
+const Admit = union(enum) { reuse: usize, collide, replace: usize, new };
+
+fn admit(kept: []const model.Image, id: u32, digest: *const [32]u8, len: usize, now: u64) Admit {
+    for (kept, 0..) |image, i| if (image.id == id) {
+        if (image.len == len and std.mem.eql(u8, &image.digest, digest)) return .{ .reuse = i };
+        return if (image.used == now) .collide else .{ .replace = i };
+    };
+    return .new;
+}
+
+/// Frees kept image `i`, and cuts every slot of `slots` (a `state.Cache`) back to before its id. A slot's prefix is
+/// matched on ids alone, so no slot may hold an id whose rows are gone: another picture could come under it.
+fn drop(kept: *std.ArrayList(model.Image), i: usize, slots: anytype) void {
+    const image = kept.swapRemove(i);
+    std.heap.c_allocator.free(image.rows);
+    slots.forget(image.id);
+}
+
+/// Drops the kept images unused longest until `kept` holds at most `most`. One that request `now` uses stays: a
+/// request's own images are never freed under it.
+fn evictTo(kept: *std.ArrayList(model.Image), most: usize, now: u64, slots: anytype) void {
     while (kept.items.len > most) {
         var oldest: usize = 0;
         for (kept.items, 0..) |image, i| if (image.used < kept.items[oldest].used) {
             oldest = i;
         };
         if (kept.items[oldest].used == now) return;
-        std.heap.c_allocator.free(kept.swapRemove(oldest).rows);
+        drop(kept, oldest, slots);
     }
 }
 
@@ -399,7 +427,7 @@ pub const Server = struct {
         if (images.len > images_kept) return error.TooManyImages;
         const kept = &self.md.images;
         // Back to `images_kept` whatever came of the request.
-        defer evictTo(kept, images_kept, self.requests);
+        defer evictTo(kept, images_kept, self.requests, &self.cache);
         const prompt = try a.dupe(u32, ids.items);
         ids.clearRetainingCapacity();
         var next: usize = 0;
@@ -416,14 +444,22 @@ pub const Server = struct {
             const text = url[(std.mem.indexOf(u8, url, marker) orelse return error.BadImage) + marker.len ..];
             const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
             try std.base64.standard.Decoder.decode(bytes, text);
-            const key = 1 << 31 | @as(u32, @truncate(std.hash.Wyhash.hash(0, bytes)));
-            const image = for (kept.items) |*image| {
-                if (image.id == key) break image;
-            } else new: {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            const key = imageId(&digest);
+            // Another picture under the same id (2^-31 a pair): it goes, and the slots with it, unless this request
+            // holds it too.
+            const found = admit(kept.items, key, &digest, bytes.len, self.requests);
+            switch (found) {
+                .collide => return error.ImageIdCollision,
+                .replace => |i| drop(kept, i, &self.cache),
+                .reuse, .new => {},
+            }
+            const image = if (found == .reuse) &kept.items[found.reuse] else new: {
                 const rows = try tower.embed(std.heap.c_allocator, bytes);
                 errdefer std.heap.c_allocator.free(rows.rows);
-                evictTo(kept, images_kept - 1, self.requests);
-                try kept.append(self.md.gpa, .{ .id = key, .gh = rows.gh, .gw = rows.gw, .rows = rows.rows, .used = 0 });
+                evictTo(kept, images_kept - 1, self.requests, &self.cache);
+                try kept.append(self.md.gpa, .{ .id = key, .digest = digest, .len = bytes.len, .gh = rows.gh, .gw = rows.gw, .rows = rows.rows, .used = 0 });
                 break :new &kept.items[kept.items.len - 1];
             };
             image.used = self.requests;
@@ -888,20 +924,30 @@ test "/completion takes at most images_kept pictures, and refuses a prompt the s
 }
 
 fn testImage(id: u32, used: u64) !model.Image {
-    return .{ .id = id, .gh = 1, .gw = 1, .rows = try std.heap.c_allocator.alloc(f32, 4), .used = used };
+    return .{ .id = id, .digest = @splat(@truncate(id)), .len = 4, .gh = 1, .gw = 1, .rows = try std.heap.c_allocator.alloc(f32, 4), .used = used };
 }
+
+/// A stand-in for the slots: the ids they were told to forget.
+const TestSlots = struct {
+    ids: std.ArrayList(u32) = .empty,
+    fn forget(t: *TestSlots, id: u32) void {
+        t.ids.append(std.testing.allocator, id) catch unreachable;
+    }
+};
 
 test "the kept images go back to images_kept after a request, and a request's own stay" {
     var kept: std.ArrayList(model.Image) = .empty;
+    var slots: TestSlots = .{};
+    defer slots.ids.deinit(std.testing.allocator);
     defer {
         for (kept.items) |image| std.heap.c_allocator.free(image.rows);
         kept.deinit(std.testing.allocator);
     }
     // Requests 1 to 40 each bring one new picture, as see() admits it: room first, then the picture.
     for (1..41) |now| {
-        evictTo(&kept, images_kept - 1, now);
+        evictTo(&kept, images_kept - 1, now, &slots);
         try kept.append(std.testing.allocator, try testImage(@intCast(1000 + now), now));
-        evictTo(&kept, images_kept, now);
+        evictTo(&kept, images_kept, now, &slots);
         try std.testing.expect(kept.items.len <= images_kept);
     }
     try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
@@ -909,17 +955,57 @@ test "the kept images go back to images_kept after a request, and a request's ow
     for (kept.items) |image| try std.testing.expect(image.used >= 9);
     // A request that uses 32 new pictures: each comes in place of one of the old ones, never of its own.
     for (0..images_kept) |i| {
-        evictTo(&kept, images_kept - 1, 41);
+        evictTo(&kept, images_kept - 1, 41, &slots);
         try kept.append(std.testing.allocator, try testImage(@intCast(5000 + i), 41));
     }
-    evictTo(&kept, images_kept, 41);
+    evictTo(&kept, images_kept, 41, &slots);
     try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
     for (kept.items) |image| try std.testing.expectEqual(@as(u64, 41), image.used);
     // A store left above 32 (as before the limit) goes back to 32 after the next request, which keeps its own.
     for (0..5) |i| try kept.append(std.testing.allocator, try testImage(@intCast(9000 + i), 42));
-    evictTo(&kept, images_kept, 42);
+    evictTo(&kept, images_kept, 42, &slots);
     try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
     var own: usize = 0;
     for (kept.items) |image| own += @intFromBool(image.used == 42);
     try std.testing.expectEqual(@as(usize, 5), own);
+}
+
+test "a picture under a kept picture's id is not taken for it: the old one goes with the slots' copies, or the request is refused" {
+    var kept: std.ArrayList(model.Image) = .empty;
+    var slots: TestSlots = .{};
+    defer slots.ids.deinit(std.testing.allocator);
+    defer {
+        for (kept.items) |image| std.heap.c_allocator.free(image.rows);
+        kept.deinit(std.testing.allocator);
+    }
+    var first: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("picture one", &first, .{});
+    var other: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("picture two", &other, .{});
+    // The id is the digest's first 31 bits, under the high bit.
+    try std.testing.expectEqual(@as(u32, 1 << 31 | std.mem.readInt(u32, first[0..4], .little) >> 1), imageId(&first));
+    // Force the other picture under the first one's id.
+    const id = imageId(&first);
+    var image = try testImage(id, 5);
+    image.digest = first;
+    image.len = 11;
+    try kept.append(std.testing.allocator, image);
+    try std.testing.expectEqual(Admit{ .reuse = 0 }, admit(kept.items, id, &first, 11, 6));
+    // The same digest with another length is another picture too.
+    try std.testing.expectEqual(Admit{ .replace = 0 }, admit(kept.items, id, &first, 12, 6));
+    try std.testing.expectEqual(Admit{ .replace = 0 }, admit(kept.items, id, &other, 11, 6));
+    // This request holds the first picture already: refused.
+    try std.testing.expectEqual(Admit.collide, admit(kept.items, id, &other, 11, 5));
+    try std.testing.expectEqual(Admit.new, admit(kept.items, id ^ 1, &other, 11, 6));
+    try std.testing.expectEqualStrings(collision, refusal(error.ImageIdCollision).?);
+    // Replaced: the old rows go, and every slot is cut back before the id.
+    drop(&kept, 0, &slots);
+    try std.testing.expectEqual(@as(usize, 0), kept.items.len);
+    try std.testing.expectEqualSlices(u32, &.{id}, slots.ids.items);
+    // Every image eviction frees the slots' copies too.
+    for (1..images_kept + 3) |now| {
+        evictTo(&kept, images_kept - 1, now, &slots);
+        try kept.append(std.testing.allocator, try testImage(@intCast(2000 + now), now));
+    }
+    try std.testing.expectEqualSlices(u32, &.{ id, 2001, 2002 }, slots.ids.items);
 }

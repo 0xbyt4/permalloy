@@ -545,6 +545,14 @@ pub const Cache = struct {
         }
     }
 
+    /// Cuts every slot back to before its first token of id `id`: an image whose rows the model no longer keeps. A
+    /// later prompt that holds another picture under the same id then cannot resume from this one's rows.
+    pub fn forget(self: *Cache, id: u32) void {
+        for (&self.slots) |*s| if (s.*) |*slot| {
+            if (std.mem.indexOfScalar(u32, slot.st.ids.items, id)) |at| slot.rewind(self.md, at);
+        };
+    }
+
     /// The slot to run `prompt` in, cut back to the longest stretch of the prompt it can resume from: the one
     /// sharing the longest prefix when that is over half the prompt, else the one unused longest (a side request
     /// does not evict the conversation it interrupts).
