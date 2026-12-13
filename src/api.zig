@@ -1,5 +1,6 @@
 //! The OpenAI-compatible surface: `POST /v1/chat/completions` (stream and non-stream), `GET /v1/models`,
-//! `GET /health`. One generation runs at a time; other requests wait on the engine lock.
+//! `GET /health`; and llama-server's token-id surface: `POST /completion`, `POST /tokenize`. One generation runs at
+//! a time; other requests wait on the engine lock.
 const std = @import("std");
 const http = @import("http.zig");
 const os = @import("os.zig");
@@ -54,6 +55,14 @@ pub const Server = struct {
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.chatCompletions(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+        }
+        if (std.mem.eql(u8, req.path, "/completion") or std.mem.eql(u8, req.path, "/completions")) {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            return self.completion(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+        }
+        if (std.mem.eql(u8, req.path, "/tokenize")) {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            return self.tokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
         fail(conn, a, 404, null, "no such endpoint");
     }
@@ -146,6 +155,147 @@ pub const Server = struct {
         if (!stream) conn.respond(200, "application/json", reply.buf.items);
     }
 
+    /// llama-server's `POST /completion` over token ids, as its clients drive it: `prompt` a list of ids, the reply
+    /// one id a chunk (`"tokens":[id]`, `"content":""`), and a last chunk with `stop_type` and `timings`. A reply that
+    /// ends on a stop token sends that token in a chunk of its own first, as llama-server does.
+    fn completion(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
+        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
+        const vocab = self.md.hp.vocab;
+        const listed = field(root, "prompt") orelse return fail(conn, a, 400, null, "`prompt` is required");
+        if (listed != .array or listed.array.items.len == 0) return fail(conn, a, 400, null, "`prompt` must be a non-empty list of token ids");
+        const ids = try a.alloc(u32, listed.array.items.len);
+        // An id at or past the vocabulary would read past the embedding; bit 31 marks an image's rows.
+        for (listed.array.items, ids, 0..) |v, *id, i| {
+            if (v != .integer or v.integer < 0 or v.integer >= vocab) {
+                return fail(conn, a, 400, null, try std.fmt.allocPrint(a, "`prompt[{d}]` is not a token id below {d}", .{ i, vocab }));
+            }
+            id.* = @intCast(v.integer);
+        }
+        // What Mote does not do is refused, not ignored.
+        if (field(root, "json_schema") != null or nonEmpty(field(root, "grammar"))) return fail(conn, a, 400, null, "`json_schema` and `grammar` are not supported");
+        if (nonEmpty(field(root, "stop"))) return fail(conn, a, 400, null, "`stop` words are not supported");
+        if ((number(field(root, "n_probs")) orelse 0) > 0) return fail(conn, a, 400, null, "`n_probs` is not supported");
+        const stream = boolean(field(root, "stream")) orelse false;
+        const n_predict = number(field(root, "n_predict")) orelse -1;
+        const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else @intFromFloat(n_predict);
+
+        // The sampler chain. Without `samplers`, llama-server's default one less what Mote has not.
+        var order: std.ArrayList(sample.Stage) = .empty;
+        var penalties = field(root, "samplers") == null;
+        if (field(root, "samplers")) |names| {
+            if (names != .array) return fail(conn, a, 400, null, "`samplers` must be a list of names");
+            for (names.array.items, 0..) |name_v, i| {
+                const name = string(name_v) orelse return fail(conn, a, 400, null, "`samplers` must be a list of names");
+                // Penalties change logits before any cut and any temperature only when they come first.
+                if (std.mem.eql(u8, name, "penalties") and i == 0) {
+                    penalties = true;
+                    continue;
+                }
+                const stage = std.meta.stringToEnum(sample.Stage, name) orelse
+                    return fail(conn, a, 400, null, try std.fmt.allocPrint(a, "sampler `{s}` is not supported here (supported: penalties first, then top_k, top_p, min_p, temperature)", .{name}));
+                try order.append(a, stage);
+            }
+        } else try order.appendSlice(a, &.{ .top_k, .top_p, .min_p, .temperature });
+        var bias: std.ArrayList(Bias) = .empty;
+        if (field(root, "logit_bias")) |list| {
+            const bad = "`logit_bias` must be a list of [token id, bias or false]";
+            if (list != .array) return fail(conn, a, 400, null, bad);
+            for (list.array.items) |pair| {
+                if (pair != .array or pair.array.items.len != 2) return fail(conn, a, 400, null, bad);
+                const id_v = pair.array.items[0];
+                if (id_v != .integer or id_v.integer < 0 or id_v.integer >= vocab) return fail(conn, a, 400, null, bad);
+                const by: f32 = switch (pair.array.items[1]) {
+                    .bool => |b| if (b) return fail(conn, a, 400, null, bad) else -std.math.inf(f32),
+                    .integer => |x| @floatFromInt(x),
+                    .float => |x| @floatCast(x),
+                    else => return fail(conn, a, 400, null, bad),
+                };
+                try bias.append(a, .{ .id = @intCast(id_v.integer), .by = by });
+            }
+        }
+        const last_n = number(field(root, "repeat_last_n")) orelse 64;
+        const penalty = Penalty{
+            .last_n = if (!penalties) 0 else if (last_n < 0) self.md.ctx else @intFromFloat(last_n),
+            .repeat = @floatCast(number(field(root, "repeat_penalty")) orelse 1),
+            .frequency = @floatCast(number(field(root, "frequency_penalty")) orelse 0),
+            .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
+        };
+
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (conn.gone()) return;
+        self.requests += 1;
+        if (ids.len >= self.md.ctx) {
+            const text = try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ ids.len, self.md.ctx });
+            return fail(conn, a, 400, "exceed_context_size_error", text);
+        }
+        if (stream) conn.sseStart();
+        var run = try self.start(ids, .{
+            .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
+            .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
+            .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
+            .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
+            .order = order.items,
+            .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
+        }, conn) orelse return;
+        run.whole = true;
+        run.bias = bias.items;
+        run.penalty = penalty;
+        run.a = a;
+
+        var made: std.ArrayList(u32) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
+        while (run.made < limit) {
+            const token = try run.next() orelse break;
+            if (stream) {
+                buf.clearRetainingCapacity();
+                try buf.print(a, "{{\"tokens\":[{d}],\"content\":\"\",\"stop\":false}}", .{token});
+                conn.event(buf.items);
+            } else try made.append(a, token);
+            if (conn.gone()) return;
+        }
+        // The stop token goes out as llama-server sends it: a chunk of its own, then the last one.
+        if (run.stop_token) |token| {
+            if (stream) {
+                buf.clearRetainingCapacity();
+                try buf.print(a, "{{\"tokens\":[{d}],\"content\":\"\",\"stop\":false}}", .{token});
+                conn.event(buf.items);
+            } else try made.append(a, token);
+        }
+        std.debug.print("request {d}: ", .{self.requests});
+        run.log();
+
+        buf.clearRetainingCapacity();
+        try buf.appendSlice(a, "{\"tokens\":[");
+        for (made.items, 0..) |t, i| try buf.print(a, "{s}{d}", .{ if (i > 0) "," else "", t });
+        const predicted = run.made + @intFromBool(run.stop_token != null);
+        const predicted_ms = os.msSince(run.clock);
+        try buf.print(a, "],\"content\":\"\",\"stop\":true,\"stop_type\":\"{s}\",\"tokens_evaluated\":{d},\"timings\":{{\"cache_n\":{d},\"prompt_n\":{d},\"prompt_ms\":{d:.3},\"prompt_per_second\":{d:.3},\"predicted_n\":{d},\"predicted_ms\":{d:.3},\"predicted_per_second\":{d:.3}", .{
+            if (run.stop_token != null) "eos" else "limit", ids.len,                   run.cached,
+            run.prompt - run.cached,                       run.prompt_ms,               run.prefill_rate,
+            predicted,                                     predicted_ms,                @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
+        });
+        const drafted = run.slot.made - run.drafts[1];
+        if (drafted > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d}", .{ drafted, run.slot.came - run.drafts[0] });
+        try buf.appendSlice(a, "}}");
+        if (stream) conn.event(buf.items) else conn.respond(200, "application/json", buf.items);
+    }
+
+    /// llama-server's `POST /tokenize`: `content` as ids, control-token strings in it as their ids unless
+    /// `parse_special` is false. Qwen4 adds no BOS, so `add_special` changes nothing.
+    fn tokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
+        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        const content = string(field(root, "content")) orelse return fail(conn, a, 400, null, "`content` must be a string");
+        var ids: std.ArrayList(u32) = .empty;
+        try self.tok.encode(a, content, boolean(field(root, "parse_special")) orelse true, &ids);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "{\"tokens\":[");
+        for (ids.items, 0..) |t, i| try out.print(a, "{s}{d}", .{ if (i > 0) "," else "", t });
+        try out.appendSlice(a, "]}");
+        conn.respond(200, "application/json", out.items);
+    }
+
     /// Puts each image's tokens where `ids` has its `<|image_pad|>`: `images` are the prompt's, in order, as their
     /// message parts give them (a `data:` URL, or an object with one as `url`). An image's rows are the tower's
     /// work once, while the model keeps them.
@@ -201,6 +351,7 @@ pub const Server = struct {
             .prompt = ids.len,
             .cached = cached,
             .prefill_rate = rate(ids.len - cached, clock),
+            .prompt_ms = os.msSince(clock),
             .clock = os.nowNs(),
             .drafts = .{ slot.came, slot.made },
         };
@@ -239,6 +390,7 @@ pub const Run = struct {
     prompt: usize,
     cached: usize,
     prefill_rate: f64,
+    prompt_ms: f64,
     /// When the prompt had run, and the slot's drafts (those that came, those made) by then.
     clock: u64,
     drafts: [2]usize,
@@ -249,8 +401,15 @@ pub const Run = struct {
     cands: [sample.max_cands]model.Cand = undefined,
     pick: usize = 0,
     lse: f32 = 0,
-    /// The model ended the reply (or its caller did).
+    /// The model ended the reply (or its caller did), and the stop token it ended it with.
     ended: bool = false,
+    stop_token: ?u32 = null,
+    /// `/completion`'s logit changes before the candidates are read (`adjust`), and whether a top-p before any cut
+    /// takes its share of the whole vocabulary's mass (llama.cpp's), not of the candidates'.
+    bias: []const Bias = &.{},
+    penalty: Penalty = .{},
+    whole: bool = false,
+    a: ?std.mem.Allocator = null,
 
     /// The reply's next token: null once the model ends it (`ended`) or the context is full.
     pub fn next(r: *Run) !?u32 {
@@ -261,9 +420,12 @@ pub const Run = struct {
         const t1 = os.nowNs();
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
+        const lowered = try r.adjust(md.logitsRow(r.slot.row));
         r.lse = md.top(r.slot.row, &r.cands);
+        // `top` takes the row's mass from the GPU's chunk sums: less what `adjust` took off.
+        if (lowered) |changes| r.lse += @floatCast(@log(@max(1e-30, 1 + rescaled(changes, r.lse))));
         const t2 = os.nowNs();
-        r.pick = r.sampler.pick(&r.cands);
+        r.pick = r.sampler.pick(&r.cands, if (r.whole) r.lse else null);
         if (tm.on) {
             const t3 = os.nowNs();
             tm.step_ns += t1 - t0;
@@ -275,10 +437,46 @@ pub const Run = struct {
         }
         const token = r.cands[r.pick].id;
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
-        if (r.ended) return null;
+        if (r.ended) {
+            r.stop_token = token;
+            return null;
+        }
         r.last = token;
         r.made += 1;
         return token;
+    }
+
+    /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` tokens the slot holds, prompt
+    /// included, as llama-server feeds its sampler the prompt) to `logits` in place. The changes, or null if none.
+    fn adjust(r: *Run, logits: []f32) !?[]const Change {
+        const p = r.penalty;
+        const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+        if (r.bias.len == 0 and !penalised) return null;
+        const a = r.a.?;
+        var changes: std.ArrayList(Change) = .empty;
+        if (penalised) {
+            const ids = r.slot.st.ids.items;
+            const window = try a.dupe(u32, ids[ids.len - @min(ids.len, p.last_n) ..]);
+            std.mem.sortUnstable(u32, window, {}, std.sort.asc(u32));
+            var i: usize = 0;
+            while (i < window.len) {
+                var j = i + 1;
+                while (j < window.len and window[j] == window[i]) j += 1;
+                const id = window[i];
+                const old = logits[id];
+                var v = if (old <= 0) old * p.repeat else old / p.repeat;
+                v -= @as(f32, @floatFromInt(j - i)) * p.frequency + p.presence;
+                try changes.append(a, .{ .old = old, .new = v });
+                logits[id] = v;
+                i = j;
+            }
+        }
+        for (r.bias) |b| {
+            const old = logits[b.id];
+            logits[b.id] = old + b.by;
+            try changes.append(a, .{ .old = old, .new = logits[b.id] });
+        }
+        return changes.items;
     }
 
     /// A line to stderr: what ran, and how fast.
@@ -295,6 +493,32 @@ pub const Run = struct {
         r.server.md.timingReport();
     }
 };
+
+/// A logit `/completion` adds to (false in a request: never sampled).
+pub const Bias = struct { id: u32, by: f32 };
+
+/// llama.cpp's penalties sampler: over the last `last_n` tokens, each one's logit is divided by `repeat` (multiplied
+/// where not positive), less `frequency` per time it occurs and `presence` once.
+pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
+
+const Change = struct { old: f32, new: f32 };
+
+/// The share of a row's mass that `changes` add (negative: take off), for a row whose log-sum-exp was `lse`.
+fn rescaled(changes: []const Change, lse: f32) f64 {
+    var d: f64 = 0;
+    for (changes) |c| d += @exp(@as(f64, c.new - lse)) - @exp(@as(f64, c.old - lse));
+    return d;
+}
+
+/// A JSON value that asks for something: not absent, not an empty string or list.
+fn nonEmpty(v: ?Value) bool {
+    return switch (v orelse return false) {
+        .string => |s| s.len > 0,
+        .array => |x| x.items.len > 0,
+        .object => |o| o.count() > 0,
+        else => true,
+    };
+}
 
 /// A reply on its way out: as chunks while it is generated (`conn` set), or as one body at the end.
 const Reply = struct {

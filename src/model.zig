@@ -1814,6 +1814,12 @@ pub const Model = struct {
         std.mem.doNotOptimizeAway(touched);
     }
 
+    /// Row `m` of the last forward's logits, in memory the CPU and GPU share: a logit lowered here before `top`
+    /// reads the row is the one it sees (the row's chunk maxima stay as the GPU wrote them, at least as high).
+    pub fn logitsRow(md: *const Model, m: usize) []f32 {
+        return md.scratch.logits.as(f32)[m * md.hp.vocab ..][0..md.hp.vocab];
+    }
+
     /// The `out.len` largest logits of row `m` of the last forward, best first (the lower id on a tie), and the
     /// row's log-sum-exp: a candidate's log-probability is its logit minus that.
     pub fn top(md: *const Model, m: usize, out: []Cand) f32 {
