@@ -416,6 +416,8 @@ pub const Run = struct {
         const md = r.server.md;
         const tm = &model.clock;
         const t0 = os.nowNs();
+        // The slot draws its drafts with this request's sampler.
+        r.slot.sampler = &r.sampler;
         if (r.last) |token| try r.slot.next(md, token);
         const t1 = os.nowNs();
         r.last = null;
@@ -425,7 +427,11 @@ pub const Run = struct {
         // `top` takes the row's mass from the GPU's chunk sums: less what `adjust` took off.
         if (lowered) |changes| r.lse += @floatCast(@log(@max(1e-30, 1 + rescaled(changes, r.lse))));
         const t2 = os.nowNs();
-        r.pick = r.sampler.pick(&r.cands, if (r.whole) r.lse else null);
+        // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
+        r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
+            r.sampler.speculate(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row])
+        else
+            r.sampler.pick(&r.cands, if (r.whole) r.lse else null);
         if (tm.on) {
             const t3 = os.nowNs();
             tm.step_ns += t1 - t0;

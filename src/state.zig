@@ -10,6 +10,7 @@
 //! then taking the last token too.
 const std = @import("std");
 const model = @import("model.zig");
+const sample = @import("sample.zig");
 
 const gpa = std.heap.page_allocator;
 
@@ -51,6 +52,11 @@ pub const Slot = struct {
     /// Decoding: the tokens the MTP head drafted behind the last one taken, which the last forward ran too, and how
     /// many of them have come since. Row `row` of that forward holds the next token's logits.
     drafts: [model.slots - 1]u32 = undefined,
+    /// What each draft was drawn from, for speculative sampling (`sample.Sampler.speculate`).
+    proposals: [model.slots - 1]sample.Proposal = undefined,
+    /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
+    /// taken greedily.
+    sampler: ?*sample.Sampler = null,
     drafted: usize = 0,
     row: usize = 0,
     /// How often a draft has come when those before it did, by its place in a run: a moving average, of the MTP
@@ -139,10 +145,19 @@ pub const Slot = struct {
             n = @max(1, @min(forced, room));
             self.copying = false;
         }
+        const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
+            for (1..n) |i| self.proposals[i - 1] = .one(ids[i]);
         } else for (1..n) |i| {
-            ids[i] = try md.draft(st, ids[i - 1], i - 1);
+            if (drawn) {
+                var cands: [sample.max_cands]model.Cand = undefined;
+                const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
+                ids[i] = self.sampler.?.draft(cands[0..got], &self.proposals[i - 1]);
+            } else {
+                ids[i] = try md.draft(st, ids[i - 1], i - 1);
+                self.proposals[i - 1] = .one(ids[i]);
+            }
             if (model.clock.on) {
                 model.clock.made += 1;
                 for (model.shortlists, &model.clock.short_made) |l, *c| c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));

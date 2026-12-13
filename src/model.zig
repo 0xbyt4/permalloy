@@ -665,6 +665,9 @@ pub const Model = struct {
     qos: bool = false,
     /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
+    /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
+    /// stand only when the row's own draw gives them.
+    speculative: bool = true,
     /// MOTE_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
     reference_steps: ?[]const Step = null,
     /// MOTE_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
@@ -730,6 +733,7 @@ pub const Model = struct {
         }
         md.qos = if (std.c.getenv("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = std.c.getenv("MOTE_SPIN") != null;
+        if (std.c.getenv("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
@@ -1708,9 +1712,46 @@ pub const Model = struct {
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
 
+    /// The MTP head's candidates for the token after `token` (as `draft`), best first, into `out`: how many. Over
+    /// the shortlist where `draft` would use it (no log-sum-exp then: a draft's chances are among its candidates).
+    pub fn draftCands(md: *Model, st: *const State, token: u32, ahead: usize, out: []Cand) !usize {
+        const short = try md.runDraft(st, token, ahead);
+        if (!short) {
+            _ = md.top(0, out);
+            return out.len;
+        }
+        // The shortlist's best `out.len`, best first, the lower id on a tie: kept sorted as the row is scanned.
+        const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
+        var n: usize = 0;
+        for (row, 0..) |v, i| {
+            if (n == out.len and v <= out[n - 1].logit) continue;
+            var at = if (n < out.len) n else n - 1;
+            while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
+            out[at] = .{ .id = @intCast(if (i < md.draft_below) i else special_from + i - md.draft_below), .logit = v };
+            if (n < out.len) n += 1;
+        }
+        return n;
+    }
+
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head
     /// has drafted since the last forward (it has run each of those, in order).
     pub fn draft(md: *Model, st: *const State, token: u32, ahead: usize) !u32 {
+        if (try md.runDraft(st, token, ahead)) {
+            // The shortlist's best, the lower id on a tie, as `top`.
+            const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
+            var best: usize = 0;
+            for (row, 0..) |v, i| if (v > row[best]) {
+                best = i;
+            };
+            return @intCast(if (best < md.draft_below) best else special_from + best - md.draft_below);
+        }
+        var best: [1]Cand = undefined;
+        _ = md.top(0, &best);
+        return best[0].id;
+    }
+
+    /// Runs the MTP head over `token` (see `draft`): whether its logits are the shortlist's.
+    fn runDraft(md: *Model, st: *const State, token: u32, ahead: usize) !bool {
         const t_draft = os.nowNs();
         defer if (clock.on) {
             clock.draft_ns += os.nowNs() - t_draft;
@@ -1738,18 +1779,10 @@ pub const Model = struct {
         if (md.draft_below != 0 and md.shortFits(st)) {
             try md.run(if (ahead == 0) .draft_short else .chain_short, st, at, 1, false);
             if (clock.on) clock.short_drafts += 1;
-            // The shortlist's best, the lower id on a tie, as `top`.
-            const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
-            var best: usize = 0;
-            for (row, 0..) |v, i| if (v > row[best]) {
-                best = i;
-            };
-            return @intCast(if (best < md.draft_below) best else special_from + best - md.draft_below);
+            return true;
         }
         try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
-        var best: [1]Cand = undefined;
-        _ = md.top(0, &best);
-        return best[0].id;
+        return false;
     }
 
     /// Whether the shortlist serves the conversation in `st`: few of its last tokens fall outside it.

@@ -41,6 +41,81 @@ pub const Sampler = struct {
         return kept.n - 1;
     }
 
+    /// The distribution the chain leaves over `cands` (best first): `p[i]` for the first `n`, the rest 0. At
+    /// temperature 0, all of it on the first.
+    pub fn dist(self: *const Sampler, cands: []const Cand, lse: ?f32, p: *[max_cands]f32) usize {
+        if (self.temperature <= 0) {
+            p[0] = 1;
+            return 1;
+        }
+        const kept = self.cut(cands, lse);
+        var total: f32 = 0;
+        for (cands[0..kept.n], p[0..kept.n]) |c, *w| {
+            w.* = @exp((c.logit - cands[0].logit) / kept.temp);
+            total += w.*;
+        }
+        for (p[0..kept.n]) |*w| w.* /= total;
+        return kept.n;
+    }
+
+    /// A draft from the head's candidates `cands` (best first): drawn from the chain's distribution over them, which
+    /// goes into `q` (the drafted token's share first is not promised; `q` lists every token it could have been).
+    /// At temperature 0, the best: `q` all on it.
+    pub fn draft(self: *Sampler, cands: []const Cand, q: *Proposal) u32 {
+        var p: [max_cands]f32 = undefined;
+        const n = self.dist(cands, null, &p);
+        q.n = n;
+        for (cands[0..n], p[0..n], q.ids[0..n], q.p[0..n]) |c, w, *id, *qp| {
+            id.* = c.id;
+            qp.* = w;
+        }
+        if (n == 1) return cands[0].id;
+        var left = self.rng.random().float(f32);
+        for (p[0..n], 0..) |w, i| {
+            left -= w;
+            if (left < 0) return cands[i].id;
+        }
+        return cands[n - 1].id;
+    }
+
+    /// The token of a row that has a draft behind it: speculative sampling. The row's own distribution p is the
+    /// chain's over `cands` (as `pick` would draw from); the draft came from `q`. The draft stands with chance
+    /// min(1, p(draft) / q(draft)); else the token is drawn from max(0, p - q), normed. That gives every token
+    /// exactly its chance under p: p(x) = q(x) min(1, p(x)/q(x)) + (1 - sum_y min(p(y), q(y))) max(0, p(x) - q(x)) /
+    /// sum_y max(0, p(y) - q(y)) = min(p(x), q(x)) + max(0, p(x) - q(x)), since sum_y max(0, p - q) = 1 - sum_y min(p,
+    /// q). Any q will do: one that is 0 outside a shortlist, or all on one token (a draft copied from the text, or a
+    /// greedy one), where the rule is "the draft stands when a draw from p gives it". At temperature 0, p is all on
+    /// the best and q all on the draft: the draft stands exactly when it is the best. Returns an index into `cands`.
+    pub fn speculate(self: *Sampler, cands: []const Cand, lse: ?f32, draft_id: u32, q: *const Proposal) usize {
+        var p: [max_cands]f32 = undefined;
+        const n = self.dist(cands, lse, &p);
+        const at = for (cands[0..n], 0..) |c, i| {
+            if (c.id == draft_id) break i;
+        } else null;
+        const q_draft = q.of(draft_id);
+        if (at) |i| {
+            if (p[i] >= q_draft) return i;
+            if (self.rng.random().float(f32) * q_draft < p[i]) return i;
+        }
+        // Rejected: from what p has beyond q.
+        var rest: [max_cands]f32 = undefined;
+        var total: f32 = 0;
+        for (cands[0..n], p[0..n], rest[0..n]) |c, w, *r| {
+            r.* = @max(0, w - q.of(c.id));
+            total += r.*;
+        }
+        if (total <= 0) return at orelse 0;
+        var left = self.rng.random().float(f32) * total;
+        var last: usize = 0;
+        for (rest[0..n], 0..) |r, i| {
+            if (r <= 0) continue;
+            last = i;
+            left -= r;
+            if (left < 0) return i;
+        }
+        return last;
+    }
+
     /// The candidates the stages keep (the first `n`) and the temperature they are drawn at.
     fn cut(self: *const Sampler, cands: []const Cand, lse: ?f32) struct { n: usize, temp: f32 } {
         var n = cands.len;
@@ -77,6 +152,26 @@ pub const Sampler = struct {
             },
         };
         return .{ .n = n, .temp = temp };
+    }
+};
+
+/// The distribution a draft was drawn from: the tokens it could have been and their chances.
+pub const Proposal = struct {
+    n: usize = 0,
+    ids: [max_cands]u32 = undefined,
+    p: [max_cands]f32 = undefined,
+
+    /// All of it on one token: a draft copied from the text, or a greedy one.
+    pub fn one(id: u32) Proposal {
+        var q = Proposal{ .n = 1 };
+        q.ids[0] = id;
+        q.p[0] = 1;
+        return q;
+    }
+
+    pub fn of(q: *const Proposal, id: u32) f32 {
+        for (q.ids[0..q.n], q.p[0..q.n]) |i, w| if (i == id) return w;
+        return 0;
     }
 };
 
@@ -125,4 +220,129 @@ test "temperature 0 is greedy" {
     const cands = testCands(8, 0.1);
     var s = Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(1) };
     try std.testing.expectEqual(@as(usize, 0), s.pick(&cands, null));
+}
+
+/// A made-up model for the speculative-sampling tests: over `test_vocab` tokens, the logits after `last` (the target's,
+/// or with `head` a different, worse one's), best first as `top` gives them.
+const test_vocab = 5;
+fn testRow(last: u32, head: bool) [test_vocab]Cand {
+    var out: [test_vocab]Cand = undefined;
+    for (&out, 0..) |*c, i| {
+        const k: u32 = @intCast(i);
+        const raw: f32 = @floatFromInt((last * 5 + k * 3 + @as(u32, if (head) 2 else 0)) % 7);
+        c.* = .{ .id = k, .logit = raw * 0.6 };
+    }
+    std.mem.sort(Cand, &out, {}, struct {
+        fn better(_: void, a: Cand, b: Cand) bool {
+            return a.logit > b.logit or (a.logit == b.logit and a.id < b.id);
+        }
+    }.better);
+    return out;
+}
+
+test "speculative sampling of one row keeps the row's distribution, with a shortlist q and with top-k and top-p" {
+    var s = Sampler{ .temperature = 0.8, .top_k = 4, .top_p = 0.9, .rng = .init(7) };
+    const trials = 200_000;
+    for (0..test_vocab) |last| {
+        const row = testRow(@intCast(last), false);
+        var p: [max_cands]f32 = undefined;
+        const n = s.dist(&row, null, &p);
+        var want: [test_vocab]f64 = @splat(0);
+        for (row[0..n], p[0..n]) |c, w| want[c.id] = w;
+        // q: the head's chain over its own logits, cut to a shortlist of 3 tokens (0 outside it).
+        const head = testRow(@intCast(last), true);
+        var got: [test_vocab]f64 = @splat(0);
+        for (0..trials) |_| {
+            var q: Proposal = .{};
+            const d = s.draft(head[0..3], &q);
+            got[row[s.speculate(&row, null, d, &q)].id] += 1;
+        }
+        var chi: f64 = 0;
+        var cells: usize = 0;
+        for (want, got) |w, g| {
+            if (w == 0) {
+                try std.testing.expectEqual(@as(f64, 0), g);
+                continue;
+            }
+            const e = w * trials;
+            chi += (g - e) * (g - e) / e;
+            cells += 1;
+        }
+        // At most 4 cells, 3 degrees of freedom: chi-square's 0.999 point is 16.3.
+        try std.testing.expect(chi < 16.3);
+    }
+}
+
+test "speculative sampling over chains of 1 to 3 drafts gives the sequences their chances without drafts" {
+    // Three tokens after token 0, with and without drafts: the 125 sequences' counts against each other.
+    const len = 3;
+    const trials = 300_000;
+    var plain: [test_vocab * test_vocab * test_vocab]f64 = @splat(0);
+    var spec: [test_vocab * test_vocab * test_vocab]f64 = @splat(0);
+    var s = Sampler{ .temperature = 1, .top_k = 4, .top_p = 0.95, .rng = .init(11) };
+    var guess = std.Random.DefaultPrng.init(12);
+    for (0..trials) |_| {
+        var seq: [len]u32 = undefined;
+        var last: u32 = 0;
+        for (&seq) |*t| {
+            const row = testRow(last, false);
+            t.* = row[s.pick(&row, null)].id;
+            last = t.*;
+        }
+        plain[(seq[0] * test_vocab + seq[1]) * test_vocab + seq[2]] += 1;
+    }
+    var stood: usize = 0;
+    for (0..trials) |_| {
+        var seq: [len]u32 = undefined;
+        var n: usize = 0;
+        var last: u32 = 0;
+        while (n < len) {
+            // A forward: the last token and k drafts, each from the head after the one before.
+            const k = 1 + guess.random().uintLessThan(usize, 3);
+            var drafts: [3]u32 = undefined;
+            var qs: [3]Proposal = undefined;
+            for (0..k) |j| {
+                const head = testRow(if (j == 0) last else drafts[j - 1], true);
+                drafts[j] = s.draft(head[0 .. 2 + j], &qs[j]);
+            }
+            var j: usize = 0;
+            while (n < len) : (j += 1) {
+                const row = testRow(if (j == 0) last else drafts[j - 1], false);
+                const t = if (j < k) row[s.speculate(&row, null, drafts[j], &qs[j])].id else row[s.pick(&row, null)].id;
+                seq[n] = t;
+                n += 1;
+                last = t;
+                if (j == k or t != drafts[j]) break;
+                stood += 1;
+            }
+        }
+        spec[(seq[0] * test_vocab + seq[1]) * test_vocab + seq[2]] += 1;
+    }
+    // Two-sample chi-square over the sequences either run saw (at most 64: top-k 4 three times).
+    var chi: f64 = 0;
+    var cells: usize = 0;
+    for (plain, spec) |a, b| {
+        if (a + b == 0) continue;
+        chi += (a - b) * (a - b) / (a + b);
+        cells += 1;
+    }
+    try std.testing.expect(cells <= 64);
+    // 63 degrees of freedom: chi-square's 0.999 point is 103.4.
+    try std.testing.expect(chi < 103.4);
+    try std.testing.expect(stood > trials / 2);
+}
+
+test "speculative sampling at temperature 0 takes the draft exactly when it is the best" {
+    var s = Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(3) };
+    const row = testRow(1, false);
+    var q: Proposal = .{};
+    const head = testRow(1, true);
+    const d = s.draft(&head, &q);
+    try std.testing.expectEqual(head[0].id, d);
+    const got = row[s.speculate(&row, null, d, &q)].id;
+    try std.testing.expectEqual(row[0].id, got);
+    const q1 = Proposal.one(row[0].id);
+    try std.testing.expectEqual(@as(usize, 0), s.speculate(&row, null, row[0].id, &q1));
+    const q2 = Proposal.one(row[1].id);
+    try std.testing.expectEqual(@as(usize, 0), s.speculate(&row, null, row[1].id, &q2));
 }
