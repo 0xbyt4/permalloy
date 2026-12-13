@@ -111,6 +111,9 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     loading.start(pack);
     errdefer loading.stop();
     const t0 = os.nowNs();
+    // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
+    var gate: Gate = .{};
+    const acceptor = if (port) |on| try std.Thread.spawn(.{}, http.accept, .{ try http.listen(on), &gate, Gate.handle }) else null;
     // The tower and the conversations kept (the agent's one, or one a slot of the API's) take memory the context
     // and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
@@ -148,8 +151,19 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     out("Mote: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         server.model_name, on, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
     });
-    try http.serve(on, &server, api.Server.handle);
+    gate.server.store(&server, .release);
+    acceptor.?.join();
 }
+
+/// The API's connections: the server's once it has loaded, llama-server's 503 before.
+const Gate = struct {
+    server: std.atomic.Value(?*api.Server) = .init(null),
+
+    fn handle(gate: *Gate, conn: *http.Conn) void {
+        if (gate.server.load(.acquire)) |server| return server.handle(conn);
+        conn.respond(503, "application/json", "{\"error\":{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\"}}");
+    }
+};
 
 /// The first `mmproj*.gguf` in the model's directory or, as a repo ships it beside its quant folders, the one above.
 fn findTower(gpa: std.mem.Allocator, path: []const u8) !?[]const u8 {

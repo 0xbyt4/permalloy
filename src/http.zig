@@ -112,12 +112,18 @@ fn reason(status: u16) []const u8 {
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         else => "Internal Server Error",
     };
 }
 
 /// Listens on 127.0.0.1:`port` and runs `handler(ctx, conn)` on a thread per connection. Never returns.
 pub fn serve(port: u16, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Conn) void) !void {
+    return accept(try listen(port), ctx, handler);
+}
+
+/// A socket listening on 127.0.0.1:`port`, for `accept`.
+pub fn listen(port: u16) !c.fd_t {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.SocketFailed;
     const one: c_int = 1;
@@ -125,6 +131,12 @@ pub fn serve(port: u16, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Conn)
     const addr = c.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7F000001) };
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.AddressInUse;
     if (c.listen(fd, 64) != 0) return error.ListenFailed;
+    return fd;
+}
+
+/// Runs `handler(ctx, conn)` on a thread per connection `fd` takes. Never returns.
+pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Conn) void) noreturn {
+    const one: c_int = 1;
     const Worker = struct {
         fn run(cx: @TypeOf(ctx), client: c.fd_t) void {
             var conn = Conn{ .fd = client };
