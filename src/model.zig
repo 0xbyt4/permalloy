@@ -79,6 +79,8 @@ pub const Policy = enum {
     /// Bench only: the count from the fixed cost of a draft (`state.Slot.plan`).
     old,
 };
+/// The rows of activations a `dense_tile` multiply takes (kernels/dense_tile.metal).
+const tile_rows = 8;
 /// The copies a machine holds when its memory is small.
 const few_slots = 4;
 /// The most threadgroups sharing a KV head's keys in `attn_decode`.
@@ -688,6 +690,14 @@ pub const Model = struct {
     /// MOTE_PICK_NORM the rest weigh 1 in all again.
     pick_min: usize = 0,
     pick_norm: bool = false,
+    /// MOTE_TILE, MOTE_TILE_MIN (bench): the leaves whose matvec runs as `dense_tile`, and from how many rows
+    /// (`tiles`).
+    tile: ?[]const u8 = null,
+    tile_min: usize = 1,
+    /// MOTE_TILE_TM: the rows a tile's multiply takes (8).
+    tile_tm: usize = tile_rows,
+    /// MOTE_TILE_LO: a tile's rows twice, the halfs and what they left out.
+    tile_lo: bool = false,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -836,6 +846,10 @@ pub const Model = struct {
         }
         if (knob("MOTE_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         md.pick_norm = knob("MOTE_PICK_NORM") != null;
+        if (knob("MOTE_TILE")) |v| md.tile = std.mem.span(v);
+        if (knob("MOTE_TILE_MIN")) |v| md.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        if (knob("MOTE_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
+        md.tile_lo = knob("MOTE_TILE_LO") != null;
         try md.wrapShards();
         if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
@@ -1069,6 +1083,16 @@ pub const Model = struct {
         };
     }
 
+    /// MOTE_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
+    /// MOTE_TILE_MIN rows (1) up.
+    fn tiles(md: *const Model, leaf: []const u8, m: usize) bool {
+        const list = md.tile orelse return false;
+        if (!md.nax or m < md.tile_min or m << @intFromBool(md.tile_lo) > md.tile_tm) return false;
+        var it = std.mem.tokenizeScalar(u8, list, ',');
+        while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
+        return false;
+    }
+
     fn weight(md: *const Model, name: []const u8) !Weight {
         const e = md.file.tensors.getEntry(name) orelse {
             std.debug.print("missing tensor {s}\n", .{name});
@@ -1104,6 +1128,8 @@ pub const Model = struct {
         steps: std.ArrayList(Step) = .empty,
         /// CUDA: what `xq` holds as the last step left it, to be used again by a matvec of the same activations.
         quant: ?Quantized = null,
+        /// MOTE_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
+        halved: ?usize = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
@@ -1112,6 +1138,7 @@ pub const Model = struct {
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
             b.quant = null;
+            b.halved = null;
         }
 
         /// A matvec of `mat` over `x`: the bind of its argument 1. Where the integer kernel runs it, that is the
@@ -1166,6 +1193,16 @@ pub const Model = struct {
         fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, out_off: usize = 0 }) !void {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
+            if (b.md.tiles(wt.leaf, b.m) and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
+                // MOTE_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
+                // as halfs are made once for the tiles that follow one another on the same rows.
+                const s = &b.md.scratch;
+                const same = if (b.halved) |h| h == x.key() + wt.k else false;
+                if (!same) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k), mac("LO", if (b.md.tile_lo) b.m else 0) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, s.ah), fx(2, b.ctl) });
+                try b.add(wt.leaf, try b.md.ker.denseTile(wt.ty, wt.k, wt.rows, b.m, b.md.tile_tm, b.md.tile_lo), &.{ fx(0, s.ah), .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(2, out) });
+                b.halved = x.key() + wt.k;
+                return;
+            }
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
             // A matvec takes a token's rows one at a time: `max_rows` is all it has.
             for (1..o.per) |i| try b.add(wt.leaf, try b.md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = n, .m = b.m, .xs = o.per * wt.k, .os = o.per * n }), &.{
@@ -1361,7 +1398,7 @@ pub const Model = struct {
             const slot = [_]Macro{ mac("SLOTS", b.slots), mac("SLOT", hp.gdnState() / 4) };
             // The row family's conv is its projection's last step, a dispatch less, where a matvec instance holds
             // every token of a row: not on M1 / M2, whose matvecs split the tokens.
-            const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching();
+            const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching() and !md.tiles(qkvz.leaf, b.m);
             if (conv_in_matvec) {
                 var mat = kernels.Mat{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } };
                 const x_bind = try b.activations(&mat, s.x);

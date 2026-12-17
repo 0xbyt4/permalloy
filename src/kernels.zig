@@ -464,6 +464,44 @@ pub const Kernels = struct {
         };
     }
 
+    /// A plain weight over `m` rows on the matrix units (kernels/dense_tile.metal): buffers 0 x as halfs [tm, k],
+    /// 1 w, 2 out [m, n]. `lo`: x has m more rows, what the halfs left out. MOTE_TILE_RP: the multiply at reduced
+    /// precision.
+    pub fn denseTile(self: *Kernels, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, lo: bool) !Launch {
+        const mm = m << @intFromBool(lo);
+        std.debug.assert(k % 64 == 0 and mm <= tm);
+        const num = struct {
+            fn of(comptime name: [:0]const u8, default: usize) usize {
+                return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
+            }
+        }.of;
+        // A weight of few rows: K split among a threadgroup's simdgroups, up to MOTE_TILE_SPLIT (8) of them, while
+        // the weight makes no more than MOTE_TILE_WIDE (1024) simdgroups in all.
+        var split: usize = 1;
+        const units = k / 32;
+        if (n % 32 == 0) {
+            while (split * 2 <= num("MOTE_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("MOTE_TILE_WIDE", 1024) and units % (split * 2) == 0) split *= 2;
+        }
+        // Units a step: MOTE_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
+        // parts' sums fit the threadgroup's memory.
+        var ups: usize = num("MOTE_TILE_UPS", 2);
+        const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
+        while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > 30 << 10)) ups /= 2;
+        std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums <= 32 << 10);
+        const p = try self.get("dense_tile", &.{
+            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "TM", .value = @intCast(tm) },    .{ .name = "SGS", .value = @intCast(split) },
+            .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
+            .{ .name = "LO", .value = @intFromBool(lo) },
+            .{ .name = "RP", .value = @intFromBool(model.knob("MOTE_TILE_RP") != null) },
+            .{ .name = "UPS", .value = @intCast(ups) },
+            .{ .name = "DBG", .value = @intCast(num("MOTE_TILE_DBG", 0)) },
+            self.run(),
+        });
+        return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
+    }
+
     /// The `n` weights at w as halfs, for `gemm`: buffers w, out.
     pub fn dequantHalf(self: *Kernels, ty: GgmlType, n: usize) !Launch {
         const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
