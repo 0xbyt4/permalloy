@@ -195,6 +195,8 @@ pub const Slot = struct {
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
+        // MOTE_CHAIN (bench): the chance that the drafts made so far all come, by the head's chances for them.
+        var chain: f32 = 1;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
             for (1..n) |i| self.proposals[i - 1] = .one(ids[i]);
@@ -224,6 +226,15 @@ pub const Slot = struct {
                     for (model.shortlists, &model.clock.short_made) |l, *c| {
                         c.* += @intFromBool(!model.inShortlist(l, ids[i], st.ids.items, ids[0..i]));
                     }
+                }
+            }
+            // No more drafts behind a run that is unlikely to come. Whether one more is made depends on the drafts
+            // before it only, and every draft made is verified: the sampling stays exact.
+            if (model.bench and md.chain > 0) {
+                chain *= self.chance[i - 1];
+                if (chain < md.chain and i + 1 < n) {
+                    n = i + 1;
+                    break;
                 }
             }
         }
@@ -715,6 +726,7 @@ const RH = struct {
         policy: model.Policy = .fixed,
         draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
+        chain: f32 = 0,
         speculative: bool = true,
         draft_log: bool = false,
         gpa: std.mem.Allocator = std.heap.page_allocator,

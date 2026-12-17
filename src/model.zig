@@ -744,6 +744,9 @@ pub const Model = struct {
     draft_rows: usize = default_draft_rows,
     /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
+    /// MOTE_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
+    /// chances for them, is under this (0: off). With MOTE_ROWS as the most rows.
+    chain: f32 = 0,
     draft_log: bool = false,
     /// Bench evidence dumps, to stderr. MOTE_TWIN: before each 2-row decode forward, the same token and draft run as
     /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
@@ -826,6 +829,7 @@ pub const Model = struct {
         md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("MOTE_SPIN") != null;
         if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("MOTE_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
         md.twin = knob("MOTE_TWIN") != null;
