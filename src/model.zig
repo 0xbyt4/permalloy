@@ -715,6 +715,8 @@ pub const Model = struct {
     twin: bool = false,
     pq_log: bool = false,
     short_check: bool = false,
+    /// MOTE_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
+    cand_log: bool = false,
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
@@ -789,6 +791,7 @@ pub const Model = struct {
         md.twin = knob("MOTE_TWIN") != null;
         md.pq_log = knob("MOTE_PQLOG") != null;
         md.short_check = knob("MOTE_SHORTCHECK") != null;
+        md.cand_log = knob("MOTE_CANDLOG") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (knob("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');

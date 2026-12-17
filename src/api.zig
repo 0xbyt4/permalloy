@@ -413,6 +413,11 @@ pub const Server = struct {
         run.bias = bias.items;
         run.penalty = penalty;
         run.a = a;
+        if (model.bench) if (field(root, "mote_force")) |list| if (list == .array) {
+            const forced = try a.alloc(u32, list.array.items.len);
+            for (list.array.items, forced) |v, *id| id.* = if (v == .integer and v.integer >= 0 and v.integer < vocab) @intCast(v.integer) else 0;
+            run.forced = forced;
+        };
 
         var made: std.ArrayList(u32) = .empty;
         var buf: std.ArrayList(u8) = .empty;
@@ -568,6 +573,9 @@ pub const Run = struct {
     penalty: Penalty = .{},
     whole: bool = false,
     a: ?std.mem.Allocator = null,
+    /// Bench (`mote_force` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
+    /// two builds can be compared on the same text. Past its end the sampler picks again.
+    forced: ?[]const u32 = null,
 
     /// The reply's next token: null once the model ends it (`ended`) or the context is full.
     pub fn next(r: *Run) !?u32 {
@@ -601,6 +609,19 @@ pub const Run = struct {
             tm.next_ns += t3 - t0;
             tm.tokens += 1;
         }
+        if (model.bench) {
+            if (r.forced) |f| if (r.made < f.len) {
+                // The forced token: among the candidates, or in the last one's place with its own logit.
+                const want = f[r.made];
+                r.pick = for (r.cands, 0..) |c, i| {
+                    if (c.id == want) break i;
+                } else last: {
+                    r.cands[r.cands.len - 1] = .{ .id = want, .logit = md.logitsRow(r.slot.row)[want] };
+                    break :last r.cands.len - 1;
+                };
+            };
+            if (md.cand_log) r.candLog();
+        }
         const token = r.cands[r.pick].id;
         if (r.slot.row < r.slot.drafted) {
             r.verified += 1;
@@ -615,6 +636,17 @@ pub const Run = struct {
         r.last = token;
         r.made += 1;
         return token;
+    }
+
+    /// MOTE_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
+    /// 0/1> <picked id> <log-sum-exp> <id:logit of the 32 best, best first>`, the logits as the sampler saw them.
+    fn candLog(r: *Run) void {
+        var buf: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        for (r.cands[0..32]) |c| w.print(" {d}:{d:.4}", .{ c.id, c.logit }) catch break;
+        std.debug.print("cand {d} {d} {d} {d} {d} {d:.4}{s}\n", .{
+            r.server.requests, r.made, r.slot.row, @intFromBool(r.slot.row < r.slot.drafted), r.cands[r.pick].id, r.lse, w.buffered(),
+        });
     }
 
     /// MOTE_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
@@ -633,6 +665,14 @@ pub const Run = struct {
             overlap += @min(w, q.of(c.id));
         }
         std.debug.print("pq {d} {e} {e} {e} {d}\n", .{ @intFromBool(r.slot.copying), px, q.of(draft), overlap, @intFromBool(token == draft) });
+        // Both distributions whole, for what another acceptance rule would do: `pqd <row> <draft> p <id:chance ...> q <id:chance ...>`.
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.print("pqd {d} {d} p", .{ row, draft }) catch {};
+        for (r.cands[0..n], p[0..n]) |c, v| w.print(" {d}:{d:.5}", .{ c.id, v }) catch break;
+        w.writeAll(" q") catch {};
+        for (q.ids[0..q.n], q.p[0..q.n]) |id, v| w.print(" {d}:{d:.5}", .{ id, v }) catch break;
+        std.debug.print("{s}\n", .{w.buffered()});
     }
 
     /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` text tokens the slot holds, prompt
