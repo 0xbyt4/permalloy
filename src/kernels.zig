@@ -488,6 +488,17 @@ pub const Kernels = struct {
         const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
         while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > 30 << 10)) ups /= 2;
         std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums <= 32 << 10);
+        // MOTE_TILE_REG: the operands from the lanes' registers (kernels/dense_reg.metal), for whole rows of 32
+        // weights, steps of 4 units and 8 rows at most.
+        if (model.knob("MOTE_TILE_REG") != null and !lo and n % 32 == 0 and (units / split) % 4 == 0 and m <= 8) {
+            const reg = try self.get("dense_reg", &.{
+                .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
+                .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
+                .{ .name = "SGS", .value = @intCast(split) }, .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
+                .{ .name = "RP", .value = @intFromBool(model.knob("MOTE_TILE_RP") != null) },
+            });
+            return .{ .pipeline = reg, .groups = .{ n / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
+        }
         const p = try self.get("dense_tile", &.{
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
             .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
