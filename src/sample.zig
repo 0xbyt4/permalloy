@@ -3,11 +3,15 @@ const std = @import("std");
 const Cand = @import("model.zig").Cand;
 const isImage = @import("model.zig").isImage;
 const knob = @import("model.zig").knob;
+const speed = @import("model.zig").speed;
+const speed_lenient = @import("model.zig").speed_profile.lenient;
 
 var lenient_set: ?f32 = null;
 
-/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact.
+/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the speed build's
+/// is `model.speed_profile.lenient`.
 fn lenient() f32 {
+    if (speed) return speed_lenient;
     if (lenient_set) |v| return v;
     const v: f32 = if (knob("MOTE_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
     lenient_set = v;

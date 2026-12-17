@@ -179,6 +179,9 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         }
     }
     loading.stop();
+    if (model.speed) std.debug.print("speed profile: output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}\n", .{
+        model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain,
+    });
     const on = port orelse return agent.run(gpa, &server, pack);
     out("Mote: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         server.model_name, on, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,

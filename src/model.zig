@@ -15,6 +15,21 @@ const root = @import("root");
 /// MOTE_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
 pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
 
+/// The speed build (src/speed.zig as the root): the product build with `speed_profile` applied at load.
+pub const speed = @hasDecl(root, "mote_speed") and root.mote_speed;
+
+/// The speed build's settings, the bench knobs of the fastest configuration measured (results/speed2-table.md):
+/// MOTE_REPACK=out=q4_1 MOTE_LENIENT=0.5 MOTE_TILE=attn_qkv_gate,attn_q.,output.weight MOTE_TILE_MIN=3
+/// MOTE_ROWS=5 MOTE_CHAIN=0.65.
+pub const speed_profile = struct {
+    pub const repack = "out=q4_1";
+    pub const lenient: f32 = 0.5;
+    pub const tile = "attn_qkv_gate,attn_q.,output.weight";
+    pub const tile_min: usize = 3;
+    pub const rows: u8 = 5;
+    pub const chain: f32 = 0.65;
+};
+
 /// A MOTE_* knob of the bench build; null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
@@ -837,6 +852,13 @@ pub const Model = struct {
         md.short_check = knob("MOTE_SHORTCHECK") != null;
         md.cand_log = knob("MOTE_CANDLOG") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (speed) {
+            md.chain = speed_profile.chain;
+            md.force_rows[0] = speed_profile.rows;
+            md.force_count = 1;
+            md.tile = speed_profile.tile;
+            md.tile_min = speed_profile.tile_min;
+        }
         if (knob("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
@@ -855,6 +877,7 @@ pub const Model = struct {
         if (knob("MOTE_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("MOTE_TILE_LO") != null;
         try md.wrapShards();
+        if (speed) try md.repackWeights(speed_profile.repack);
         if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
