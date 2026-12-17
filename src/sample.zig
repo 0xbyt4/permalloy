@@ -2,6 +2,17 @@
 const std = @import("std");
 const Cand = @import("model.zig").Cand;
 const isImage = @import("model.zig").isImage;
+const knob = @import("model.zig").knob;
+
+var lenient_set: ?f32 = null;
+
+/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact.
+fn lenient() f32 {
+    if (lenient_set) |v| return v;
+    const v: f32 = if (knob("MOTE_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
+    lenient_set = v;
+    return v;
+}
 
 /// Candidates read back per token: the widest top-k there is.
 pub const max_cands = 64;
@@ -162,8 +173,10 @@ pub const Sampler = struct {
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
         if (at) |i| {
-            if (p[i] >= q_draft) return i;
-            if (self.rng.random().float(f32) * q_draft < p[i]) return i;
+            // `lenient` < 1 (lossy): the draft stands with chance min(1, p / (lenient q)), so more often than p asks.
+            const bar = q_draft * lenient();
+            if (p[i] >= bar) return i;
+            if (self.rng.random().float(f32) * bar < p[i]) return i;
         }
         // Rejected: from what p has beyond q.
         var rest: [max_cands]f32 = undefined;
