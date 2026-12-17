@@ -68,7 +68,15 @@ kernel void moe_route(const device float *logits [[buffer(0)]], device Pick *pic
     const float top0 = simd_shuffle(my_top, 0);
     const float w = lane < PICKS ? exp(my_top - top0) : 0.0f;
     const float total = simd_sum(w);
-    if (lane < PICKS) pick[size_t(m) * PICKS + lane] = Pick{my_id, w / total};
+    float share = w / total;
+#if PICK_MIN
+    // Lossy: a pick under PICK_MIN / 1024 of the weight is left out (its bank instances read nothing).
+    share = share * 1024.0f >= float(PICK_MIN) ? share : 0.0f;
+#if PICK_NORM
+    share /= simd_sum(share);
+#endif
+#endif
+    if (lane < PICKS) pick[size_t(m) * PICKS + lane] = Pick{my_id, share};
     if (lane == 0) {
         float d = 0;
         for (uint g = 0; g < 8; g++) d += part[g];

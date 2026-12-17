@@ -210,6 +210,8 @@ pub const Kernels = struct {
             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
+        // MOTE_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
+        if (o.picks > 0 and model.knob("MOTE_PICK_MIN") != null) try macros.append(self.gpa, .{ .name = "PICK_SKIP", .value = 1 });
         if (o.conv) |c| {
             // A lane must hold every token of a channel.
             std.debug.assert(o.act == .conv and !split_m and !coal_k);

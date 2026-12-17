@@ -682,6 +682,10 @@ pub const Model = struct {
     windows: []Window,
     /// MOTE_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
     repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
+    /// MOTE_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
+    /// MOTE_PICK_NORM the rest weigh 1 in all again.
+    pick_min: usize = 0,
+    pick_norm: bool = false,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -770,6 +774,8 @@ pub const Model = struct {
         }
         var hp = try Hparams.read(&file);
         hp.mtp = hp.mtp and mtp;
+        // MOTE_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
+        if (knob("MOTE_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
@@ -826,6 +832,8 @@ pub const Model = struct {
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
+        if (knob("MOTE_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        md.pick_norm = knob("MOTE_PICK_NORM") != null;
         try md.wrapShards();
         if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
@@ -1443,7 +1451,7 @@ pub const Model = struct {
             // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
             const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
-            try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
+            try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
                 fx(0, s.route), fx(1, s.pick), fx(2, s.x), try b.param(3, "ffn_gate_inp_shexp.weight"), fx(4, s.shared_gate),
             });
             if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
