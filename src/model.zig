@@ -524,7 +524,8 @@ const Span = struct {
 
 const Repacked = struct { buf: Buf, off: usize, ty: quants.GgmlType };
 
-const RepackJob = struct { name: []const u8, t: gguf.Tensor, ty: quants.GgmlType, at: usize, len: usize };
+/// `count` weights of `t` from its `from`-th on, to blocks of `ty` at byte `at` of the copies.
+const RepackJob = struct { name: []const u8, t: gguf.Tensor, ty: quants.GgmlType, from: usize, count: usize, at: usize };
 
 const RepackCtx = struct {
     jobs: []const RepackJob,
@@ -533,11 +534,12 @@ const RepackCtx = struct {
     fn work(ctx: ?*anyopaque, i: usize) callconv(.c) void {
         const self: *RepackCtx = @ptrCast(@alignCast(ctx.?));
         const j = self.jobs[i];
-        const n: usize = @intCast(j.t.elems());
-        const x = std.heap.page_allocator.alloc(f32, n) catch @panic("repack: out of memory");
+        const x = std.heap.page_allocator.alloc(f32, j.count) catch @panic("repack: out of memory");
         defer std.heap.page_allocator.free(x);
-        quants.dequantize(j.t.ty, j.t.data, x) catch @panic("repack: bad tensor");
-        repack.quantize(j.ty, x, self.dst[j.at..][0..j.len]);
+        const be = j.t.ty.blockElems();
+        const bb = j.t.ty.blockBytes();
+        quants.dequantize(j.t.ty, j.t.data[j.from / be * bb ..][0 .. j.count / be * bb], x) catch @panic("repack: bad tensor");
+        repack.quantize(j.ty, x, self.dst[j.at..][0 .. j.count / j.ty.blockElems() * j.ty.blockBytes()]);
     }
 };
 
@@ -884,7 +886,7 @@ pub const Model = struct {
 
     /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
     /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
-    /// values), idx (the indexer's projections).
+    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it).
     fn repackWeights(md: *Model, spec: []const u8) !void {
         const Class = struct { name: []const u8, leaves: []const []const u8 };
         const classes = [_]Class{
@@ -894,11 +896,15 @@ pub const Model = struct {
             .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
             .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
             .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
+            .{ .name = "out", .leaves = &.{"output.weight"} },
         };
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
         var jobs: std.ArrayList(RepackJob) = .empty;
         defer jobs.deinit(md.gpa);
+        const Start = struct { name: []const u8, at: usize, ty: quants.GgmlType };
+        var starts: std.ArrayList(Start) = .empty;
+        defer starts.deinit(md.gpa);
         var total: usize = 0;
         var before: usize = 0;
         var pairs = std.mem.tokenizeScalar(u8, spec, ',');
@@ -910,15 +916,22 @@ pub const Model = struct {
                 if (std.mem.eql(u8, c.name, pair[0..eq])) break c;
             } else return error.BadRepack;
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
-                if (!std.mem.startsWith(u8, name, "blk.") or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
-                const leaf = name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..];
+                if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
+                const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
                 const hit = for (class.leaves) |l| {
                     if (std.mem.eql(u8, l, leaf)) break true;
                 } else false;
                 const n: usize = @intCast(t.elems());
-                if (!hit or t.ty == ty or n % ty.blockElems() != 0 or t.dims[0] % ty.blockElems() != 0) continue;
-                try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = ty, .at = total, .len = n / ty.blockElems() * ty.blockBytes() });
-                total += (jobs.getLast().len + 63) / 64 * 64;
+                if (!hit or t.ty == ty or t.dims[0] % ty.blockElems() != 0 or t.dims[0] % t.ty.blockElems() != 0) continue;
+                // A large tensor in pieces of whole blocks of both types, so that the cores share it.
+                const piece: usize = 1 << 20;
+                var from: usize = 0;
+                while (from < n) : (from += piece) {
+                    const count = @min(piece, n - from);
+                    try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = ty, .from = from, .count = count, .at = total + from / ty.blockElems() * ty.blockBytes() });
+                }
+                try starts.append(md.gpa, .{ .name = name, .at = total, .ty = ty });
+                total += (n / ty.blockElems() * ty.blockBytes() + 63) / 64 * 64;
                 before += t.data.len;
             }
         }
@@ -928,9 +941,9 @@ pub const Model = struct {
         var ctx = RepackCtx{ .jobs = jobs.items, .dst = buf.bytes() };
         os.parallelFor(jobs.items.len, &ctx, RepackCtx.work);
         md.dev.publish(buf, 0, total);
-        for (jobs.items) |j| try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
+        for (starts.items) |j| try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
         std.debug.print("repack {s}: {d} tensors, {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
-            spec, jobs.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
+            spec, starts.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
         });
     }
 
