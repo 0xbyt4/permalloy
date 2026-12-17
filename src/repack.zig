@@ -1,0 +1,207 @@
+//! Weights quantized again at load, to fewer bits than the pack keeps them at. A pack's types are chosen for the
+//! file's size, where an MoE bank weighs 256 experts and a dense tensor one; a token's time is the bytes it reads,
+//! 8 experts of a bank and every dense tensor whole. So the dense tensors a pack keeps at 8 bits or as floats
+//! (hyper-connections, the shared expert, the router) are a third of a token's bytes for a few percent of the file.
+//! Lossy: `scratch/quality.py` measures what a choice costs.
+const std = @import("std");
+const quants = @import("quants.zig");
+const GgmlType = quants.GgmlType;
+
+/// Bits a weight of `ty`.
+pub fn bits(ty: GgmlType) f32 {
+    return @as(f32, @floatFromInt(ty.blockBytes() * 8)) / @as(f32, @floatFromInt(ty.blockElems()));
+}
+
+/// Whether `quantize` makes blocks of `ty`.
+pub fn makes(ty: GgmlType) bool {
+    return switch (ty) {
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16 => true,
+        else => false,
+    };
+}
+
+/// `src` (whole blocks of weights) as blocks of `ty` in `dst`.
+pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
+    const be = ty.blockElems();
+    const bb = ty.blockBytes();
+    std.debug.assert(makes(ty) and src.len % be == 0 and dst.len == src.len / be * bb);
+    if (ty == .f16) {
+        for (src, 0..) |v, i| std.mem.writeInt(u16, dst[2 * i ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+        return;
+    }
+    var i: usize = 0;
+    while (i < src.len / 32) : (i += 1) {
+        const x = src[i * 32 ..][0..32];
+        const out = dst[i * bb ..][0..bb];
+        switch (ty) {
+            .q4_0 => {
+                const q = levels(x, 8);
+                std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
+                for (out[2..18], 0..) |*b, j| b.* = @as(u8, @intCast(q.q[j] + 8)) | (@as(u8, @intCast(q.q[j + 16] + 8)) << 4);
+            },
+            .q5_0 => {
+                const q = levels(x, 16);
+                std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
+                var qh: u32 = 0;
+                for (out[6..22], 0..) |*b, j| {
+                    const lo: u8 = @intCast(q.q[j] + 16);
+                    const hi: u8 = @intCast(q.q[j + 16] + 16);
+                    b.* = (lo & 0xF) | ((hi & 0xF) << 4);
+                    qh |= @as(u32, lo >> 4) << @intCast(j);
+                    qh |= @as(u32, hi >> 4) << @intCast(j + 16);
+                }
+                std.mem.writeInt(u32, out[2..6], qh, .little);
+            },
+            .q4_1 => {
+                const a = affine(x, 16);
+                std.mem.writeInt(u16, out[0..2], @bitCast(a.d), .little);
+                std.mem.writeInt(u16, out[2..4], @bitCast(a.m), .little);
+                for (out[4..20], 0..) |*b, j| b.* = a.q[j] | (a.q[j + 16] << 4);
+            },
+            .q5_1 => {
+                const a = affine(x, 32);
+                std.mem.writeInt(u16, out[0..2], @bitCast(a.d), .little);
+                std.mem.writeInt(u16, out[2..4], @bitCast(a.m), .little);
+                var qh: u32 = 0;
+                for (out[8..24], 0..) |*b, j| {
+                    b.* = (a.q[j] & 0xF) | ((a.q[j + 16] & 0xF) << 4);
+                    qh |= @as(u32, a.q[j] >> 4) << @intCast(j);
+                    qh |= @as(u32, a.q[j + 16] >> 4) << @intCast(j + 16);
+                }
+                std.mem.writeInt(u32, out[4..8], qh, .little);
+            },
+            .q8_0 => {
+                var amax: f32 = 0;
+                for (x) |v| amax = @max(amax, @abs(v));
+                const d: f16 = @floatCast(amax / 127);
+                const inv: f32 = if (d != 0) 1 / @as(f32, d) else 0;
+                std.mem.writeInt(u16, out[0..2], @bitCast(d), .little);
+                for (out[2..34], x) |*b, v| b.* = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v * inv), -127, 127))));
+            },
+            else => unreachable,
+        }
+    }
+}
+
+const Levels = struct { d: f16, q: [32]i8 };
+
+/// 32 weights as d * q, q in [-half, half): the scale of least squared error among those that put the weight
+/// largest in magnitude between 0.8 and 1.2 of the range's end, each refitted to its own levels.
+fn levels(x: *const [32]f32, half: f32) Levels {
+    var amax: f32 = 0;
+    var max: f32 = 0;
+    for (x) |v| if (@abs(v) > amax) {
+        amax = @abs(v);
+        max = v;
+    };
+    var out = Levels{ .d = 0, .q = @splat(0) };
+    if (amax == 0) return out;
+    var best = std.math.inf(f32);
+    var step: i32 = -4;
+    while (step <= 4) : (step += 1) {
+        // The largest weight at the range's wider end, -half, or as far past or short of it as `step` says.
+        const inv = -half * (1 + 0.05 * @as(f32, @floatFromInt(step))) / max;
+        var q: [32]i8 = undefined;
+        var xq: f32 = 0;
+        var qq: f32 = 0;
+        for (x, &q) |v, *l| {
+            const r = std.math.clamp(@round(v * inv), -half, half - 1);
+            l.* = @intFromFloat(r);
+            xq += v * r;
+            qq += r * r;
+        }
+        if (qq == 0) continue;
+        const d: f16 = @floatCast(xq / qq);
+        const df: f32 = d;
+        var err: f32 = 0;
+        for (x, q) |v, l| {
+            const e = v - df * @as(f32, @floatFromInt(l));
+            err += e * e;
+        }
+        if (err < best) {
+            best = err;
+            out = .{ .d = d, .q = q };
+        }
+    }
+    return out;
+}
+
+const Affine = struct { d: f16, m: f16, q: [32]u8 };
+
+/// 32 weights as d * q + m, q in [0, n): from the weights' range, whole or cut a little, d and m fitted to the
+/// levels by least squares and the levels to them by turns; the cut of least squared error.
+fn affine(x: *const [32]f32, n: f32) Affine {
+    var lo = x[0];
+    var hi = x[0];
+    var sx: f32 = 0;
+    for (x) |v| {
+        lo = @min(lo, v);
+        hi = @max(hi, v);
+        sx += v;
+    }
+    var out = Affine{ .d = 0, .m = @floatCast(lo), .q = @splat(0) };
+    if (hi == lo) return out;
+    var best = std.math.inf(f32);
+    for ([_]f32{ 1.0, 0.94, 0.88, 0.8 }) |cut| {
+        const half = (hi - lo) / 2 * cut;
+        var d = 2 * half / (n - 1);
+        var m = (hi + lo) / 2 - half;
+        for (0..3) |_| {
+            var sq: f32 = 0;
+            var sqq: f32 = 0;
+            var sxq: f32 = 0;
+            for (x) |v| {
+                const r = std.math.clamp(@round((v - m) / d), 0, n - 1);
+                sq += r;
+                sqq += r * r;
+                sxq += v * r;
+            }
+            const den = 32 * sqq - sq * sq;
+            if (den <= 0) break;
+            const fit = (32 * sxq - sx * sq) / den;
+            if (!(fit > 0)) break;
+            d = fit;
+            m = (sx - d * sq) / 32;
+        }
+        const dh: f16 = @floatCast(d);
+        const mh: f16 = @floatCast(m);
+        const df: f32 = dh;
+        const mf: f32 = mh;
+        if (!(df > 0)) continue;
+        var q: [32]u8 = undefined;
+        var err: f32 = 0;
+        for (x, &q) |v, *l| {
+            const r = std.math.clamp(@round((v - mf) / df), 0, n - 1);
+            l.* = @intFromFloat(r);
+            const e = v - (df * r + mf);
+            err += e * e;
+        }
+        if (err < best) {
+            best = err;
+            out = .{ .d = dh, .m = mh, .q = q };
+        }
+    }
+    return out;
+}
+
+test "a repacked block decodes to its weights within the type's step" {
+    var rng = std.Random.DefaultPrng.init(5);
+    var x: [32 * 64]f32 = undefined;
+    for (&x) |*v| v.* = rng.random().floatNorm(f32) * 0.02;
+    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16 }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005 }) |ty, bound| {
+        var packed_: [x.len * 2]u8 = undefined;
+        const n = x.len / ty.blockElems() * ty.blockBytes();
+        quantize(ty, &x, packed_[0..n]);
+        var y: [x.len]f32 = undefined;
+        try quants.dequantize(ty, packed_[0..n], &y);
+        var err: f64 = 0;
+        var norm: f64 = 0;
+        for (x, y) |a, b| {
+            err += (a - b) * (a - b);
+            norm += a * a;
+        }
+        // Relative RMS error: 4 bits about 0.07, 5 bits half that, 8 bits 0.004.
+        std.debug.print("repack {s}: relative rms error {d:.4}\n", .{ @tagName(ty), @sqrt(err / norm) });
+        try std.testing.expect(@sqrt(err / norm) < bound);
+    }
+}

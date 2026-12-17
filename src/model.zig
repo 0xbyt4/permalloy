@@ -5,6 +5,7 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const quants = @import("quants.zig");
+const repack = @import("repack.zig");
 const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
@@ -521,6 +522,25 @@ const Span = struct {
     }
 };
 
+const Repacked = struct { buf: Buf, off: usize, ty: quants.GgmlType };
+
+const RepackJob = struct { name: []const u8, t: gguf.Tensor, ty: quants.GgmlType, at: usize, len: usize };
+
+const RepackCtx = struct {
+    jobs: []const RepackJob,
+    dst: []u8,
+
+    fn work(ctx: ?*anyopaque, i: usize) callconv(.c) void {
+        const self: *RepackCtx = @ptrCast(@alignCast(ctx.?));
+        const j = self.jobs[i];
+        const n: usize = @intCast(j.t.elems());
+        const x = std.heap.page_allocator.alloc(f32, n) catch @panic("repack: out of memory");
+        defer std.heap.page_allocator.free(x);
+        quants.dequantize(j.t.ty, j.t.data, x) catch @panic("repack: bad tensor");
+        repack.quantize(j.ty, x, self.dst[j.at..][0..j.len]);
+    }
+};
+
 /// A weight as the kernels bind it.
 const Weight = struct {
     /// The tensor's name past its block: what a profile lists its matvec as.
@@ -660,6 +680,8 @@ pub const Model = struct {
     ker: kernels.Kernels,
     /// The mapped shards as buffers, in windows: Metal caps a buffer's length, and a shard may be longer.
     windows: []Window,
+    /// MOTE_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
+    repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -805,6 +827,7 @@ pub const Model = struct {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
         try md.wrapShards();
+        if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
@@ -849,6 +872,58 @@ pub const Model = struct {
         }
         md.windows = try windows.toOwnedSlice(md.gpa);
         std.mem.doNotOptimizeAway(touched);
+    }
+
+    /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
+    /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
+    /// values), idx (the indexer's projections).
+    fn repackWeights(md: *Model, spec: []const u8) !void {
+        const Class = struct { name: []const u8, leaves: []const []const u8 };
+        const classes = [_]Class{
+            .{ .name = "hcup", .leaves = &.{ "hc_attn_up.weight", "hc_ffn_up.weight" } },
+            .{ .name = "hcdown", .leaves = &.{ "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" } },
+            .{ .name = "shexp", .leaves = &.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" } },
+            .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
+            .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
+            .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
+        };
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        var jobs: std.ArrayList(RepackJob) = .empty;
+        defer jobs.deinit(md.gpa);
+        var total: usize = 0;
+        var before: usize = 0;
+        var pairs = std.mem.tokenizeScalar(u8, spec, ',');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.BadRepack;
+            const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse return error.BadRepack;
+            if (!repack.makes(ty)) return error.BadRepack;
+            const class = for (classes) |c| {
+                if (std.mem.eql(u8, c.name, pair[0..eq])) break c;
+            } else return error.BadRepack;
+            for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+                if (!std.mem.startsWith(u8, name, "blk.") or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+                const leaf = name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..];
+                const hit = for (class.leaves) |l| {
+                    if (std.mem.eql(u8, l, leaf)) break true;
+                } else false;
+                const n: usize = @intCast(t.elems());
+                if (!hit or t.ty == ty or n % ty.blockElems() != 0 or t.dims[0] % ty.blockElems() != 0) continue;
+                try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = ty, .at = total, .len = n / ty.blockElems() * ty.blockBytes() });
+                total += (jobs.getLast().len + 63) / 64 * 64;
+                before += t.data.len;
+            }
+        }
+        if (jobs.items.len == 0) return;
+        const t0 = os.nowNs();
+        const buf = try md.dev.hostBuffer(total);
+        var ctx = RepackCtx{ .jobs = jobs.items, .dst = buf.bytes() };
+        os.parallelFor(jobs.items.len, &ctx, RepackCtx.work);
+        md.dev.publish(buf, 0, total);
+        for (jobs.items) |j| try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
+        std.debug.print("repack {s}: {d} tensors, {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
+            spec, jobs.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
+        });
     }
 
     fn loadParams(md: *Model) !void {
@@ -981,6 +1056,7 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
+        if (md.repacked.get(key)) |r| return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         const win = for (md.windows) |w| {
             if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
         } else return error.MissingTensor;
