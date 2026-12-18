@@ -41,6 +41,12 @@ pub const speed_profile = struct {
     /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
     pub const draft_below: usize = 32768;
     pub const draft_seen: usize = 2048;
+    /// The head drafts over every id after more than this many ids new to the conversation in 64 tokens
+    /// (`Model.seen_far`). With 2, the bar of the shortlist without the conversation's ids, 8-14% of the head's
+    /// passes in three agent chats and 30-52% in short new ones ran over every id, at 3 to 4 times the time of a
+    /// pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses 1-3% of the head's
+    /// drafts there and under 0.5% in the agent chats (MOTE_TIMING shortlists).
+    pub const seen_far: usize = 8;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
@@ -210,8 +216,8 @@ const draft_below_default = 98304;
 /// were new to it.
 const short_window = 64;
 const short_far = 2;
-/// The places `State.far_new` keeps: one more than `short_far`, all `shortFits` asks about.
-const far_news = short_far + 1;
+/// The places `State.far_new` keeps: one more than the most `Model.seen_far` is worth setting to.
+const far_news = 17;
 
 /// MOTE_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
 /// specials, and with `seen` every token of the conversation so far.
@@ -812,6 +818,9 @@ pub const Model = struct {
     /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
     /// so `draft_below` can be lower for the same drafts. MOTE_DRAFT_SEEN=<n> sets it.
     draft_seen: usize = 0,
+    /// With `draft_seen`: the head drafts over every id once more than this many ids were new to the conversation
+    /// in its last `short_window` tokens (`far_news` or more: never). MOTE_SEEN_FAR=<n> sets it.
+    seen_far: usize = short_far,
     /// MOTE_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
     qos: bool = false,
     /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
@@ -918,9 +927,11 @@ pub const Model = struct {
             md.draft_below = draft_below_default;
             if (knob("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
             if (knob("MOTE_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (knob("MOTE_SEEN_FAR")) |v| md.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
             if (speed) {
                 md.draft_below = speed_profile.draft_below;
                 md.draft_seen = speed_profile.draft_seen;
+                md.seen_far = speed_profile.seen_far;
             }
             if (md.draft_below >= special_from) md.draft_below = 0;
             if (md.draft_below == 0) md.draft_seen = 0;
@@ -2176,7 +2187,7 @@ pub const Model = struct {
         if (md.draft_seen != 0) {
             // With the conversation's own ids in the shortlist, the ones outside it were those new to it.
             for (st.far_new) |after| far += @intFromBool(after != 0 and after + short_window > ids.len);
-            return far <= short_far;
+            return far <= md.seen_far;
         }
         for (ids[ids.len -| short_window..]) |id| far += @intFromBool(id >= md.draft_below and id < special_from);
         return far <= short_far;
