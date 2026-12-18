@@ -16,11 +16,6 @@ const gpa = std.heap.page_allocator;
 
 /// How far before a prompt's end its second mark goes: room for a closing question.
 const tail = 256;
-/// Over a prompt's first `early_span` tokens a periodic mark goes every `early_interval`: a prompt that is cut in its
-/// middle, or whose system prompt changes near its end, still shares its start (on the recorded agent chats such a
-/// prompt first differed at 6,600 to 7,500 tokens, under the first mark of 8,192, and was read from its start).
-const early_span = 8192;
-const early_interval = 2048;
 /// Tokens of a reply between two of its marks, of which a slot keeps the last two: a follow-up that drops or changes
 /// the reply's last tokens picks up from the nearest rather than reading the whole reply again.
 const reply_interval = 1024;
@@ -125,8 +120,7 @@ pub const Slot = struct {
         // before that unless it is a chunk forward, which keeps the state at its last block boundary up to there
         // (none: no mark, the forward's start being that close). A chunk forward to the end with no tail's mark in
         // it keeps the state a token before the end, and takes the last token too.
-        const every = if (at < early_span and early_interval < interval) early_interval else interval;
-        var end = @min(at + md.chunk_rows, (at / every + 1) * every, prompt.len);
+        var end = @min(at + md.chunk_rows, (at / interval + 1) * interval, prompt.len);
         const last = prompt.len - 1;
         const stop = last -| tail;
         const fold = end == prompt.len and last - at > model.max_rows and stop <= at;
@@ -137,8 +131,8 @@ pub const Slot = struct {
         }
         try md.forward(&self.st, prompt[at..end], keep, end == prompt.len);
         if (keep != 0) try self.mark(md, false, at + keep, md.kept());
-        if (end == last or end == stop or end % every == 0) {
-            try self.mark(md, end % every == 0 and end != last and end != stop, end, self.st.recurrent(md, self.st.cur));
+        if (end == last or end == stop or end % interval == 0) {
+            try self.mark(md, end % interval == 0 and end != last and end != stop, end, self.st.recurrent(md, self.st.cur));
         }
         return true;
     }
