@@ -75,6 +75,17 @@ pub const Slot = struct {
     copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
     copying: bool = false,
     bucket: usize = 0,
+    /// The text's own next tokens behind the last forward's token where its drafts were the head's (`shadow_n` of
+    /// them; `shadow_live` until one has not come): each row the head's drafts reach says whether the copy would
+    /// have come there too, so `copy_comes` follows the text while the head drafts (`Model.copy_rows`).
+    shadow: [model.slots - 1]u32 = undefined,
+    shadow_n: usize = 0,
+    shadow_live: bool = false,
+    /// How often the head's drafts have come where the text had drafts of its own to give, by the repeat's bucket:
+    /// the head against the copy on the same ground (over all text, `comes` puts the head too low there). And the
+    /// forwards whose drafts were the text's since the head last drafted in their place.
+    head_comes: [copy_buckets][model.slots - 1]f32 = @splat(@splat(0.9)),
+    copy_runs: usize = 0,
     /// Moving averages of the slot's decode forwards' times by rows (0: not timed yet) and of a pass of the MTP head,
     /// in ms; the draft count is the one that makes the most tokens a millisecond by them (`fastest`).
     forward_ms: [model.slots]f32 = @splat(0),
@@ -142,6 +153,16 @@ pub const Slot = struct {
             }
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
+            if (self.row < self.shadow_n) {
+                const head_rate = &self.head_comes[self.bucket][self.row];
+                head_rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - head_rate.*) / 16;
+                if (self.shadow_live) {
+                    const hit = self.shadow[self.row] == token;
+                    const copy_rate = &self.copy_comes[self.bucket][self.row];
+                    copy_rate.* += (@as(f32, @floatFromInt(@intFromBool(hit))) - copy_rate.*) / 16;
+                    self.shadow_live = hit;
+                }
+            }
             if (!self.copying) {
                 const bin = &self.by_chance[chanceBin(self.chance[self.row])];
                 bin.* += (@as(f32, @floatFromInt(@intFromBool(came))) - bin.*) / 32;
@@ -166,7 +187,7 @@ pub const Slot = struct {
         // The drafts come from the MTP head, or from the text where it repeats (an edit, a quote, a list): from
         // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
         var copy: [model.slots - 1]u32 = undefined;
-        const match = copied(st.ids.items, token, &copy);
+        const match = copied(st.ids.items, token, &copy, if (md.copy_rows) md.copy_window else copy_window);
         const found = match.n;
         self.bucket = match.bucket;
         const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, md.ctx - st.ids.items.len);
@@ -196,6 +217,19 @@ pub const Slot = struct {
         if (forced != 0 and md.hp.mtp) {
             n = @max(1, @min(forced, room));
             self.copying = false;
+            if (md.copy_rows and !no_copy and found != 0) {
+                // The rows are set; whose drafts fill them is not. The text's are free where it repeats (no pass of
+                // the head), and may go on to every row the forward has.
+                const by_head = self.fastest(&self.head_comes[self.bucket], self.draftMs(), n);
+                const by_copy = self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
+                self.copying = by_copy.n > 1 and by_copy.rate > by_head.rate;
+                // Every eighth such forward the head drafts all the same: its rate there is only known from trying.
+                if (self.copying) {
+                    self.copy_runs += 1;
+                    if (self.copy_runs % 8 == 0) self.copying = false;
+                }
+                if (self.copying) n = by_copy.n;
+            }
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
@@ -242,6 +276,10 @@ pub const Slot = struct {
                 }
             }
         }
+        // While the head drafts, the text's tokens behind this one are scored against the tokens that come.
+        self.shadow_n = if (md.copy_rows and !self.copying and !no_copy) @min(found, n - 1) else 0;
+        @memcpy(self.shadow[0..self.shadow_n], copy[0..self.shadow_n]);
+        self.shadow_live = self.shadow_n != 0;
         // The drafts that go on with the text's repeat (the head's too, not only the copied ones), and how long it is.
         var run = match.run;
         for (1..n) |i| {
@@ -467,12 +505,12 @@ pub const Slot = struct {
     /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is (`run`, in tokens,
     /// at most `copy_far`), also as the bucket its chance of coming is kept in: a repeat of a few tokens is a phrase
     /// that happens, one of many is a quote.
-    fn copied(ids: []const u32, token: u32, out: []u32) struct { n: usize, bucket: usize, run: usize = 0 } {
+    fn copied(ids: []const u32, token: u32, out: []u32, window: usize) struct { n: usize, bucket: usize, run: usize = 0 } {
         var best: usize = 0;
         var from: usize = 0;
         // The latest token has nothing after it yet: the earlier runs end before it.
         var at = ids.len -| 2;
-        const stop = ids.len -| copy_window;
+        const stop = ids.len -| window;
         // `ids[at]` would be the run's last token; the run goes back from it as far as the text before does.
         while (at > stop and best < copy_far) : (at -= 1) {
             if (ids[at - 1] != ids[ids.len - 1] or ids[at] != token) continue;
@@ -738,6 +776,11 @@ const RH = struct {
         draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
         chain: f32 = 0,
+        copy_rows: bool = false,
+        copy_window: usize = copy_window,
+        /// The rows every forward is set to (0: the policy's), and the passes of the head made.
+        forced: usize = 0,
+        passes: usize = 0,
         speculative: bool = true,
         draft_log: bool = false,
         gpa: std.mem.Allocator = std.heap.page_allocator,
@@ -753,8 +796,8 @@ const RH = struct {
         pub fn nowMs() f64 {
             return now;
         }
-        pub fn forcedRows(_: *Fake) usize {
-            return 0;
+        pub fn forcedRows(self: *Fake) usize {
+            return self.forced;
         }
         pub fn forward(self: *Fake, st: *model.State, ids: []const u32, keep: usize, logits: bool) !void {
             _ = keep;
@@ -766,6 +809,7 @@ const RH = struct {
         }
         pub fn draftCands(self: *Fake, st: *const model.State, token: u32, ahead: usize, out: []model.Cand) !usize {
             now += 1.25;
+            self.passes += 1;
             const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
             self.prev = token;
             const c = if (self.same_head) target(before, token, &.{}) else head(before, token, ahead);
@@ -774,6 +818,7 @@ const RH = struct {
         }
         pub fn draft(self: *Fake, st: *const model.State, token: u32, ahead: usize) !u32 {
             now += 1.25;
+            self.passes += 1;
             const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
             self.prev = token;
             return head(before, token, ahead)[0].id;
@@ -944,6 +989,34 @@ test "the real slot loop at temperature 0 gives the greedy tokens" {
     };
 }
 
+test "set rows take the text's drafts where it repeats: the same tokens, fewer passes of the head" {
+    var passes: [2]usize = undefined;
+    var came: [2]usize = undefined;
+    for ([_]bool{ false, true }, &passes, &came) |copy_rows, *made, *stood| {
+        var fm = RH.Fake{ .slots = model.slots, .forced = 5, .copy_rows = copy_rows };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        var ctx: std.ArrayList(u32) = .empty;
+        try ctx.appendSlice(fm.gpa, &RH.prompt);
+        var last: ?u32 = null;
+        for (0..600) |_| {
+            const t = try RH.step(&slot, &fm, &s, last);
+            const c = RH.target(ctx.items[ctx.items.len - 2], ctx.items[ctx.items.len - 1], RH.window(ctx.items));
+            try std.testing.expectEqual(c[0].id, t);
+            try ctx.append(fm.gpa, t);
+            last = t;
+        }
+        made.* = fm.passes;
+        stood.* = slot.came;
+        std.debug.print("set rows, copy {}: passes of the head {d}, drafts made {d} came {d}\n", .{ copy_rows, fm.passes, slot.made, slot.came });
+    }
+    // The greedy text settles into a cycle: once it repeats, the text's drafts fill the rows and the head rests.
+    try std.testing.expect(passes[1] * 2 < passes[0]);
+    try std.testing.expect(came[1] >= came[0]);
+}
+
 /// A model with only what `Cache.forget` reaches: a Metal device and a tiny recurrent state (40 bytes of GDN state,
 /// 16 of n-gram window).
 fn forgetModel() !model.Model {
@@ -1060,13 +1133,13 @@ test "a copied draft stops at a picture: its ids are no token a reply can have" 
     var out: [model.slots - 1]u32 = undefined;
     // The reply repeats "10 11 12", which a picture's rows followed: nothing to copy.
     const right_after = [_]u32{ 10, 11, 12, pic, pic, 20, 10, 11 };
-    try std.testing.expectEqual(@as(usize, 0), Slot.copied(&right_after, 12, &out).n);
+    try std.testing.expectEqual(@as(usize, 0), Slot.copied(&right_after, 12, &out, copy_window).n);
     // One token then the rows: that token alone.
     const one_before = [_]u32{ 10, 11, 12, 13, pic, pic, 20, 10, 11 };
-    const m = Slot.copied(&one_before, 12, &out);
+    const m = Slot.copied(&one_before, 12, &out, copy_window);
     try std.testing.expectEqual(@as(usize, 1), m.n);
     try std.testing.expectEqual(@as(u32, 13), out[0]);
     // Text all the way: as many as fit, as before.
     const text = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 20, 10, 11 };
-    try std.testing.expectEqual(@min(out.len, 5), Slot.copied(&text, 12, &out).n);
+    try std.testing.expectEqual(@min(out.len, 5), Slot.copied(&text, 12, &out, copy_window).n);
 }

@@ -33,6 +33,11 @@ pub const speed_profile = struct {
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
     /// the next copy about twice as often (the thinking-loop task, results/loop/).
     pub const repeat_run: usize = 16;
+    /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
+    pub const copy_rows = true;
+    /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
+    /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
+    pub const copy_window: usize = 1 << 20;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
@@ -764,6 +769,12 @@ pub const Model = struct {
     draft_rows: usize = default_draft_rows,
     /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
+    /// MOTE_COPY (bench) or the speed build's profile: a forward whose rows are set (MOTE_ROWS, the profile's `rows`)
+    /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
+    /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
+    copy_rows: bool = false,
+    /// MOTE_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
+    copy_window: usize = 8192,
     /// MOTE_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
     /// chances for them, is under this (0: off). With MOTE_ROWS as the most rows.
     chain: f32 = 0,
@@ -850,6 +861,8 @@ pub const Model = struct {
         md.spin = knob("MOTE_SPIN") != null;
         if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("MOTE_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        md.copy_rows = knob("MOTE_COPY") != null;
+        if (knob("MOTE_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
         if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
         md.twin = knob("MOTE_TWIN") != null;
@@ -859,6 +872,8 @@ pub const Model = struct {
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (speed) {
             md.chain = speed_profile.chain;
+            md.copy_rows = speed_profile.copy_rows;
+            md.copy_window = speed_profile.copy_window;
             md.force_rows[0] = speed_profile.rows;
             md.force_count = 1;
             md.tile = speed_profile.tile;

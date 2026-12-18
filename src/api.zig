@@ -625,7 +625,7 @@ pub const Run = struct {
         const t2 = os.nowNs();
         // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
         r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
-            r.sampler.speculateAt(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row], sample.share(r.slot.repeats[r.slot.row]))
+            r.sampler.speculateAt(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row], if (r.slot.copying and md.copy_rows) 1 else sample.share(r.slot.repeats[r.slot.row]))
         else
             r.sampler.pick(&r.cands, if (r.whole) r.lse else null);
         if (tm.on) {
