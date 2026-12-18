@@ -5,8 +5,30 @@ const isImage = @import("model.zig").isImage;
 const knob = @import("model.zig").knob;
 const speed = @import("model.zig").speed;
 const speed_lenient = @import("model.zig").speed_profile.lenient;
+const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
 var lenient_set: ?f32 = null;
+var repeat_run_set: ?usize = null;
+
+/// MOTE_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
+/// held to all of q whatever `lenient` says; 0: none is. The speed build's is `model.speed_profile.repeat_run`.
+fn repeatRun() usize {
+    if (speed) return speed_repeat_run;
+    if (repeat_run_set) |v| return v;
+    const v: usize = if (knob("MOTE_LENIENT_REPEAT")) |t| std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0 else 0;
+    repeat_run_set = v;
+    return v;
+}
+
+/// The share of q a draft is held to in `speculateAt`: `lenient`, but 1 (exact) for a draft that goes on with a
+/// repeat of the text of `run` tokens or more (`state.Slot.repeats`: 0 for a draft that repeats nothing) once
+/// `repeatRun` is set. A lenient rule lets a draft stand more often than the model gives it; where the draft
+/// repeats the text, that feeds a loop.
+pub fn share(run: usize) f32 {
+    const least = repeatRun();
+    if (least != 0 and run >= least) return 1;
+    return lenient();
+}
 
 /// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the speed build's
 /// is `model.speed_profile.lenient`.
@@ -168,6 +190,11 @@ pub const Sampler = struct {
     /// greedy one), where the rule is "the draft stands when a draw from p gives it". At temperature 0, p is all on
     /// the best and q all on the draft: the draft stands exactly when it is the best. Returns an index into `cands`.
     pub fn speculate(self: *Sampler, cands: []const Cand, lse: ?f32, draft_id: u32, q: *const Proposal) usize {
+        return self.speculateAt(cands, lse, draft_id, q, lenient());
+    }
+
+    /// `speculate` with the share of q the draft is held to given (`share`): 1 is the exact rule.
+    pub fn speculateAt(self: *Sampler, cands: []const Cand, lse: ?f32, draft_id: u32, q: *const Proposal, held: f32) usize {
         var p: [max_cands]f32 = undefined;
         const n = self.dist(cands, lse, &p);
         const at = for (cands[0..n], 0..) |c, i| {
@@ -177,8 +204,8 @@ pub const Sampler = struct {
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
         if (at) |i| {
-            // `lenient` < 1 (lossy): the draft stands with chance min(1, p / (lenient q)), so more often than p asks.
-            const bar = q_draft * lenient();
+            // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
+            const bar = q_draft * held;
             if (p[i] >= bar) return i;
             if (self.rng.random().float(f32) * bar < p[i]) return i;
         }
@@ -246,6 +273,75 @@ pub const Bias = struct { id: u32, by: f32 };
 /// llama.cpp's penalties sampler: over the last `last_n` tokens, each one's logit is divided by `repeat` (multiplied
 /// where not positive), less `frequency` per time it occurs and `presence` once.
 pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
+
+/// llama.cpp's DRY rule, kept to a thought's own text: the token that would go on with a repeat of `allowed` tokens
+/// or more loses `multiplier * base^(run - allowed)` of its logit, `run` being the longest earlier run of tokens
+/// that ends as the text ends now. The text the rule reads is what follows the last `open` token (a thought's
+/// start), and only while no `close` token (the thought's end) follows it: outside a thought nothing is penalised,
+/// so a tool call or an answer may repeat any text, and a thought may quote the prompt at any length. Without
+/// `open`, the last `window` tokens. `multiplier` 0: off.
+pub const Dry = struct {
+    multiplier: f32 = 0,
+    base: f32 = 1.75,
+    allowed: usize = 2,
+    open: ?u32 = null,
+    close: ?u32 = null,
+
+    /// The most tokens back the rule reads, and how far past `allowed` a run is still measured (the penalty is
+    /// past any logit by then).
+    pub const window = 16384;
+    pub const far = 64;
+
+    pub const Hit = struct { id: u32, by: f32 };
+
+    /// The tokens that go on with a repeat after `ids`, each with what its logit loses (the most, when several
+    /// earlier runs give it), into `out`: how many.
+    pub fn hits(d: Dry, ids: []const u32, out: []Hit) usize {
+        if (d.multiplier <= 0 or ids.len == 0) return 0;
+        const stop = ids.len -| window;
+        var start = stop;
+        if (d.open != null or d.close != null) {
+            var found = d.open == null;
+            var i = ids.len;
+            while (i > stop) {
+                i -= 1;
+                if (d.close) |c| if (ids[i] == c) return 0;
+                if (d.open) |o| if (ids[i] == o) {
+                    start = i + 1;
+                    found = true;
+                    break;
+                };
+            }
+            if (!found) return 0;
+        }
+        const text = ids[start..];
+        const n = text.len;
+        if (n < d.allowed + 1) return 0;
+        const last = text[n - 1];
+        const most = d.allowed + far;
+        var count: usize = 0;
+        var j = n - 1;
+        while (j > 0) {
+            j -= 1;
+            if (text[j] != last) continue;
+            var run: usize = 1;
+            while (run < most and j >= run and text[j - run] == text[n - 1 - run]) run += 1;
+            if (run < d.allowed) continue;
+            const id = text[j + 1];
+            const by = d.multiplier * std.math.pow(f32, d.base, @floatFromInt(run - d.allowed));
+            const seen = for (out[0..count]) |*h| {
+                if (h.id == id) break h;
+            } else null;
+            if (seen) |h| {
+                h.by = @max(h.by, by);
+            } else if (count < out.len) {
+                out[count] = .{ .id = id, .by = by };
+                count += 1;
+            }
+        }
+        return count;
+    }
+};
 
 /// The tokens before a draft: the state's (`a`), then the forward's own token and the drafts before this one (`b`).
 /// The forward's token is not in the state yet when the head drafts, but p's penalties see it: it must be in `b`.
@@ -459,6 +555,70 @@ test "speculative sampling over chains of 1 to 3 drafts, stopped on their chance
     // 63 degrees of freedom: chi-square's 0.999 point is 103.4.
     try std.testing.expect(chi < 103.4);
     try std.testing.expect(stood > trials / 2);
+}
+
+test "a draft held to all of q comes as often as the row gives it, and held to half of q up to twice as often" {
+    var s = Sampler{ .temperature = 1, .top_k = 4, .top_p = 1, .rng = .init(11) };
+    const row = testRow(2, false);
+    var p: [max_cands]f32 = undefined;
+    _ = s.dist(&row, null, &p);
+    try std.testing.expect(p[0] > 0.05 and p[0] < 0.95);
+    // The draft: the row's best token, copied from the text (q all on it).
+    const q = Proposal.one(row[0].id);
+    const trials = 200_000;
+    var exact: f64 = 0;
+    var loose: f64 = 0;
+    for (0..trials) |_| {
+        exact += @floatFromInt(@intFromBool(s.speculateAt(&row, null, row[0].id, &q, 1) == 0));
+        loose += @floatFromInt(@intFromBool(s.speculateAt(&row, null, row[0].id, &q, 0.5) == 0));
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, p[0]), exact / trials, 0.005);
+    try std.testing.expectApproxEqAbs(@as(f64, @min(1, 2 * p[0])), loose / trials, 0.005);
+}
+
+test "the share of q: lenient for a draft that repeats nothing or little, all of q from the repeat run set" {
+    const before = .{ lenient_set, repeat_run_set };
+    defer {
+        lenient_set = before[0];
+        repeat_run_set = before[1];
+    }
+    lenient_set = 0.5;
+    repeat_run_set = 0;
+    try std.testing.expectEqual(@as(f32, 0.5), share(0));
+    try std.testing.expectEqual(@as(f32, 0.5), share(32));
+    repeat_run_set = 4;
+    try std.testing.expectEqual(@as(f32, 0.5), share(0));
+    try std.testing.expectEqual(@as(f32, 0.5), share(3));
+    try std.testing.expectEqual(@as(f32, 1), share(4));
+    try std.testing.expectEqual(@as(f32, 1), share(33));
+}
+
+test "the DRY rule penalises the token that goes on with a long repeat of the thought's own text, and nothing outside a thought" {
+    const open = 900;
+    const close = 901;
+    // A prompt that holds the phrase 1 2 3 4 5 6, then a thought that wrote 1 2 3 4 5 6 7 and now 1 2 3 4 5 6 again.
+    const prompt = [_]u32{ 50, 1, 2, 3, 4, 5, 6, 60, open };
+    const thought = [_]u32{ 70, 1, 2, 3, 4, 5, 6, 7, 71, 72, 1, 2, 3, 4, 5, 6 };
+    const ids = prompt ++ thought;
+    const d = Dry{ .multiplier = 1, .base = 2, .allowed = 4, .open = open, .close = close };
+    var out: [8]Dry.Hit = undefined;
+    // The run that ends as the text ends is 6 tokens long in the thought (7 followed it): 1 * 2^(6 - 4). The
+    // prompt's copy (60 followed it) is not read.
+    try std.testing.expectEqual(@as(usize, 1), d.hits(&ids, &out));
+    try std.testing.expectEqual(@as(u32, 7), out[0].id);
+    try std.testing.expectEqual(@as(f32, 4), out[0].by);
+    // A shorter repeat than `allowed` is free.
+    try std.testing.expectEqual(@as(usize, 0), d.hits(ids[0 .. ids.len - 3], &out));
+    // After the thought's end nothing is penalised, whatever is repeated.
+    const closed = ids ++ [_]u32{ close, 1, 2, 3, 4, 5, 6 };
+    try std.testing.expectEqual(@as(usize, 0), d.hits(&closed, &out));
+    // No thought open in the text: nothing.
+    try std.testing.expectEqual(@as(usize, 0), d.hits(&thought, &out));
+    // Without `open` the rule reads the whole text: the prompt's copy counts too (60), the same run of 6.
+    const all = Dry{ .multiplier = 1, .base = 2, .allowed = 4 };
+    try std.testing.expectEqual(@as(usize, 2), all.hits(&ids, &out));
+    // Off.
+    try std.testing.expectEqual(@as(usize, 0), (Dry{}).hits(&ids, &out));
 }
 
 test "speculative sampling at temperature 0 takes the draft exactly when it is the best" {

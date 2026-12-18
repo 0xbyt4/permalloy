@@ -28,6 +28,11 @@ pub const speed_profile = struct {
     pub const tile_min: usize = 3;
     pub const rows: u8 = 5;
     pub const chain: f32 = 0.65;
+    /// Lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
+    /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
+    /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
+    /// the next copy about twice as often (the thinking-loop task, results/loop/).
+    pub const repeat_run: usize = 0;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.

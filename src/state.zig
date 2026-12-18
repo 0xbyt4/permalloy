@@ -60,6 +60,10 @@ pub const Slot = struct {
     drafts: [model.slots - 1]u32 = undefined,
     /// What each draft was drawn from, for speculative sampling (`sample.Sampler.speculate`).
     proposals: [model.slots - 1]sample.Proposal = undefined,
+    /// How long a repeat of the text each draft goes on with, in tokens with the draft (0: none): the draft is the
+    /// token that followed the longest earlier run of the tokens before it (`copied`), and so were the drafts before
+    /// it. `sample.share` holds such a draft to all of q.
+    repeats: [model.slots - 1]usize = @splat(0),
     /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
     /// taken greedily.
     sampler: ?*sample.Sampler = null,
@@ -237,6 +241,12 @@ pub const Slot = struct {
                     break;
                 }
             }
+        }
+        // The drafts that go on with the text's repeat (the head's too, not only the copied ones), and how long it is.
+        var run = match.run;
+        for (1..n) |i| {
+            run = if (run != 0 and i - 1 < found and ids[i] == copy[i - 1]) run + 1 else 0;
+            self.repeats[i - 1] = run;
         }
         const twin = if (comptime @TypeOf(md) == *model.Model) model.bench and md.twin and n == 2 else false;
         if (twin) try self.twinRows(md, ids[0..2]);
@@ -454,9 +464,10 @@ pub const Slot = struct {
     }
 
     /// The tokens that followed the longest earlier run of the text's last tokens (those of `ids` and `token`), the
-    /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is, as the bucket
-    /// its chance of coming is kept in: a repeat of a few tokens is a phrase that happens, one of many is a quote.
-    fn copied(ids: []const u32, token: u32, out: []u32) struct { n: usize, bucket: usize } {
+    /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is (`run`, in tokens,
+    /// at most `copy_far`), also as the bucket its chance of coming is kept in: a repeat of a few tokens is a phrase
+    /// that happens, one of many is a quote.
+    fn copied(ids: []const u32, token: u32, out: []u32) struct { n: usize, bucket: usize, run: usize = 0 } {
         var best: usize = 0;
         var from: usize = 0;
         // The latest token has nothing after it yet: the earlier runs end before it.
@@ -478,7 +489,7 @@ pub const Slot = struct {
         while (n < @min(ids.len - from, out.len) and !model.isImage(ids[from + n])) n += 1;
         if (n == 0) return .{ .n = 0, .bucket = 0 };
         @memcpy(out[0..n], ids[from..][0..n]);
-        return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3 };
+        return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3, .run = best };
     }
 
     /// Keeps `state`, the recurrent state after `pos` tokens.

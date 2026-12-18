@@ -384,6 +384,27 @@ pub const Server = struct {
             .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
         };
 
+        // The DRY rule (llama.cpp's `dry_multiplier`, `dry_base`, `dry_allowed_length`), read over a thought's own
+        // text when `dry_open` and `dry_close` name the tokens that start and end one (`sample.Dry`).
+        var dry = sample.Dry{
+            .multiplier = @floatCast(number(field(root, "dry_multiplier")) orelse 0),
+            .base = @floatCast(number(field(root, "dry_base")) orelse 1.75),
+            .allowed = @intFromFloat(@max(1, number(field(root, "dry_allowed_length")) orelse 2)),
+        };
+        inline for (.{ "dry_open", "dry_close" }, .{ &dry.open, &dry.close }) |name, to| if (field(root, name)) |v| {
+            if (v != .integer or v.integer < 0 or v.integer >= vocab) return fail(conn, a, 400, null, "`" ++ name ++ "` must be a token id");
+            to.* = @intCast(v.integer);
+        };
+        // MOTE_DRY (bench): multiplier,base,allowed,open,close for the requests that set no `dry_multiplier`.
+        if (field(root, "dry_multiplier") == null) if (model.knob("MOTE_DRY")) |text| {
+            var it = std.mem.splitScalar(u8, std.mem.span(text), ',');
+            dry.multiplier = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
+            dry.base = std.fmt.parseFloat(f32, it.next() orelse "1.75") catch 1.75;
+            dry.allowed = std.fmt.parseInt(usize, it.next() orelse "2", 10) catch 2;
+            dry.open = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
+            dry.close = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
+        };
+
         self.lock.lock();
         defer self.lock.unlock();
         if (conn.gone()) return;
@@ -412,6 +433,7 @@ pub const Server = struct {
         run.whole = true;
         run.bias = bias.items;
         run.penalty = penalty;
+        run.dry = dry;
         run.a = a;
         if (model.bench) if (field(root, "mote_force")) |list| if (list == .array) {
             const forced = try a.alloc(u32, list.array.items.len);
@@ -454,7 +476,7 @@ pub const Server = struct {
         // draft_n: draft rows this reply verified (a token was sampled at a row with a draft behind it);
         // draft_n_accepted: those whose token was the draft, a stop token included. Rows drafted but never reached
         // (after a rejection, or when the reply ended) count in neither.
-        if (run.verified > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d}", .{ run.verified, run.accepted });
+        if (run.verified > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
         try buf.appendSlice(a, "}}");
         if (stream) conn.event(buf.items) else conn.respond(200, "application/json", buf.items);
     }
@@ -557,6 +579,10 @@ pub const Run = struct {
     /// token was the draft (a stop token included): `timings.draft_n` and `draft_n_accepted`.
     verified: usize = 0,
     accepted: usize = 0,
+    /// Of the verified rows, those whose draft went on with a repeat of the text (`state.Slot.repeats`), and of
+    /// those, the ones whose token was the draft: `timings.draft_repeat_n` and `draft_repeat_n_accepted`.
+    repeats: usize = 0,
+    repeats_came: usize = 0,
     /// The reply's tokens so far; the last of them is run when the one after it is asked for.
     made: usize = 0,
     last: ?u32 = null,
@@ -571,6 +597,8 @@ pub const Run = struct {
     /// takes its share of the whole vocabulary's mass (llama.cpp's), not of the candidates'.
     bias: []const Bias = &.{},
     penalty: Penalty = .{},
+    /// `/completion`'s DRY rule (`dry_multiplier` and the fields with it): off unless the request sets it.
+    dry: sample.Dry = .{},
     whole: bool = false,
     a: ?std.mem.Allocator = null,
     /// Bench (`mote_force` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
@@ -597,7 +625,7 @@ pub const Run = struct {
         const t2 = os.nowNs();
         // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
         r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
-            r.sampler.speculate(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row])
+            r.sampler.speculateAt(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row], sample.share(r.slot.repeats[r.slot.row]))
         else
             r.sampler.pick(&r.cands, if (r.whole) r.lse else null);
         if (tm.on) {
@@ -626,6 +654,10 @@ pub const Run = struct {
         if (r.slot.row < r.slot.drafted) {
             r.verified += 1;
             r.accepted += @intFromBool(token == r.slot.drafts[r.slot.row]);
+            if (r.slot.repeats[r.slot.row] != 0) {
+                r.repeats += 1;
+                r.repeats_came += @intFromBool(token == r.slot.drafts[r.slot.row]);
+            }
         }
         if (model.bench and md.pq_log and r.slot.row < r.slot.drafted and md.speculative) r.pqLog(token);
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
@@ -650,8 +682,8 @@ pub const Run = struct {
     }
 
     /// MOTE_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
-    /// <stood 0/1>`, p the row's distribution as `speculate` used it, q the draft's. Over many rows the share that
-    /// stood must match the mean of sum min(p, q).
+    /// <stood 0/1> <the repeat the draft goes on with, in tokens>`, p the row's distribution as `speculate` used it, q
+    /// the draft's. Over many rows the share that stood must match the mean of sum min(p, q) under the exact rule.
     fn pqLog(r: *Run, token: u32) void {
         const row = r.slot.row;
         const draft = r.slot.drafts[row];
@@ -664,7 +696,7 @@ pub const Run = struct {
             if (c.id == draft) px = w;
             overlap += @min(w, q.of(c.id));
         }
-        std.debug.print("pq {d} {e} {e} {e} {d}\n", .{ @intFromBool(r.slot.copying), px, q.of(draft), overlap, @intFromBool(token == draft) });
+        std.debug.print("pq {d} {e} {e} {e} {d} {d}\n", .{ @intFromBool(r.slot.copying), px, q.of(draft), overlap, @intFromBool(token == draft), r.slot.repeats[row] });
         // Both distributions whole, for what another acceptance rule would do: `pqd <row> <draft> p <id:chance ...> q <id:chance ...>`.
         var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
@@ -679,7 +711,7 @@ pub const Run = struct {
     /// included, as llama-server feeds its sampler the prompt's text) to `logits` in place. The changes, or null if
     /// none.
     fn adjust(r: *Run, logits: []f32) !?[]const Change {
-        return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias);
+        return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
     }
 
     /// A line to stderr: what ran, and how fast.
@@ -689,8 +721,8 @@ pub const Run = struct {
     }
 
     pub fn log(r: *const Run) void {
-        std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came\n", .{
-            r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified,
+        std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
+            r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
         });
         r.server.md.report();
         r.server.md.timingReport();
@@ -707,11 +739,18 @@ const Change = struct { old: f32, new: f32 };
 /// `Run.adjust` on the next token's `logits` after `ids`, a slot's tokens with any pictures' ids among them: the
 /// penalties over the last `p.last_n` text tokens (a picture's ids are no token and index no logit), then `bias`.
 /// `a` holds the changes; null when nothing changes.
-fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias) !?[]const Change {
+fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias, dry: sample.Dry) !?[]const Change {
     const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
-    if (bias.len == 0 and !penalised) return null;
+    if (bias.len == 0 and !penalised and dry.multiplier <= 0) return null;
     const a = a_.?;
     var changes: std.ArrayList(Change) = .empty;
+    // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
+    var hits: [64]sample.Dry.Hit = undefined;
+    for (hits[0..dry.hits(ids, &hits)]) |h| {
+        const old = logits[h.id];
+        logits[h.id] = old - h.by;
+        try changes.append(a, .{ .old = old, .new = logits[h.id] });
+    }
     if (penalised) {
         const tail = ids[sample.textTail(ids, p.last_n).at..];
         const window = try a.alloc(u32, tail.len);
@@ -1154,23 +1193,23 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
         var l1: [16]f32 = undefined;
         for (&l1, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) - 6;
         var l2 = l1;
-        const c1 = (try adjustLogits(a, &l1, &with, pen, &bias)).?;
-        const c2 = (try adjustLogits(a, &l2, &without, pen, &bias)).?;
+        const c1 = (try adjustLogits(a, &l1, &with, pen, &bias, .{})).?;
+        const c2 = (try adjustLogits(a, &l2, &without, pen, &bias, .{})).?;
         try std.testing.expectEqualSlices(f32, &l2, &l1);
         try std.testing.expectEqual(c2.len, c1.len);
         for (c1, c2) |x, y| try std.testing.expect(std.meta.eql(x, y));
     }
     // The window of the first: 2, 2, 5, 3, 4, 4. Token 1 is older than it; 4 twice.
     var l: [16]f32 = @splat(2);
-    _ = try adjustLogits(a, &l, &with, p, &.{});
+    _ = try adjustLogits(a, &l, &with, p, &.{}, .{});
     try std.testing.expectEqual(@as(f32, 2), l[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 2 * 0.5 - 1.5), l[4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 0.5 - 1.5), l[5], 1e-6);
     // Only pictures in reach: nothing to penalise, the bias still applies.
     var lp: [16]f32 = @splat(0);
-    const only = (try adjustLogits(a, &lp, &[_]u32{ pic, pic, pic }, p, &bias)).?;
+    const only = (try adjustLogits(a, &lp, &[_]u32{ pic, pic, pic }, p, &bias, .{})).?;
     try std.testing.expectEqual(@as(usize, 2), only.len);
     try std.testing.expectEqual(@as(f32, -2), lp[3]);
     // No penalty and no bias: nothing to do.
-    try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}) == null);
+    try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
 }
