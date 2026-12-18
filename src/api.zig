@@ -287,7 +287,7 @@ pub const Server = struct {
             .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
-        }, conn) orelse return;
+        }, conn, slotOf(root)) orelse return;
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
         while (run.made < limit) {
             const token = try run.next() orelse break;
@@ -429,7 +429,7 @@ pub const Server = struct {
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
             .order = order.items,
             .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
-        }, conn) orelse return;
+        }, conn, slotOf(root)) orelse return;
         run.whole = true;
         run.bias = bias.items;
         run.penalty = penalty;
@@ -522,9 +522,10 @@ pub const Server = struct {
 
     /// Runs the prompt `ids` in the slot that holds the most of it, for a reply `sampler` picks the tokens of.
     /// Null: `conn`'s client left meanwhile.
-    pub fn start(self: *Server, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn) !?Run {
+    /// `want`: the slot the request names (`id_slot`), whatever it holds.
+    pub fn start(self: *Server, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn, want: ?usize) !?Run {
         const clock = os.nowNs();
-        const slot = try self.cache.acquire(ids);
+        const slot = try self.cache.acquire(ids, want);
         const cached = slot.st.ids.items.len;
         while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) return null;
         return .{
@@ -904,6 +905,13 @@ fn effortOf(root: Value) chat.Effort {
     };
     for (levels) |l| if (std.mem.eql(u8, word, l[0])) return l[1];
     return .high;
+}
+
+/// A request's `id_slot` (llama-server's name for it): the slot to run in, 0 the first. None, or below 0: the
+/// server picks (`Cache.acquire`).
+fn slotOf(root: Value) ?usize {
+    const n = number(field(root, "id_slot")) orelse return null;
+    return if (n >= 0 and n < state.max_slots) @intFromFloat(n) else null;
 }
 
 pub fn field(v: Value, key: []const u8) ?Value {

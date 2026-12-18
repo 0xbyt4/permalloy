@@ -624,8 +624,10 @@ pub const Cache = struct {
 
     /// The slot to run `prompt` in, cut back to the longest stretch of the prompt it can resume from: the one
     /// sharing the longest prefix when that is over half the prompt, else the one unused longest (a side request
-    /// does not evict the conversation it interrupts).
-    pub fn acquire(self: *Cache, prompt: []const u32) !*Slot {
+    /// does not evict the conversation it interrupts). `want` (a request's `id_slot`) names the slot instead, if
+    /// there is such a one: a side request that shares most of its prompt with the conversation (a review of it)
+    /// would otherwise take the conversation's slot and cut it back.
+    pub fn acquire(self: *Cache, prompt: []const u32, want: ?usize) !*Slot {
         var shared: [4]usize = undefined;
         var best: usize = 0;
         var oldest: usize = 0;
@@ -634,7 +636,7 @@ pub const Cache = struct {
             if (shared[i] > shared[best]) best = i;
             if ((if (s.*) |x| x.used else 0) < (if (self.slots[oldest]) |x| x.used else 0)) oldest = i;
         }
-        const at = if (2 * shared[best] > prompt.len) best else oldest;
+        const at = if (want != null and want.? < self.count) want.? else if (2 * shared[best] > prompt.len) best else oldest;
         if (self.slots[at] == null) self.slots[at] = .{ .st = try model.State.init(self.md) };
         const slot = &self.slots[at].?;
         self.clock += 1;

@@ -195,7 +195,7 @@ const Agent = struct {
             .top_k = server.top_k,
             .top_p = server.top_p,
             .rng = .init(os.nowNs()),
-        }, null)).?;
+        }, null, null)).?;
         // A prompt mostly cached says nothing of the prefill rate.
         if (turn.prompt - turn.cached >= 64) self.prefill = turn.prefill_rate;
         var parser = try chat.Parser.init(a, server.tok, self.tools, &.{}, true);
