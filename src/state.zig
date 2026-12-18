@@ -1136,6 +1136,42 @@ test "forget cuts each slot holding an image id back to its last mark before the
     try std.testing.expectEqualSlices(u32, a[0..10], s[3].?.st.ids.items);
 }
 
+test "a request that names its slot runs there: a side request that shares most of its prompt leaves the conversation whole" {
+    var md = try forgetModel();
+    var cache: Cache = .{ .md = &md, .interval = 8192, .count = 2 };
+    defer for (&cache.slots) |*s| if (s.*) |*slot| {
+        for (slot.marks.items) |m| {
+            m.state.gdn.deinit();
+            m.state.hist.deinit();
+        }
+        slot.marks.deinit(gpa);
+        slot.st.ids.deinit(gpa);
+        slot.st.gdn.deinit();
+        slot.st.hist.deinit();
+    };
+    const talk = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    const other = [_]u32{ 40, 41, 42 };
+    // A review of the conversation: its first 12 tokens, then 4 of the review's own. Over half is the conversation's.
+    const side = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 30, 31, 32, 33 };
+    cache.slots[0] = try forgetSlot(&md, &talk, &.{ 4, 8, 16 });
+    cache.slots[1] = try forgetSlot(&md, &other, &.{});
+    const s = &cache.slots;
+
+    // Named: the review runs in slot 1, and the conversation keeps its tokens, its marks and its state.
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1));
+    try std.testing.expectEqual(@as(usize, 0), s[1].?.st.ids.items.len);
+    try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
+    try expectMarks(&s[0].?, &.{ 4, 8, 16 });
+    try expectRecurrent(&s[0].?.st, &md, 0xff, 0xff);
+
+    // A slot there is none of: the server picks, as for a request that names none. It takes the slot that shares
+    // the most, the conversation's, and cuts it back to its mark at 8: what naming the slot is for.
+    try std.testing.expectEqual(&s[0].?, try cache.acquire(&side, 2));
+    try std.testing.expectEqualSlices(u32, talk[0..8], s[0].?.st.ids.items);
+    try expectMarks(&s[0].?, &.{ 4, 8 });
+    try expectRecurrent(&s[0].?.st, &md, 8, 8);
+}
+
 test "a copied draft stops at a picture: its ids are no token a reply can have" {
     const pic: u32 = 1 << 31 | 5;
     var out: [model.slots - 1]u32 = undefined;
