@@ -32,7 +32,7 @@ pub const speed_profile = struct {
     /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
     /// the next copy about twice as often (the thinking-loop task, results/loop/).
-    pub const repeat_run: usize = 0;
+    pub const repeat_run: usize = 16;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
