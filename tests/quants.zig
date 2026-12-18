@@ -365,6 +365,89 @@ fn expertGather(comptime tr: usize) !void {
     }
 }
 
+test "a bank that reads an expert once for the tokens that picked it leaves the bank's own outputs, bit for bit: every type, 2-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const picks = 8;
+    if (!g.ks.shares(2, picks)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(17);
+    const rng = prng.random();
+    // The pair over a token's row (64 units: the column-major walk where a pick is alone), the weighted down over
+    // a pick's own row (16 units, two rows a simdgroup's half), and a ragged 40 units. Few experts: the tokens share
+    // them; more: some picks are alone. Rows ragged against a simdgroup's.
+    const Case = struct { k: usize, n: usize, experts: usize, pair: bool, own: bool };
+    const cases = [_]Case{
+        .{ .k = 2048, .n = 70, .experts = 11, .pair = true, .own = false },
+        .{ .k = 512, .n = 133, .experts = 30, .pair = false, .own = true },
+        .{ .k = 1280, .n = 37, .experts = 16, .pair = false, .own = false },
+    };
+    inline for (all_types) |ty| {
+        for (cases) |c| {
+            const bank = kernels.rowBytes(ty, c.k) * c.n * c.experts;
+            const banks = [2]metal.Buffer{ try g.dev.buffer(bank), try g.dev.buffer(bank) };
+            defer for (banks) |b| b.deinit();
+            var refs: [2][]f32 = undefined;
+            for (&refs, banks) |*ref, b| {
+                ref.* = try gpa.alloc(f32, c.experts * c.n * c.k);
+                try makeWeight(ty, rng, c.k, c.experts * c.n, b.bytes(), ref.*);
+            }
+            defer for (refs) |ref| gpa.free(ref);
+            for ([_]usize{ 2, 5, 8 }) |m| {
+                const per: usize = if (c.own) picks else 1;
+                const x = try g.dev.buffer(m * per * c.k * 4);
+                defer x.deinit();
+                const xv = x.as(f32)[0 .. m * per * c.k];
+                for (xv) |*v| v.* = rng.float(f32) - 0.5;
+                const pick = try g.dev.buffer(m * picks * 8);
+                defer pick.deinit();
+                var ids: [32]u32 = undefined;
+                for (0..m) |t| {
+                    for (ids[0..c.experts], 0..) |*e, i| e.* = @intCast(i);
+                    rng.shuffle(u32, ids[0..c.experts]);
+                    for (0..picks) |i| {
+                        pick.as(u32)[2 * (t * picks + i)] = ids[i];
+                        pick.as(f32)[2 * (t * picks + i) + 1] = rng.float(f32) + 0.5;
+                    }
+                }
+                const outs = [2]metal.Buffer{ try g.dev.buffer(m * picks * c.n * 4), try g.dev.buffer(m * picks * c.n * 4) };
+                defer for (outs) |o| o.deinit();
+                for (outs, [_]bool{ false, true }) |o, share| {
+                    @memset(o.bytes(), 0xFF);
+                    const mat = kernels.Mat{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = c.own, .pair = c.pair, .act = if (c.own) .weigh else .none, .share = share };
+                    // Buffer 3 is the pair's other half; alone, a bank does not read it.
+                    try g.run(try g.ks.matvec(mat), &.{ banks[0], x, o, banks[1], pick }, &.{ 0, 0, 0, 0, 0 });
+                }
+                const each = outs[0].as(u32)[0 .. m * picks * c.n];
+                const once = outs[1].as(u32)[0 .. m * picks * c.n];
+                for (each, once, 0..) |a, b, i| if (a != b) {
+                    std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: each {d} once {d}\n", .{ @tagName(ty), c.k, c.n, m, i / c.n, i % c.n, @as(f32, @bitCast(a)), @as(f32, @bitCast(b)) });
+                    return error.TestUnexpectedResult;
+                };
+                // And the CPU's, as `checkPair` bounds it.
+                for (0..m * picks) |z| for (0..c.n) |r| {
+                    const e = pick.as(u32)[2 * z];
+                    var sum = [2]f64{ 0, 0 };
+                    var scale = [2]f64{ 0, 0 };
+                    for (0..2) |half| for (xv[(if (c.own) z else z / picks) * c.k ..][0..c.k], refs[half][(e * c.n + r) * c.k ..][0..c.k]) |a, b| {
+                        sum[half] += @as(f64, a) * b;
+                        scale[half] += @abs(@as(f64, a) * b);
+                    };
+                    const weight: f64 = pick.as(f32)[2 * z + 1];
+                    const want = if (c.pair) silu(sum[0]) * sum[1] else if (c.own) sum[0] * weight else sum[0];
+                    const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else if (c.own) scale[0] * weight else scale[0];
+                    const got: f32 = @bitCast(once[z * c.n + r]);
+                    if (!(@abs(want - got) <= 1e-5 * tol + 1e-30)) {
+                        std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+}
+
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
     const path = std.mem.span(std.c.getenv("MOTE_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();

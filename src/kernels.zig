@@ -73,6 +73,8 @@ pub const Mat = struct {
     /// An MoE bank: experts picked per token (n rows each), and whether every pick has its own activation row.
     picks: usize = 0,
     own_rows: bool = false,
+    /// A bank whose expert is read once for all the tokens that picked it (`Kernels.shares`).
+    share: bool = false,
     /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
     pair: bool = false,
     /// `.conv`: its shape. Buffers 3 the conv's weights, 4 its state, 5 the control block.
@@ -152,8 +154,15 @@ pub const Kernels = struct {
         }
     }
 
-    /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal). Buffers: 0 w, 1 x, 2 out,
-    /// 3 the gate rows (`.swiglu`) or the other weight (`pair`), 4 the picks.
+    /// Whether a bank over `m` tokens of `picks` experts each can read an expert once for all the tokens that picked
+    /// it (kernels/matvec_share.metal): a simdgroup's lanes look at every pick of the forward, two a lane.
+    pub fn shares(self: *Kernels, m: usize, picks: usize) bool {
+        return !metal.is_cuda and self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("MOTE_PICK_MIN") == null;
+    }
+
+    /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
+    /// kernels/matvec_share.metal, the same grid). Buffers: 0 w, 1 x, 2 out, 3 the gate rows (`.swiglu`) or the other
+    /// weight (`pair`), 4 the picks.
     pub fn matvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and (o.picks > 0 or o.m <= MATVEC_MAX_ROWS) and o.k % unitElems(o.ty) == 0);
         if (metal.is_cuda) return self.matvecCuda(o);
@@ -222,7 +231,8 @@ pub const Kernels = struct {
         }
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
         if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
-        const p = try self.get("matvec", macros.items);
+        std.debug.assert(!o.share or (self.shares(o.m, o.picks) and (o.act == .none or o.act == .weigh)));
+        const p = if (o.share) try self.get("matvec_share", macros.items) else try self.get("matvec", macros.items);
         const gy: usize = if (ksg > 1) n else (n + rpt * sgs - 1) / (rpt * sgs);
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }

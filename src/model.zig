@@ -805,6 +805,10 @@ pub const Model = struct {
     /// MOTE_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
     /// share_counts[m * 64 + distinct].
     share: ?Buf = null,
+    /// A bank of the row family reads an expert once for all the tokens of the forward that picked it
+    /// (kernels/matvec_share.metal): the same outputs, fewer weights read. MOTE_BANK_EACH (bench): an instance a pick,
+    /// as before, for comparison.
+    bank_once: bool = true,
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
@@ -862,6 +866,7 @@ pub const Model = struct {
         if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("MOTE_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         md.copy_rows = knob("MOTE_COPY") != null;
+        md.bank_once = knob("MOTE_BANK_EACH") == null;
         if (knob("MOTE_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
         if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("MOTE_DRAFTLOG") != null;
@@ -1269,6 +1274,7 @@ pub const Model = struct {
                 .low = hp.low,
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
+                .share = o.picks and b.md.bank_once and o.gate == null and b.md.ker.shares(b.m, hp.picks),
                 .pair = o.pair != null,
             };
             const x_bind = try b.activations(&mat, x);
