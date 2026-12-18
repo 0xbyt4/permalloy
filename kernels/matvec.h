@@ -21,6 +21,10 @@
 #ifndef MV_WEIGHT
 #define MV_WEIGHT(j) mv_w
 #endif
+// The row of the weight behind output row MV_ROW(j): another where the kernel reads its rows off a list.
+#ifndef MV_WROW
+#define MV_WROW(j) MV_ROW(j)
+#endif
 #ifndef KSG
 #define KSG 1
 #endif
@@ -38,7 +42,7 @@ float sum[RPT][MV_ROWS] = {{0}};
 for (uint u = simdgroup_index_in_threadgroup * threads_per_simdgroup + lid; u < mv_units; u += KSG * threads_per_simdgroup) {
     if (MV_ROW(0) >= N) break;
     GgDot<float, MV_ROWS, XS> o = {mv_x + u * UNIT, {0}};
-    DEQ_AT(MV_WEIGHT(0), MV_ROW(0), u / UPB, u % UPB, o);
+    DEQ_AT(MV_WEIGHT(0), MV_WROW(0), u / UPB, u % UPB, o);
     for (uint m = 0; m < MV_ROWS; m++) sum[0][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
 }
 #elif COLS == 1
@@ -51,7 +55,7 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
     for (uint r = 0; r < RPT; r++) {
         if (MV_ROW(r) >= N) break;
         GgDotRegs<MV_ROWS, UNIT / 4> o = {xr, {0}};
-        DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
+        DEQ_AT(MV_WEIGHT(r), MV_WROW(r), u / UPB, u % UPB, o);
         for (uint m = 0; m < MV_ROWS; m++) sum[r][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
     }
 }
@@ -65,7 +69,7 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
     for (uint r = half_sg; r < RPT; r += 2) {
         if (MV_ROW(r) >= N) break;
         GgDotRegs<1, UNIT / 4> o = {xr, {0}};
-        DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
+        DEQ_AT(MV_WEIGHT(r), MV_WROW(r), u / UPB, u % UPB, o);
         sum[r][0] = o.acc[0].x + o.acc[0].y + o.acc[0].z + o.acc[0].w;
     }
 }
@@ -75,7 +79,7 @@ for (uint i = lid; i < RPT * mv_units; i += threads_per_simdgroup) {
     const uint u = i % mv_units;
     if (MV_ROW(r) >= N) break;
     GgDot<float, MV_ROWS, XS> o = {mv_x + u * UNIT, {0}};
-    DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
+    DEQ_AT(MV_WEIGHT(r), MV_WROW(r), u / UPB, u % UPB, o);
     for (uint m = 0; m < MV_ROWS; m++) sum[r][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
 }
 #endif

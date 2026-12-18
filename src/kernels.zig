@@ -75,6 +75,8 @@ pub const Mat = struct {
     own_rows: bool = false,
     /// A bank whose expert is read once for all the tokens that picked it (`Kernels.shares`).
     share: bool = false,
+    /// Output row j is over the weight's row `list[j]` (buffer 6, u32), `n` the rows listed.
+    list: bool = false,
     /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
     pair: bool = false,
     /// `.conv`: its shape. Buffers 3 the conv's weights, 4 its state, 5 the control block.
@@ -215,6 +217,7 @@ pub const Kernels = struct {
             .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
             .{ .name = "PAIR", .value = @intFromBool(o.pair) },
+            .{ .name = "LIST", .value = @intFromBool(o.list) },
             .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },
             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
@@ -232,6 +235,7 @@ pub const Kernels = struct {
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
         if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         std.debug.assert(!o.share or (self.shares(o.m, o.picks) and (o.act == .none or o.act == .weigh)));
+        std.debug.assert(!o.list or (o.picks == 0 and !o.pair));
         const p = if (o.share) try self.get("matvec_share", macros.items) else try self.get("matvec", macros.items);
         const gy: usize = if (ksg > 1) n else (n + rpt * sgs - 1) / (rpt * sgs);
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };

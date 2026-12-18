@@ -38,6 +38,9 @@ pub const speed_profile = struct {
     /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
     /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
     pub const copy_window: usize = 1 << 20;
+    /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
+    pub const draft_below: usize = 32768;
+    pub const draft_seen: usize = 2048;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
@@ -203,8 +206,12 @@ const draft_below_default = 98304;
 /// A conversation whose last `short_window` tokens hold more than `short_far` ids between the shortlist and the
 /// specials drafts over every id: words of some languages, for one, sit all over the vocabulary's last block (a non-English reply:
 /// 15-20% of its tokens; English prose and code: about 1%, which a longer window or a lower bar would trip on).
+/// With `Model.draft_seen` the shortlist holds the conversation's own such ids, and the count is of the ones that
+/// were new to it.
 const short_window = 64;
 const short_far = 2;
+/// The places `State.far_new` keeps: one more than `short_far`, all `shortFits` asks about.
+const far_news = short_far + 1;
 
 /// MOTE_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
 /// specials, and with `seen` every token of the conversation so far.
@@ -410,11 +417,20 @@ pub const State = struct {
     /// QSA: every token's raw indexer key, and every whole block's pooled key.
     idx_k: Buf,
     idx_b: Buf,
+    /// The ids of the conversation from `Model.draft_below` up to the specials, each once: rows the MTP head's
+    /// shortlist reads beside its own (`Model.draft_seen` of them, id 0 where none is yet; the newest take the
+    /// oldest's places once full). `far_n` are set, from the first `far_upto` tokens (`seen`).
+    far: Buf,
+    far_n: usize = 0,
+    far_next: usize = 0,
+    far_upto: usize = 0,
+    /// One past the places in the conversation of the last ids that joined `far` (0: none).
+    far_new: [far_news]usize = @splat(0),
 
     /// What `init` allocates.
     pub fn bytes(md: *const Model) usize {
         const hp = md.hp;
-        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2;
+        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * 4;
     }
 
     pub fn init(md: *const Model) !State {
@@ -426,7 +442,41 @@ pub const State = struct {
             .kv_v = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
             .idx_k = try md.dev.buffer(md.ctx * hp.idxStride() * 2),
             .idx_b = try md.dev.buffer(md.ctx / hp.compress * hp.idxStride() * 2),
+            .far = far: {
+                const list = try md.dev.buffer(@max(md.draft_seen, 1) * 4);
+                md.dev.zero(list, @max(md.draft_seen, 1) * 4);
+                break :far list;
+            },
         };
+    }
+
+    /// Brings `far` up to the conversation as it stands. A conversation cut back since is read from its start: an
+    /// id may have gone with the tokens cut.
+    pub fn seen(self: *State, md: *const Model) void {
+        const cap = md.draft_seen;
+        const ids = self.ids.items;
+        if (cap == 0 or ids.len == self.far_upto) return;
+        const list = self.far.as(u32)[0..cap];
+        if (ids.len < self.far_upto) {
+            @memset(list, 0);
+            self.far_n = 0;
+            self.far_next = 0;
+            self.far_upto = 0;
+            self.far_new = @splat(0);
+        }
+        var joined = false;
+        for (ids[self.far_upto..], self.far_upto..) |id, at| {
+            if (id < md.draft_below or id >= special_from) continue;
+            if (std.mem.indexOfScalar(u32, list[0..self.far_n], id) != null) continue;
+            list[self.far_next] = id;
+            self.far_next = (self.far_next + 1) % cap;
+            self.far_n = @min(self.far_n + 1, cap);
+            std.mem.copyForwards(usize, self.far_new[0 .. far_news - 1], self.far_new[1..]);
+            self.far_new[far_news - 1] = at + 1;
+            joined = true;
+        }
+        self.far_upto = ids.len;
+        if (joined) md.dev.publish(self.far, 0, cap * 4);
     }
 
     /// The recurrent state in `slot`.
@@ -439,6 +489,8 @@ pub const State = struct {
         // The n-gram window needs no clearing: the conv never reads before the first token.
         if (from) |r| md.copyRecurrent(self.recurrent(md, 0), r) else md.dev.zero(self.gdn, md.hp.gdnState());
         self.cur = 0;
+        // Tokens may follow that are not the ones cut: `seen` reads the conversation again.
+        if (pos < self.ids.items.len) self.far_upto = std.math.maxInt(usize);
         self.ids.shrinkRetainingCapacity(pos);
     }
 
@@ -456,7 +508,7 @@ pub const State = struct {
 };
 
 /// The state's buffers, by field name.
-const Slot = enum { gdn, kv_k, kv_v, idx_k, idx_b, hist };
+const Slot = enum { gdn, kv_k, kv_v, idx_k, idx_b, hist, far };
 
 /// One copy of the recurrent state: `Hparams.gdnState` and `histBytes` bytes from the offsets.
 pub const Recurrent = struct {
@@ -756,6 +808,10 @@ pub const Model = struct {
     /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
     /// projection is most of a draft's time. MOTE_DRAFT_SHORT=<n> sets it, 0 turns it off.
     draft_below: usize = 0,
+    /// The shortlist also holds the ids at or above `draft_below` that the conversation has (`State.far`), up to
+    /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
+    /// so `draft_below` can be lower for the same drafts. MOTE_DRAFT_SEEN=<n> sets it.
+    draft_seen: usize = 0,
     /// MOTE_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
     qos: bool = false,
     /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
@@ -859,7 +915,13 @@ pub const Model = struct {
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
             md.draft_below = draft_below_default;
             if (knob("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
+            if (knob("MOTE_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (speed) {
+                md.draft_below = speed_profile.draft_below;
+                md.draft_seen = speed_profile.draft_seen;
+            }
             if (md.draft_below >= special_from) md.draft_below = 0;
+            if (md.draft_below == 0) md.draft_seen = 0;
         }
         md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("MOTE_SPIN") != null;
@@ -1242,10 +1304,10 @@ pub const Model = struct {
 
         /// out = act(x wt^T): `o` carries what the kernel needs beyond the weight's own shape. `per`: rows a token,
         /// side by side in x and in out.
-        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, out_off: usize = 0 }) !void {
+        fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, out_off: usize = 0, list: bool = false }) !void {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
-            if (b.md.tiles(wt.leaf, b.m) and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
+            if (b.md.tiles(wt.leaf, b.m) and !o.list and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
                 // MOTE_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
                 // as halfs are made once for the tiles that follow one another on the same rows.
                 const s = &b.md.scratch;
@@ -1276,11 +1338,12 @@ pub const Model = struct {
                 .own_rows = o.own_rows,
                 .share = o.picks and b.md.bank_once and o.gate == null and b.md.ker.shares(b.m, hp.picks),
                 .pair = o.pair != null,
+                .list = o.list,
             };
             const x_bind = try b.activations(&mat, x);
             const quantized = b.quant;
             const launch = try b.md.ker.matvec(mat);
-            var binds: [5]Bind = undefined;
+            var binds: [6]Bind = undefined;
             var nb: usize = 3;
             binds[0] = .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off };
             binds[1] = x_bind;
@@ -1294,6 +1357,10 @@ pub const Model = struct {
             }
             if (o.picks) {
                 binds[nb] = fx(4, b.md.scratch.pick);
+                nb += 1;
+            }
+            if (o.list) {
+                binds[nb] = sl(6, .far, 0);
                 nb += 1;
             }
             try b.add(wt.leaf, launch, binds[0..nb]);
@@ -1672,6 +1739,12 @@ pub const Model = struct {
                 tail.off += special_from * kernels.rowBytes(out.ty, out.k);
                 tail.rows = out.rows - special_from;
                 try b.linear(tail, s.x, s.logits, .{ .out_off = b.short * 4 });
+                if (md.draft_seen != 0) {
+                    // Then the conversation's own ids beyond the shortlist, by its list.
+                    var seen = out;
+                    seen.rows = md.draft_seen;
+                    try b.linear(seen, s.x, s.logits, .{ .out_off = (b.short + tail.rows) * 4, .list = true });
+                }
                 return;
             }
             try b.linear(out, s.x, s.logits, .{});
@@ -1961,20 +2034,22 @@ pub const Model = struct {
 
     /// The MTP head's candidates for the token after `token` (as `draft`), best first, into `out`: how many. Over
     /// the shortlist where `draft` would use it (no log-sum-exp then: a draft's chances are among its candidates).
-    pub fn draftCands(md: *Model, st: *const State, token: u32, ahead: usize, out: []Cand) !usize {
+    pub fn draftCands(md: *Model, st: *State, token: u32, ahead: usize, out: []Cand) !usize {
         const short = try md.runDraft(st, token, ahead);
         if (!short) {
             _ = md.top(0, out);
             return out.len;
         }
-        // The shortlist's best `out.len`, best first, the lower id on a tie: kept sorted as the row is scanned.
-        const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
+        // The shortlist's best `out.len`, best first, the lower id on a tie: kept sorted as the row is scanned (the
+        // conversation's own ids come last in it, in no order of id).
+        const row = md.shortRow(st);
         var n: usize = 0;
         for (row, 0..) |v, i| {
-            if (n == out.len and v <= out[n - 1].logit) continue;
+            const id = md.shortId(st, i);
+            if (n == out.len and (v < out[n - 1].logit or (v == out[n - 1].logit and id > out[n - 1].id))) continue;
             var at = if (n < out.len) n else n - 1;
-            while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
-            out[at] = .{ .id = @intCast(if (i < md.draft_below) i else special_from + i - md.draft_below), .logit = v };
+            while (at > 0 and (out[at - 1].logit < v or (out[at - 1].logit == v and out[at - 1].id > id))) : (at -= 1) out[at] = out[at - 1];
+            out[at] = .{ .id = id, .logit = v };
             if (n < out.len) n += 1;
         }
         if (bench and md.short_check) try md.shortCheck(st, token, ahead, out[0..n]);
@@ -1985,11 +2060,13 @@ pub const Model = struct {
     /// state. Prints `shortcheck <ahead> <candidates same: 0/1> <shortlist ids whose logit differs> <max |diff|>`:
     /// the shortlist's logits must be the full head's logits at the shortlist's ids, and `cands` (the shortlist's best)
     /// the full head's best among those ids, best first, the lower id on a tie.
-    fn shortCheck(md: *Model, st: *const State, token: u32, ahead: usize, cands: []const Cand) !void {
+    fn shortCheck(md: *Model, st: *State, token: u32, ahead: usize, cands: []const Cand) !void {
         const below = md.draft_below;
-        const len = below + md.hp.vocab - special_from;
-        const short = try md.gpa.dupe(f32, md.scratch.logits.as(f32)[0..len]);
+        const short = try md.gpa.dupe(f32, md.shortRow(st));
         defer md.gpa.free(short);
+        const short_ids = try md.gpa.alloc(u32, short.len);
+        defer md.gpa.free(short_ids);
+        for (short_ids, 0..) |*id, i| id.* = md.shortId(st, i);
         md.draft_below = 0;
         defer md.draft_below = below;
         if (try md.runDraft(st, token, ahead)) return error.ShortlistStillOn;
@@ -1998,17 +2075,16 @@ pub const Model = struct {
         var worst: f32 = 0;
         var best: [sample_cands]Cand = undefined;
         var n: usize = 0;
-        for (short, 0..) |v, i| {
-            const id = if (i < below) i else special_from + i - below;
+        for (short, short_ids) |v, id| {
             const w = full[id];
             if (@as(u32, @bitCast(v)) != @as(u32, @bitCast(w))) {
                 differ += 1;
                 worst = @max(worst, @abs(v - w));
             }
-            if (n == cands.len and w <= best[n - 1].logit) continue;
+            if (n == cands.len and (w < best[n - 1].logit or (w == best[n - 1].logit and id > best[n - 1].id))) continue;
             var at = if (n < cands.len) n else n - 1;
-            while (at > 0 and best[at - 1].logit < w) : (at -= 1) best[at] = best[at - 1];
-            best[at] = .{ .id = @intCast(id), .logit = w };
+            while (at > 0 and (best[at - 1].logit < w or (best[at - 1].logit == w and best[at - 1].id > id))) : (at -= 1) best[at] = best[at - 1];
+            best[at] = .{ .id = id, .logit = w };
             if (n < cands.len) n += 1;
         }
         var same = n == cands.len;
@@ -2020,23 +2096,43 @@ pub const Model = struct {
 
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head
     /// has drafted since the last forward (it has run each of those, in order).
-    pub fn draft(md: *Model, st: *const State, token: u32, ahead: usize) !u32 {
+    pub fn draft(md: *Model, st: *State, token: u32, ahead: usize) !u32 {
         if (try md.runDraft(st, token, ahead)) {
-            // The shortlist's best, the lower id on a tie, as `top`.
-            const row = md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from];
+            // The shortlist's best, the lower id on a tie, as `top`: the ids rise up to the conversation's own.
+            const row = md.shortRow(st);
+            const sorted = md.draft_below + md.hp.vocab - special_from;
             var best: usize = 0;
-            for (row, 0..) |v, i| if (v > row[best]) {
+            for (row[0..sorted], 0..) |v, i| if (v > row[best]) {
                 best = i;
             };
-            return @intCast(if (best < md.draft_below) best else special_from + best - md.draft_below);
+            var id = md.shortId(st, best);
+            for (row[sorted..], sorted..) |v, i| if (v > row[best] or (v == row[best] and md.shortId(st, i) < id)) {
+                best = i;
+                id = md.shortId(st, i);
+            };
+            return id;
         }
         var best: [1]Cand = undefined;
         _ = md.top(0, &best);
         return best[0].id;
     }
 
+    /// The shortlist's logits as a draft's pass left them: the ids below `draft_below`, the specials, then the
+    /// conversation's own beyond (`State.far`).
+    fn shortRow(md: *const Model, st: *const State) []const f32 {
+        return md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from + @min(st.far_n, md.draft_seen)];
+    }
+
+    /// The id of place `i` of `shortRow`.
+    fn shortId(md: *const Model, st: *const State, i: usize) u32 {
+        const specials = md.hp.vocab - special_from;
+        if (i < md.draft_below) return @intCast(i);
+        if (i < md.draft_below + specials) return @intCast(special_from + i - md.draft_below);
+        return st.far.as(u32)[i - md.draft_below - specials];
+    }
+
     /// Runs the MTP head over `token` (see `draft`): whether its logits are the shortlist's.
-    fn runDraft(md: *Model, st: *const State, token: u32, ahead: usize) !bool {
+    fn runDraft(md: *Model, st: *State, token: u32, ahead: usize) !bool {
         const t_draft = os.nowNs();
         defer if (clock.on) {
             clock.draft_ns += os.nowNs() - t_draft;
@@ -2061,6 +2157,7 @@ pub const Model = struct {
             md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
         }
         md.publishCtl(md.head_ctl, 1);
+        st.seen(md);
         if (md.draft_below != 0 and md.shortFits(st)) {
             try md.run(if (ahead == 0) .draft_short else .chain_short, st, at, 1, false);
             if (clock.on) clock.short_drafts += 1;
@@ -2074,6 +2171,11 @@ pub const Model = struct {
     fn shortFits(md: *const Model, st: *const State) bool {
         const ids = st.ids.items;
         var far: usize = 0;
+        if (md.draft_seen != 0) {
+            // With the conversation's own ids in the shortlist, the ones outside it were those new to it.
+            for (st.far_new) |after| far += @intFromBool(after != 0 and after + short_window > ids.len);
+            return far <= short_far;
+        }
         for (ids[ids.len -| short_window..]) |id| far += @intFromBool(id >= md.draft_below and id < special_from);
         return far <= short_far;
     }

@@ -448,6 +448,50 @@ test "a bank that reads an expert once for the tokens that picked it leaves the 
     }
 }
 
+test "a matvec over listed rows leaves the plain matvec's outputs for those rows, bit for bit: every type, 1 and 3 activation rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(19);
+    const rng = prng.random();
+    // Both row counts past where a row's weights split over simdgroups, as the head's shortlist and the output are.
+    const n = 2500;
+    const listed = 1100;
+    inline for (all_types) |ty| {
+        for ([_]usize{ 2048, 512 }) |k| {
+            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            const ref = try gpa.alloc(f32, k * n);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            const list = try g.dev.buffer(listed * 4);
+            defer list.deinit();
+            for (list.as(u32)[0..listed]) |*row| row.* = rng.uintLessThan(u32, n);
+            for ([_]usize{ 1, 3 }) |m| {
+                const x = try g.dev.buffer(m * k * 4);
+                defer x.deinit();
+                for (x.as(f32)[0 .. m * k]) |*v| v.* = rng.float(f32) - 0.5;
+                const plain = try g.dev.buffer(m * n * 4);
+                defer plain.deinit();
+                const some = try g.dev.buffer(m * listed * 4);
+                defer some.deinit();
+                try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, plain }, &.{ 0, 0, 0 });
+                // Buffers 3 to 5 are other kernels' of the family; the list is the sixth.
+                try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = listed, .m = m, .list = true }), &.{ w, x, some, x, x, x, list }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+                for (0..m) |mi| for (list.as(u32)[0..listed], 0..) |row, j| {
+                    const want = plain.as(u32)[mi * n + row];
+                    const got = some.as(u32)[mi * listed + j];
+                    if (want != got) {
+                        std.debug.print("{s} k={d} m={d}: row {d} listed {d} (weight row {d}): plain {d} listed {d}\n", .{ @tagName(ty), k, m, mi, j, row, @as(f32, @bitCast(want)), @as(f32, @bitCast(got)) });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+}
+
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
     const path = std.mem.span(std.c.getenv("MOTE_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();

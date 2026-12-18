@@ -10,6 +10,9 @@
 #ifndef MV_WEIGHT
 #define MV_WEIGHT(j) mv_w
 #endif
+#ifndef MV_WROW
+#define MV_WROW(j) MV_ROW(j)
+#endif
 const uint lid = thread_index_in_simdgroup;
 const uint mv_first = (threadgroup_position_in_grid.y * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * RPT;
 const device uint8_t *mv_w = MV_W;
@@ -43,7 +46,7 @@ const uint il = lid & 15;   // 0..15: 16 lanes per block
         for (uint r = 0; r < RPT; r++) {
             const uint row = MV_ROW(r);
             if (row >= N) break;
-            const device uint8_t *b = MV_WEIGHT(r) + (size_t(row) * NB + blk) * BB;
+            const device uint8_t *b = MV_WEIGHT(r) + (size_t(MV_WROW(r)) * NB + blk) * BB;
             const half2 dm = *(const device half2 *)b;
             const float d = float(dm.x), mn = float(dm.y);
             const device ushort *sc = (const device ushort *)(b + 4);
@@ -94,7 +97,7 @@ const uint il = lid & 15;   // 0..15: 16 lanes per block
         for (uint r = 0; r < RPT; r++) {
             const uint row = MV_ROW(r);
             if (row >= N) break;
-            const device uint8_t *b = MV_WEIGHT(r) + (size_t(row) * NB + blk) * BB;
+            const device uint8_t *b = MV_WEIGHT(r) + (size_t(MV_WROW(r)) * NB + blk) * BB;
             const device ushort *bh = (const device ushort *)b;
             const float d = float(as_type<half>(bh[104]));
             const device ushort *qlp = bh + 32 * n + 8 * g + 2 * c;
@@ -131,7 +134,7 @@ const uint il = lid & 15;   // 0..15: 16 lanes per block
         for (uint r = 0; r < RPT; r++) {
             const uint row = MV_ROW(r);
             if (row >= N) break;
-            const device uint8_t *b = MV_WEIGHT(r) + (size_t(row) * NB + blk) * BB;
+            const device uint8_t *b = MV_WEIGHT(r) + (size_t(MV_WROW(r)) * NB + blk) * BB;
             const uint hdr0 = *(const device uint *)b;
             const uint scales_l = *(const device uint *)(b + 4);
             const float d = float(as_type<half>(ushort(hdr0)));

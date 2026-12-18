@@ -12,6 +12,7 @@
 //          an activation row (PICKS: the token's row; 1: a row per pick).
 //   PAIR   w is a SwiGLU's gate and `up` its other half, of one type and shape: out = silu(x w^T) * (x up^T), a
 //          simdgroup's rows the two's by turns. ACT 0.
+//   LIST   output row j is over row list[j] of w, N the rows listed. Not with PICKS or PAIR.
 #include "quant.h"
 #include "model.h"
 
@@ -38,6 +39,9 @@ struct Pick {
 #define MV_X x
 #endif
 #define MV_W (w + MV_BANK)
+#if LIST
+#define MV_WROW(j) list[MV_ROW(j)]
+#endif
 #if PAIR
 #define MV_ROW(j) ((mv_first + (j)) / 2)
 #define MV_WEIGHT(j) ((j) & 1 ? mv_up : mv_w)
@@ -54,6 +58,9 @@ kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x 
 #endif
 #if PICKS
                    const device Pick *pick [[buffer(4)]],
+#endif
+#if LIST
+                   const device uint *list [[buffer(6)]],
 #endif
                    GG_ARGS) {
     GG_STAGE

@@ -873,7 +873,7 @@ const RH = struct {
 
     fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
         var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head };
-        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
         // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
         // slot's tokens, the target's presence over `window`): then q = p on every row.
@@ -969,7 +969,7 @@ test "a draft's q takes the penalties over the forward's own token, as p does" {
 test "the real slot loop at temperature 0 gives the greedy tokens" {
     for ([_]model.Policy{ .fixed, .stepwise, .old }) |policy| for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
         var fm = RH.Fake{ .slots = slots, .copy_drafts = copy, .policy = policy };
-        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
         slot.st.ids.clearRetainingCapacity();
         try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
@@ -994,7 +994,7 @@ test "set rows take the text's drafts where it repeats: the same tokens, fewer p
     var came: [2]usize = undefined;
     for ([_]bool{ false, true }, &passes, &came) |copy_rows, *made, *stood| {
         var fm = RH.Fake{ .slots = model.slots, .forced = 5, .copy_rows = copy_rows };
-        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
         try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
         fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
@@ -1042,7 +1042,7 @@ fn forgetModel() !model.Model {
 /// a mark's its position, the slot's 0xff.
 fn forgetSlot(md: *model.Model, ids: []const u32, marks: []const usize) !Slot {
     const hp = md.hp;
-    var slot: Slot = .{ .st = .{ .gdn = try md.dev.buffer(hp.gdnState()), .hist = try md.dev.buffer(hp.histBytes()), .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined } };
+    var slot: Slot = .{ .st = .{ .gdn = try md.dev.buffer(hp.gdnState()), .hist = try md.dev.buffer(hp.histBytes()), .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
     try slot.st.ids.appendSlice(gpa, ids);
     const fill = try md.dev.buffer(hp.gdnState() + hp.histBytes());
     defer fill.deinit();
