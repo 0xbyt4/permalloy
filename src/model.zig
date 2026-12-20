@@ -47,8 +47,10 @@ pub const speed_profile = struct {
     /// pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses 1-3% of the head's
     /// drafts there and under 0.5% in the agent chats (MOTE_TIMING shortlists).
     pub const seen_far: usize = 8;
-    /// The most rows of a wide copy round (`Model.wide`): 0, none. Off until measured.
-    pub const wide: usize = 0;
+    /// The most rows of a wide copy round (`Model.wide`): 0, none. A write_file call that saves a file again ran at
+    /// 506-520 tokens a second with 64 against 197 without, 352 with 32 and 556-581 with 104; forced turns of an
+    /// agent chat that quotes its files ran at 144-150 against 133-138, and at 142 with 104 (a break loses more rows).
+    pub const wide: usize = 64;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
