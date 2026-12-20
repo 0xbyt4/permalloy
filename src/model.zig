@@ -47,6 +47,8 @@ pub const speed_profile = struct {
     /// pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses 1-3% of the head's
     /// drafts there and under 0.5% in the agent chats (MOTE_TIMING shortlists).
     pub const seen_far: usize = 8;
+    /// The most rows of a wide copy round (`Model.wide`): 0, none. Off until measured.
+    pub const wide: usize = 0;
 };
 
 /// A MOTE_* knob of the bench build; null in the product build.
@@ -97,6 +99,8 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table:
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
 pub const slots = 6;
+/// The most rows a wide copy round reads out, its token and its drafts (`Model.wide`): what `state.Slot` holds room for.
+pub const max_wide = 128;
 /// The rows of a decode forward under `Policy.fixed`: the token and one draft. At 7K, 23K and 52K tokens this was at
 /// or above no drafting on every kind measured (prose, a tool call, non-English text with and without thinking), where the
 /// stepwise rule fell below the best fixed count or below no drafting on some.
@@ -187,9 +191,20 @@ pub const Clock = struct {
     by_rows: [slots]u64 = @splat(0),
     by_rows_gpu_ns: [slots]u64 = @splat(0),
     by_rows_wait_ns: [slots]u64 = @splat(0),
+    /// Wide copy rounds (`Model.wide`) by their readout rows (`WideStats.bucket`).
+    wide: [WideStats.buckets.len]WideStats = @splat(.{}),
+    /// Forwards that ran the tokens a wide round left behind its saved state and no drafts: what ends a stretch of
+    /// wide rounds where the copy has stopped coming (`state.Slot.next`).
+    wide_exits: u64 = 0,
+    wide_exit_rows: u64 = 0,
+    wide_exit_ns: u64 = 0,
+    /// Row-family forwards that ran such tokens ahead of their own (the prefix was short enough).
+    wide_settles: u64 = 0,
+    wide_settle_rows: u64 = 0,
 
     fn kind(which: Program) usize {
         return switch (which) {
+            .wide => 0,
             .chunk, .chunk_small => 1,
             .draft, .chain, .draft_short, .chain_short => 2,
             else => 0,
@@ -197,6 +212,32 @@ pub const Clock = struct {
     }
 };
 pub var clock: Clock = .{};
+
+/// MOTE_TIMING: wide copy rounds of a readout width. `rows`: every row the forwards ran (the tokens re-run ahead of
+/// the round's own included), `out`: rows read out (the token and its drafts), `stood`: drafts that came, `breaks`:
+/// rounds where a draft did not come, `lost`: the rows behind such a draft, read out for nothing, and `again`: the
+/// drafts that came before it, which the next forward runs again from the saved state.
+pub const WideStats = struct {
+    /// Upper bounds of the readout widths a bucket takes.
+    pub const buckets = [_]usize{ 16, 32, 48, 64, 96, 128, 256 };
+    rounds: u64 = 0,
+    rows: u64 = 0,
+    out: u64 = 0,
+    stood: u64 = 0,
+    breaks: u64 = 0,
+    lost: u64 = 0,
+    again: u64 = 0,
+    run_ns: u64 = 0,
+    gpu_ns: u64 = 0,
+    readout_ns: u64 = 0,
+    top_ns: u64 = 0,
+    tops: u64 = 0,
+
+    pub fn bucket(out: usize) usize {
+        for (buckets, 0..) |b, i| if (out <= b) return i;
+        return buckets.len - 1;
+    }
+};
 
 /// The QoS class a thread asks for with MOTE_QOS=ui (sys/qos.h), once per thread.
 const qos_user_interactive: c_uint = 0x21;
@@ -546,6 +587,10 @@ const Step = struct {
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
     /// It waits for the steps before it (`markWaits`); the others run alongside those since the last that waited.
     wait: bool = false,
+    /// A wide round's readout (`Program.wide`): `rows` counts the rows read out, not the forward's, and the step
+    /// runs only when they are more than `past` (a tile of the output head over rows from `past` on).
+    out_rows: bool = false,
+    past: usize = 0,
 
     /// Whether its kernel may write the buffer of `bind`: its pipeline's reflection has the buffer not `const`.
     fn writes(step: *const Step, bind: Bind) bool {
@@ -659,10 +704,13 @@ const Program = enum(usize) {
     /// `draft` and `chain` with the head's output over the shortlist only (`Model.draft_below`).
     draft_short,
     chain_short,
+    /// A wide copy round (`Model.forwardWide`): `chunk_small`'s trunk, then a readout of its last rows, as many as
+    /// the readout's control block says, each to logits.
+    wide,
     /// Below `slots`: the trunk's forward of one row more than that.
     _,
 
-    const count = slots + 7;
+    const count = slots + 8;
 
     fn drafting(p: Program) bool {
         return p == .draft or p == .chain or p == .draft_short or p == .chain_short;
@@ -676,14 +724,19 @@ const Program = enum(usize) {
         return switch (p) {
             .draft, .chain, .draft_short, .chain_short => 1,
             .few => max_rows,
-            .chunk, .chunk_small => chunk_rows,
+            .chunk, .chunk_small, .wide => chunk_rows,
             _ => @intFromEnum(p) + 1,
         };
     }
 
     /// Slots of the recurrent state its kernels leave: the chunk family knows the first only.
     fn states(p: Program, live: usize) usize {
-        return if (p == .chunk or p == .chunk_small) 1 else live;
+        return if (p.chunked()) 1 else live;
+    }
+
+    /// The chunk family's: the matrix-multiply kernels over the rows, the recurrent state in the first slot only.
+    fn chunked(p: Program) bool {
+        return p == .chunk or p == .chunk_small or p == .wide;
     }
 };
 
@@ -876,6 +929,22 @@ pub const Model = struct {
     /// 25.50 ms). An instance that takes several tokens loads their activations from memory for every weight row,
     /// where a pick alone keeps its row in registers, and every instance pays for finding who shares its expert.
     bank_once: bool = false,
+    /// MOTE_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
+    /// drafts copied from the text where it repeats (0: no wide rounds). Such a round runs on the chunk family's
+    /// kernels (`Program.wide`), each of its last rows read out to logits (`forwardWide`); `state.Slot.next` decides
+    /// when. Only where there are matrix units: the output head over the rows is `dense_tile`.
+    wide: usize = 0,
+    /// MOTE_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
+    /// tile. A row's logits are the same whatever the tile (tests/quants.zig).
+    wide_tm: usize = 64,
+    /// MOTE_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
+    /// state too, and each row's logits are compared with the wide round's (`state.Slot.wideTwin`).
+    wide_twin: bool = false,
+    /// A wide readout's control block: its `n` is the rows read out. And where `Program.wide`'s readout starts.
+    wide_ctl: Buf,
+    wide_readout_at: usize = 0,
+    /// Rows of logits the scratch holds: `max_rows`, or a wide readout's tiles.
+    logit_rows: usize = max_rows,
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
@@ -912,6 +981,7 @@ pub const Model = struct {
             .scratch = undefined,
             .ctl = try dev.hostBuffer(@sizeOf(Ctl)),
             .head_ctl = try dev.hostBuffer(@sizeOf(Ctl)),
+            .wide_ctl = try dev.hostBuffer(@offsetOf(Ctl, "ids")),
             .inv_freq = undefined,
             .nax = dev.matrixUnits(),
             .cores = dev.cores(),
@@ -959,6 +1029,18 @@ pub const Model = struct {
             md.tile = speed_profile.tile;
             md.tile_min = speed_profile.tile_min;
         }
+        if (knob("MOTE_WIDE")) |v| md.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("MOTE_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
+        md.wide_twin = knob("MOTE_WIDE_TWIN") != null;
+        if (speed) md.wide = speed_profile.wide;
+        // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
+        md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
+        if (md.wide != 0) md.wide = std.math.clamp(md.wide, slots + 1, max_wide);
+        if (md.wide != 0 and !md.nax) {
+            std.debug.print("wide rounds need matrix units: off\n", .{});
+            md.wide = 0;
+        }
+        if (md.wide != 0) md.logit_rows = @max(max_rows, (md.wide + md.wide_tm - 1) / md.wide_tm * md.wide_tm);
         if (knob("MOTE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
@@ -1193,8 +1275,8 @@ pub const Model = struct {
             .ple_value = try f(d, r * hp.dim),
             .gv = try f(d, r * streams),
             .gn = try f(d, r * streams),
-            .logits = try d.hostBuffer(max_rows * hp.vocab * 4),
-            .stats = try d.hostBuffer(max_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4),
+            .logits = try d.hostBuffer(md.logit_rows * hp.vocab * 4),
+            .stats = try d.hostBuffer(md.logit_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4),
             .eh = try d.buffer(if (hp.mtp) r * hp.hc * 2 * hp.dim * 2 else 16),
             .xh = try d.buffer(r * hp.dim * 2),
             .ah = try d.buffer(r * streams * 2),
@@ -1764,6 +1846,32 @@ pub const Model = struct {
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
         }
 
+        /// A wide round's readout (`Program.wide`): the streams of the forward's last rows (in `gv`: `last_rows`), as
+        /// many as `Model.wide_ctl` says, each read out to logits as `readout` reads one, on the chunk family's kernels
+        /// and the output head by tiles of `Model.wide_tm` rows (`dense_tile`, which gives a row the logits it gives
+        /// it alone). The rows' statistics for `top`.
+        fn readoutRows(b: *Builder) !void {
+            const md = b.md;
+            const hp = md.hp;
+            const s = &md.scratch;
+            b.ctl = md.wide_ctl;
+            b.h = s.gv;
+            try b.hcRead("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false);
+            const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            var at: usize = 0;
+            while (at < md.wide) : (at += md.wide_tm) {
+                try b.add(out.leaf, try md.ker.denseTile(out.ty, out.k, out.rows, md.wide_tm, md.wide_tm, false), &.{
+                    .{ .index = 0, .src = .{ .fixed = s.xh }, .off = at * hp.dim * 2 },
+                    .{ .index = 1, .src = .{ .fixed = out.buf }, .off = out.off },
+                    .{ .index = 2, .src = .{ .fixed = s.logits }, .off = at * hp.vocab * 4 },
+                });
+                b.last().past = at;
+            }
+            try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+            b.ctl = md.ctl;
+            b.h = null;
+        }
+
         /// The MTP head (its block is the prefix, its control block the builder's). A row is the token at a
         /// position with the streams the token before it left: h = nextn.eh_proj [embedding | streams], both
         /// normed (kernels/mtp_in.metal), then the block. Behind a forward of the trunk (not `drafting`) the rows
@@ -1863,6 +1971,19 @@ pub const Model = struct {
             if (n == 0) continue;
             std.debug.print("timing decode rows {d}: {d} forwards, ms each: gpu {d:.3} wait {d:.3}\n", .{ i + 1, n, ms(t.by_rows_gpu_ns[i], n), ms(t.by_rows_wait_ns[i], n) });
         }
+        for (t.wide, WideStats.buckets, 0..) |w, upto, i| {
+            if (w.rounds == 0) continue;
+            const from = if (i == 0) 1 else WideStats.buckets[i - 1] + 1;
+            std.debug.print("timing wide out {d}-{d}: {d} rounds, rows run {d:.1} each, read out {d:.1}, drafts stood {d:.1}; ms each: run {d:.3} gpu {d:.3} readout gpu {d:.3}; top {d:.4} ms a row; {d} breaks, rows lost behind them {d:.1} a break, drafts run again {d:.1} a break\n", .{
+                from, upto, w.rounds, per(w.rows, w.rounds), per(w.out, w.rounds), per(w.stood, w.rounds), ms(w.run_ns, w.rounds), ms(w.gpu_ns, w.rounds),
+                ms(w.readout_ns, w.rounds), ms(w.top_ns, w.tops), w.breaks, per(w.lost, w.breaks), per(w.again, w.breaks),
+            });
+        }
+        if (t.wide_exits + t.wide_settles > 0) {
+            std.debug.print("timing wide exits: {d} chunk forwards of {d:.1} rows each, {d:.3} ms each; {d} row-family forwards ran {d:.1} rows again each\n", .{
+                t.wide_exits, per(t.wide_exit_rows, t.wide_exits), ms(t.wide_exit_ns, t.wide_exits), t.wide_settles, per(t.wide_settle_rows, t.wide_settles),
+            });
+        }
         if (md.share) |b| {
             const counts = b.as(u32);
             for (2..slots + 1) |m| {
@@ -1905,6 +2026,7 @@ pub const Model = struct {
             const p: Program = @enumFromInt(i);
             if (p.drafting() and !md.hp.mtp) continue;
             if ((p == .draft_short or p == .chain_short) and md.draft_below == 0) continue;
+            if (p == .wide and md.wide == 0) continue;
             _ = try md.program(p);
         }
     }
@@ -1914,8 +2036,9 @@ pub const Model = struct {
         if (md.programs[@intFromEnum(which)]) |p| return p;
         const hp = md.hp;
         const s = &md.scratch;
-        const tile: usize = if (metal.is_cuda and which == .chunk_small) kernels.MOE_CUDA_SMALL_TILE_ROWS else if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
-        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
+        const small = which == .chunk_small or which == .wide;
+        const tile: usize = if (metal.is_cuda and small) kernels.MOE_CUDA_SMALL_TILE_ROWS else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
@@ -1943,7 +2066,12 @@ pub const Model = struct {
             try b.moe();
         }
         b.prefix = "";
-        if (which != .chunk and which != .chunk_small) {
+        if (which == .wide) {
+            // The rows to read out, last of the forward, where the MTP head's block leaves them be.
+            try b.streams(true, null);
+            try b.kernel("last_rows", &.{mac("XS", hp.hc * hp.dim)}, .{ (hp.hc * hp.dim + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.h), fx(1, s.gv), fx(2, md.ctl), fx(3, md.wide_ctl) });
+            b.last().out_rows = true;
+        } else if (which != .chunk and which != .chunk_small) {
             try b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
         } else {
             // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
@@ -1969,6 +2097,12 @@ pub const Model = struct {
             try b.head(false, sl(2, .hist, last));
             hoist(b.steps.items, head_from);
         }
+        if (which == .wide) {
+            const from = b.steps.items.len;
+            md.wide_readout_at = from;
+            try b.readoutRows();
+            for (b.steps.items[from..]) |*step| step.out_rows = true;
+        }
         markWaits(b.steps.items);
         md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
         return md.programs[@intFromEnum(which)].?;
@@ -1979,16 +2113,31 @@ pub const Model = struct {
     /// of more can leave the recurrent state as it stood ahead of row `keep` in the scratch's `kept_gdn` and
     /// `kept_hist` (0: no): within a block of `gdn_block` rows, at the cost of a block more of the recurrence.
     pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize, logits: bool) !void {
+        std.debug.assert(keep == 0 or ids.len > max_rows);
+        return md.forwardAs(st, ids, keep, logits, 0);
+    }
+
+    /// A wide copy round (`Program.wide`): `ids` on top of `st` as `forward` runs a chunk, its last `out` rows read out
+    /// (row i of the logits, through `top`, the one of `ids[ids.len - out + i]`), and the recurrent state as it stood
+    /// ahead of row `keep` (0: no) kept in the scratch (`kept`).
+    pub fn forwardWide(md: *Model, st: *State, ids: []const u32, keep: usize, out: usize) !void {
+        std.debug.assert(md.wide != 0 and out >= 1 and out <= md.wide and out <= ids.len and ids.len > max_rows);
+        return md.forwardAs(st, ids, keep, true, out);
+    }
+
+    /// `forward`, or with `out` rows read out (not 0) `forwardWide`.
+    fn forwardAs(md: *Model, st: *State, ids: []const u32, keep: usize, logits: bool, out: usize) !void {
         const hp = md.hp;
         const pos = st.ids.items.len;
-        std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and (keep == 0 or ids.len > max_rows));
+        std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len);
         if (pos + ids.len > md.ctx) return error.ContextFull;
         const t_fwd = os.nowNs();
         var which = Program.of(ids.len, md.slots);
         const small_cap: usize = if (md.nax) nax_small_chunk_rows else small_chunk_rows;
         if (which == .chunk and ids.len <= small_cap) which = .chunk_small;
+        if (out != 0) which = .wide;
         // A chunk starts from the first slot.
-        if ((which == .chunk or which == .chunk_small) and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
+        if (which.chunked() and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
 
         const c = hp.compress;
         const ctl = &md.ctl.as(Ctl)[0];
@@ -2040,7 +2189,11 @@ pub const Model = struct {
         }
         md.publishCtl(md.ctl, ids.len);
         if (hp.mtp) md.publishCtl(md.head_ctl, ids.len - @intFromBool(pos == 0));
-        try md.run(which, st, pos, ids.len, logits);
+        if (out != 0) {
+            md.wide_ctl.as(u32)[1] = @intCast(out);
+            md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
+        }
+        try md.run(which, st, pos, ids.len, logits, out);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
@@ -2172,11 +2325,11 @@ pub const Model = struct {
         md.publishCtl(md.head_ctl, 1);
         st.seen(md);
         if (md.draft_below != 0 and md.shortFits(st)) {
-            try md.run(if (ahead == 0) .draft_short else .chain_short, st, at, 1, false);
+            try md.run(if (ahead == 0) .draft_short else .chain_short, st, at, 1, false, 0);
             if (clock.on) clock.short_drafts += 1;
             return true;
         }
-        try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
+        try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false, 0);
         return false;
     }
 
@@ -2233,8 +2386,8 @@ pub const Model = struct {
     }
 
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
-    /// readout too if `logits`.
-    fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool) !void {
+    /// readout too if `logits`; `Program.wide`'s readout over `out` rows.
+    fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool, out: usize) !void {
         const hp = md.hp;
         const steps = try md.program(which);
         const blocks = (pos + n) / hp.compress;
@@ -2253,7 +2406,14 @@ pub const Model = struct {
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
         var first: ?metal.Commands = null;
+        // MOTE_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
+        var trunk: ?metal.Commands = null;
         for (steps, 0..) |step, i| {
+            if (which == .wide and clock.on and md.profile == null and i == md.wide_readout_at) {
+                cmds.commit();
+                trunk = cmds;
+                cmds = md.dev.concurrent();
+            }
             // A draft's few dispatches go in one command buffer: a second one only adds its commit and wait.
             if (i == early_steps and md.profile == null and !which.drafting()) {
                 commit_first = metal.hostSeconds();
@@ -2266,9 +2426,11 @@ pub const Model = struct {
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when != .always and !sparse) continue;
-            if (md.skip) |skip| if (which != .chunk and which != .chunk_small and skipped(skip, step.name)) continue;
+            if (md.skip) |skip| if (!which.chunked() and skipped(skip, step.name)) continue;
+            if (step.out_rows and step.past != 0 and out <= step.past) continue;
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
-            if (step.rows) |r| groups[r.axis] = (n * r.mul + r.per - 1) / r.per + r.plus;
+            const rows = if (step.out_rows) out else n;
+            if (step.rows) |r| groups[r.axis] = (rows * r.mul + r.per - 1) / r.per + r.plus;
             cmds.setPipeline(step.launch.pipeline);
             for (step.binds) |bind| cmds.setBuffer(switch (bind.src) {
                 .fixed => |buf| buf,
@@ -2288,7 +2450,7 @@ pub const Model = struct {
             }
         }
         // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
-        const out_rows: usize = if (which == .chunk or which == .chunk_small) @intFromBool(logits) else n;
+        const out_rows: usize = if (which == .wide) out else if (which.chunked()) @intFromBool(logits) else n;
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         const commit_last = metal.hostSeconds();
@@ -2299,9 +2461,11 @@ pub const Model = struct {
         // wait sleeps unless MOTE_SPIN: polling saves it 0.03 ms of 15.
         if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
+            if (trunk) |f| try f.spin();
             try cmds.spin();
         } else {
             if (first) |f| try f.wait();
+            if (trunk) |f| try f.wait();
             try cmds.wait();
         }
         const woke = metal.hostSeconds();
@@ -2313,11 +2477,21 @@ pub const Model = struct {
             clock.encode_ns[k] += t_commit - t0;
             clock.wait_ns[k] += t_end - t_commit;
             clock.run_ns[k] += t_end - t0;
-            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(first != null));
+            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
             clock.dispatches[k] += dispatched;
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
+            if (trunk) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
+            if (which == .wide) {
+                const w = &clock.wide[WideStats.bucket(out)];
+                w.rounds += 1;
+                w.rows += n;
+                w.out += out;
+                w.run_ns += t_end - t0;
+                w.gpu_ns += @intFromFloat(gpu * 1e9);
+                if (trunk != null) w.readout_ns += @intFromFloat(cmds.gpuSeconds() * 1e9);
+            }
             const last = cmds.times();
             const head = if (first) |f| f.times() else last;
             const ns = struct {
@@ -2402,6 +2576,18 @@ pub const Model = struct {
     /// The recurrent state a chunk forward left for its `keep` row.
     pub fn kept(md: *const Model) Recurrent {
         return .{ .gdn = md.scratch.kept_gdn, .hist = md.scratch.kept_hist };
+    }
+
+    /// Keeps the state a `forwardWide` left for its `keep` row in `to` (`state.Slot.wide_save`), made on first use.
+    pub fn saveWide(md: *const Model, to: *?Recurrent) !void {
+        if (to.* == null) to.* = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+        md.copyRecurrent(to.*.?, md.kept());
+    }
+
+    /// Puts the state `saveWide` kept back as the one `st` stands on: its first slot.
+    pub fn loadWide(md: *const Model, st: *State, from: Recurrent) void {
+        md.copyRecurrent(st.recurrent(md, 0), from);
+        st.cur = 0;
     }
 
     /// The n-gram table rows of `ids` (which follow `past`) into the staging buffer, a row per hash head: head h of

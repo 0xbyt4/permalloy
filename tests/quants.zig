@@ -492,6 +492,84 @@ test "a matvec over listed rows leaves the plain matvec's outputs for those rows
     }
 }
 
+/// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
+/// need a device with them.
+fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
+    try g.run(try g.ks.denseTile(ty, k, n, m, tm, false), &.{ x, w, o }, &.{ x_off, 0, 0 });
+}
+
+test "dense_tile over a wide round's rows leaves each row's outputs as one row's tile does, bit for bit: types of the output head and the trunk, 9 to 128 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.dev.matrixUnits()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(23);
+    const rng = prng.random();
+    // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's; outputs ragged against a
+    // simdgroup's 32, and enough of them that K is not split (the head's 248,320) or is (a few hundred).
+    const k = 2048;
+    const most = 128;
+    inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16 }) |ty| {
+        for ([_]usize{ 40_000 + 13, 300 }) |n| {
+            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            const ref = try gpa.alloc(f32, k * n);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            // Room past the last row for a short last tile's whole `tm`.
+            const x = try g.dev.buffer((most + 64) * k * 2);
+            defer x.deinit();
+            const xv = x.as(f16)[0 .. (most + 64) * k];
+            for (xv) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 2);
+            // One row's tile, as a forward of one row would run it (8 rows of room, the first counting).
+            const one = try g.dev.buffer(8 * k * 2);
+            defer one.deinit();
+            const single = try g.dev.buffer(most * n * 4);
+            defer single.deinit();
+            const row_out = try g.dev.buffer(n * 4);
+            defer row_out.deinit();
+            for (0..most) |m| {
+                @memcpy(one.as(f16)[0..k], xv[m * k ..][0..k]);
+                try denseTile(g, ty, k, n, 1, 8, w, one, 0, row_out);
+                @memcpy(single.as(u32)[m * n ..][0..n], row_out.as(u32)[0..n]);
+            }
+            // The CPU's sum, to state how far a row is from it.
+            for (0..4) |m| for (0..n) |r| {
+                var sum: f64 = 0;
+                var scale: f64 = 0;
+                for (xv[m * k ..][0..k], ref[r * k ..][0..k]) |a, b| {
+                    sum += @as(f64, a) * b;
+                    scale += @abs(@as(f64, a) * b);
+                }
+                const got: f32 = @bitCast(single.as(u32)[m * n + r]);
+                if (@abs(sum - got) > 1e-3 * scale + 1e-6) {
+                    std.debug.print("{s} n={d}: row {d} out {d}: tile {d} cpu {d}\n", .{ @tagName(ty), n, m, r, got, sum });
+                    return error.TestUnexpectedResult;
+                }
+            };
+            const o = try g.dev.buffer(most * n * 4);
+            defer o.deinit();
+            // A wide round's readout: tiles of `tm` rows, the last one short.
+            for ([_]usize{ 16, 32, 64 }) |tm| for ([_]usize{ 9, 37, 64, 104, 128 }) |rows| {
+                @memset(o.as(u32)[0 .. most * n], 0xffffffff);
+                var at: usize = 0;
+                while (at < rows) : (at += tm) {
+                    try g.run(try g.ks.denseTile(ty, k, n, @min(tm, rows - at), tm, false), &.{ x, w, o }, &.{ at * k * 2, 0, at * n * 4 });
+                }
+                for (0..rows) |m| for (0..n) |r| {
+                    const want = single.as(u32)[m * n + r];
+                    const got = o.as(u32)[m * n + r];
+                    if (want != got) {
+                        std.debug.print("{s} n={d} tm={d} rows={d}: row {d} out {d}: wide {d} one row {d}\n", .{ @tagName(ty), n, tm, rows, m, r, @as(f32, @bitCast(got)), @as(f32, @bitCast(want)) });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            };
+        }
+    }
+}
+
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
     const path = std.mem.span(std.c.getenv("MOTE_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
