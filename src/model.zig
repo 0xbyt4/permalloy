@@ -151,17 +151,17 @@ pub const Pos = [3]u32;
 /// and per reply token (`Run.next`). Printed and reset after each request.
 pub const Clock = struct {
     on: bool = false,
-    forwards: [3]u64 = @splat(0),
-    rows: [3]u64 = @splat(0),
-    prep_ns: [3]u64 = @splat(0),
-    ngrams_ns: [3]u64 = @splat(0),
-    embd_ns: [3]u64 = @splat(0),
-    encode_ns: [3]u64 = @splat(0),
-    wait_ns: [3]u64 = @splat(0),
-    gpu_ns: [3]u64 = @splat(0),
-    run_ns: [3]u64 = @splat(0),
-    cmdbufs: [3]u64 = @splat(0),
-    dispatches: [3]u64 = @splat(0),
+    forwards: [4]u64 = @splat(0),
+    rows: [4]u64 = @splat(0),
+    prep_ns: [4]u64 = @splat(0),
+    ngrams_ns: [4]u64 = @splat(0),
+    embd_ns: [4]u64 = @splat(0),
+    encode_ns: [4]u64 = @splat(0),
+    wait_ns: [4]u64 = @splat(0),
+    gpu_ns: [4]u64 = @splat(0),
+    run_ns: [4]u64 = @splat(0),
+    cmdbufs: [4]u64 = @splat(0),
+    dispatches: [4]u64 = @splat(0),
     blits: u64 = 0,
     top_ns: u64 = 0,
     tops: u64 = 0,
@@ -181,12 +181,12 @@ pub const Clock = struct {
     /// driver's part of that (kernelStartTime to GPUStartTime, `driver`), the GPU idle between the two buffers
     /// (`between`), and from the GPU's end to this thread running again (`wake`). Forwards whose wait beat their
     /// GPU time by over 1 ms, and the most it did.
-    sched_ns: [3]u64 = @splat(0),
-    driver_ns: [3]u64 = @splat(0),
-    between_ns: [3]u64 = @splat(0),
-    wake_ns: [3]u64 = @splat(0),
-    slow: [3]u64 = @splat(0),
-    worst_ns: [3]u64 = @splat(0),
+    sched_ns: [4]u64 = @splat(0),
+    driver_ns: [4]u64 = @splat(0),
+    between_ns: [4]u64 = @splat(0),
+    wake_ns: [4]u64 = @splat(0),
+    slow: [4]u64 = @splat(0),
+    worst_ns: [4]u64 = @splat(0),
     /// Decode forwards by their rows (index: rows - 1): how many, their GPU time and their wait.
     by_rows: [slots]u64 = @splat(0),
     by_rows_gpu_ns: [slots]u64 = @splat(0),
@@ -204,8 +204,8 @@ pub const Clock = struct {
 
     fn kind(which: Program) usize {
         return switch (which) {
-            .wide => 0,
             .chunk, .chunk_small => 1,
+            .wide => 3,
             .draft, .chain, .draft_short, .chain_short => 2,
             else => 0,
         };
@@ -1856,6 +1856,8 @@ pub const Model = struct {
             const s = &md.scratch;
             b.ctl = md.wide_ctl;
             b.h = s.gv;
+            // The output head's names, not the MTP head's layer's.
+            b.prefix = "";
             try b.hcRead("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false);
             const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
             var at: usize = 0;
@@ -1955,7 +1957,7 @@ pub const Model = struct {
         const t = &clock;
         // The bench build's check of the GPU's speed (a slow period shows apart from code changes).
         if (bench) md.reference() catch {};
-        const names = [_][]const u8{ "decode", "prefill", "mtp-head" };
+        const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
             if (n == 0) continue;
