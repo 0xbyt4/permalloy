@@ -619,11 +619,16 @@ pub const Run = struct {
         const t1 = os.nowNs();
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
-        const lowered = try r.adjust(md.logitsRow(r.slot.row));
-        r.lse = md.top(r.slot.row, &r.cands);
+        const lowered = try r.adjust(md.logitsRow(r.slot.logitRow()));
+        r.lse = md.top(r.slot.logitRow(), &r.cands);
         // `top` takes the row's mass from the GPU's chunk sums: less what `adjust` took off.
         if (lowered) |changes| r.lse += @floatCast(@log(@max(1e-30, 1 + rescaled(changes, r.lse))));
         const t2 = os.nowNs();
+        if (tm.on and r.slot.chunked) {
+            const w = &tm.wide[model.WideStats.bucket(r.slot.wide_out)];
+            w.top_ns += t2 - t1;
+            w.tops += 1;
+        }
         // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
         r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
             r.sampler.speculateAt(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row], if (r.slot.copying and md.copy_rows) 1 else sample.share(r.slot.repeats[r.slot.row]))
@@ -645,7 +650,7 @@ pub const Run = struct {
                 r.pick = for (r.cands, 0..) |c, i| {
                     if (c.id == want) break i;
                 } else last: {
-                    r.cands[r.cands.len - 1] = .{ .id = want, .logit = md.logitsRow(r.slot.row)[want] };
+                    r.cands[r.cands.len - 1] = .{ .id = want, .logit = md.logitsRow(r.slot.logitRow())[want] };
                     break :last r.cands.len - 1;
                 };
             };

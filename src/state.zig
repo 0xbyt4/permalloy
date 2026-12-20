@@ -37,6 +37,13 @@ const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87 };
 /// Until it is timed: one row's forward, and a pass of the MTP head against it.
 const forward_prior_ms = 11.3;
 const draft_ratio = 0.11;
+/// A wide round's time until it is timed (`Slot.wideMs`): a chunk forward's fixed part and its part a row (prefill's
+/// chunks on an M5 Pro: 12 rows 69 ms, 23 rows 77 ms), and the readout's part a row read out (an estimate). The rounds
+/// of up to `wide_split` rows and the longer ones are timed apart.
+const wide_prior_ms = 60;
+const wide_row_ms = 0.7;
+const wide_out_ms = 0.1;
+const wide_split = 48;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -56,14 +63,36 @@ pub const Slot = struct {
     /// Where the reply's last mark went, or its prompt ended.
     reply_mark: usize = 0,
     /// Decoding: the tokens the MTP head drafted behind the last one taken, which the last forward ran too, and how
-    /// many of them have come since. Row `row` of that forward holds the next token's logits.
-    drafts: [model.slots - 1]u32 = undefined,
+    /// many of them have come since. Row `first_row + row` of that forward holds the next token's logits (`at`).
+    drafts: [model.max_wide - 1]u32 = undefined,
     /// What each draft was drawn from, for speculative sampling (`sample.Sampler.speculate`).
-    proposals: [model.slots - 1]sample.Proposal = undefined,
+    proposals: [model.max_wide - 1]sample.Proposal = undefined,
     /// How long a repeat of the text each draft goes on with, in tokens with the draft (0: none): the draft is the
     /// token that followed the longest earlier run of the tokens before it (`copied`), and so were the drafts before
     /// it. `sample.share` holds such a draft to all of q.
-    repeats: [model.slots - 1]usize = @splat(0),
+    repeats: [model.max_wide - 1]usize = @splat(0),
+    /// The logits row of the last forward that `row` 0 reads: the rows ahead of it ran the tokens a wide round left
+    /// behind its saved state (`wide_from`) again.
+    first_row: usize = 0,
+    /// The last forward was a wide copy round (`model.Model.forwardWide`, `Model.wide`): its rows have no slots of the
+    /// recurrent state of their own. The state it saved is that after its token (`wide_save`, after `wide_from`
+    /// tokens); the drafts that come are run again ahead of the next forward's own tokens, from it, unless all of
+    /// them come (the forward's own state, after its last row, is then the slot's).
+    chunked: bool = false,
+    wide_from: ?usize = null,
+    wide_save: ?model.Recurrent = null,
+    /// How often a copied draft comes when the one before it did, by the repeat's bucket: a moving average over the
+    /// copied drafts of every round, narrow and wide. A wide round's rows are weighed by it (`wideOut`).
+    wide_comes: [copy_buckets]f32 = .{ 0.3, 0.5, 0.75, 0.9 },
+    /// Moving averages of the wide forwards' times, in ms, and of their rows: of up to `wide_split` rows, and longer.
+    wide_ms: [2]f32 = @splat(0),
+    wide_rows: [2]f32 = @splat(0),
+    /// The rows the last wide round read out.
+    wide_out: usize = 0,
+    /// Tests: a round that can be wide is, with this many rows read out at most (0: as `wideOut` weighs it).
+    force_wide: usize = 0,
+    /// MOTE_WIDE_TWIN (bench): the row family's logits rows of the last wide round's read-out rows (`wideTwin`).
+    wide_twin_rows: []f32 = &.{},
     /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
     /// taken greedily.
     sampler: ?*sample.Sampler = null,
@@ -114,8 +143,11 @@ pub const Slot = struct {
             self.reply_mark = at;
             return false;
         }
+        self.dropPending(md);
         self.drafted = 0;
         self.row = 0;
+        self.first_row = 0;
+        self.chunked = false;
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `tail`
         // before that unless it is a chunk forward, which keeps the state at its last block boundary up to there
         // (none: no mark, the forward's start being that close). A chunk forward to the end with no tail's mark in
@@ -144,10 +176,26 @@ pub const Slot = struct {
     pub fn next(self: *Slot, md: anytype, token: u32) !void {
         const st = &self.st;
         if (comptime @TypeOf(md) == *model.Model) {
-            if (st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
+            // Not while the state stands behind the tokens: a mark is the state after them.
+            if (self.wide_from == null and st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
         }
-        if (self.row < self.drafted) {
+        if (self.row < self.drafted and self.chunked) {
             const came = stands(self.drafts[self.row], token);
+            self.wideVerified(came);
+            if (came) {
+                self.row += 1;
+                self.came += 1;
+                try st.ids.append(md.gpa, token);
+                // Every draft came: the wide forward's own state, after its last row, is the slot's.
+                if (self.row == self.drafted) self.wide_from = null;
+                return;
+            }
+        } else if (self.row < self.drafted) {
+            const came = stands(self.drafts[self.row], token);
+            if (self.copying) {
+                const wide_rate = &self.wide_comes[self.bucket];
+                wide_rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - wide_rate.*) / 32;
+            }
             if (md.draft_log and !self.copying) {
                 std.debug.print("draftlog {d} {d:.4} {d:.4} {d}\n", .{ self.row + 1, self.chance[self.row], self.top_chance[self.row], @intFromBool(came) });
             }
@@ -182,15 +230,25 @@ pub const Slot = struct {
                 return st.ids.append(md.gpa, token);
             }
         }
+        // The tokens a wide round left behind the state it saved: none, and its state is the slot's again; else they
+        // run again ahead of this one.
+        var again: usize = 0;
+        if (self.wide_from) |from| {
+            again = st.ids.items.len - from;
+            if (again == 0) self.dropPending(md);
+        }
         var ids: [model.slots]u32 = undefined;
         ids[0] = token;
         // The drafts come from the MTP head, or from the text where it repeats (an edit, a quote, a list): from
         // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
-        var copy: [model.slots - 1]u32 = undefined;
-        const match = copied(st.ids.items, token, &copy, if (md.copy_rows) md.copy_window else copy_window);
+        var copy: [model.max_wide - 1]u32 = undefined;
+        const most_copied = if (md.wide != 0) md.wide - 1 else model.slots - 1;
+        const match = copied(st.ids.items, token, copy[0..most_copied], if (md.copy_rows) md.copy_window else copy_window);
         const found = match.n;
         self.bucket = match.bucket;
         const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, md.ctx - st.ids.items.len);
+        if (again != 0) return self.runAgain(md, token, again, copy[0..found], match.run, room);
+        if (self.wideOut(md, found, 0)) |out| return self.wideRound(md, token, 0, copy[0 .. out - 1], match.run);
         const no_copy = !md.copy_drafts;
         var n: usize = 1;
         self.runs += 1;
@@ -299,6 +357,279 @@ pub const Slot = struct {
         self.drafted = n - 1;
         self.made += n - 1;
         self.row = 0;
+        self.first_row = 0;
+        self.chunked = false;
+    }
+
+    /// The row of the last forward's logits the next token is sampled from.
+    pub fn logitRow(self: *const Slot) usize {
+        return self.first_row + self.row;
+    }
+
+    /// The readout rows of a wide round (`token` and its drafts) over the `found` drafts the text has, behind
+    /// `again` tokens run again: the count that makes the most tokens a millisecond by the copy's chance of going
+    /// on (`wide_comes`) and the wide forwards' times (`wideMs`), if that beats the narrow rounds' (`narrowRate`);
+    /// null if none does, or the forward would be too short for the chunk family (`model.max_rows` rows at most).
+    /// Whether the round is wide and how wide hangs on what is known before its tokens are sampled: the drafts
+    /// copied are each verified whatever they are, so the sampling stays exact.
+    fn wideOut(self: *const Slot, md: anytype, found: usize, again: usize) ?usize {
+        if (md.wide == 0 or !md.copy_drafts) return null;
+        const most = @min(found + 1, md.wide, md.ctx - self.st.ids.items.len);
+        if (again + most <= model.max_rows) return null;
+        if (self.force_wide != 0) {
+            const out = @min(most, self.force_wide);
+            return if (again + out > model.max_rows) out else null;
+        }
+        const a = self.wide_comes[self.bucket];
+        var best: ?usize = null;
+        var best_rate = self.narrowRate(md, found);
+        var tokens: f32 = 0;
+        var chance: f32 = 1;
+        for (1..most + 1) |out| {
+            tokens += chance;
+            chance *= a;
+            if (again + out <= model.max_rows) continue;
+            const rate = tokens / self.wideMs(again + out, out);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = out;
+            }
+        }
+        return best;
+    }
+
+    /// Tokens a millisecond of the narrow rounds, as the slot's own plans make them: the head's drafts or the copy's.
+    fn narrowRate(self: *const Slot, md: anytype, found: usize) f32 {
+        const limit = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots);
+        const by_copy = self.fastest(&self.copy_comes[self.bucket], 0, @min(limit, 1 + found));
+        const by_head = if (md.hp.mtp) self.fastest(&self.comes, self.draftMs(), limit) else Plan{ .n = 1, .rate = 1 };
+        return @max(by_copy.rate, by_head.rate) / self.forwardMs(1);
+    }
+
+    /// A wide forward of `rows` rows, `out` of them read out, in ms: through the two kinds timed, from the one timed
+    /// at the prior's part a row, or the prior.
+    fn wideMs(self: *const Slot, rows: usize, out: usize) f32 {
+        const r: f32 = @floatFromInt(rows);
+        const o: f32 = @floatFromInt(out);
+        const prior = wide_prior_ms + wide_row_ms * r + wide_out_ms * o;
+        const lo = self.wide_ms[0] != 0;
+        const hi = self.wide_ms[1] != 0;
+        if (lo and hi and self.wide_rows[1] > self.wide_rows[0] + 8) {
+            const slope = (self.wide_ms[1] - self.wide_ms[0]) / (self.wide_rows[1] - self.wide_rows[0]);
+            return @max(1, self.wide_ms[0] + @max(slope, 0) * (r - self.wide_rows[0]));
+        }
+        const k: usize = if (hi) 1 else if (lo) 0 else return prior;
+        return @max(1, self.wide_ms[k] + (wide_row_ms + wide_out_ms) * (r - self.wide_rows[k]));
+    }
+
+    /// A wide copy round: the `again` tokens behind the saved state (from it), `token` and `drafts` (copied from the
+    /// text, a repeat `run` tokens long behind them) in one forward of the chunk family, the last `1 + drafts.len`
+    /// rows read out; the state after `token` saved. No drafts: the tokens run again and `token` only, the state
+    /// after them the slot's (what ends a stretch of wide rounds behind a long run of tokens that came).
+    fn wideRound(self: *Slot, md: anytype, token: u32, again: usize, drafts: []const u32, run: usize) !void {
+        const st = &self.st;
+        const base = st.ids.items.len - again;
+        var ids: [2 * model.max_wide]u32 = undefined;
+        @memcpy(ids[0..again], st.ids.items[base..]);
+        ids[again] = token;
+        @memcpy(ids[again + 1 ..][0..drafts.len], drafts);
+        const n = again + 1 + drafts.len;
+        const out = 1 + drafts.len;
+        if (again != 0) self.loadPending(md);
+        const twin = if (comptime @TypeOf(md) == *model.Model) model.bench and md.wide_twin and drafts.len > 0 else false;
+        if (twin) try self.wideTwin(md, ids[0..n], out);
+        const t0 = @TypeOf(md.*).nowMs();
+        try md.forwardWide(st, ids[0..n], if (drafts.len > 0) again + 1 else 0, out);
+        const took: f32 = @floatCast(@TypeOf(md.*).nowMs() - t0);
+        const k: usize = @intFromBool(n > wide_split);
+        average(&self.wide_ms[k], took);
+        average(&self.wide_rows[k], @floatFromInt(n));
+        if (twin) self.wideCompare(md, base + again, out);
+        st.ids.shrinkRetainingCapacity(base + again + 1);
+        if (drafts.len > 0) {
+            try md.saveWide(&self.wide_save);
+            self.wide_from = base + again + 1;
+        } else {
+            self.wide_from = null;
+            if (model.clock.on) {
+                model.clock.wide_exits += 1;
+                model.clock.wide_exit_rows += n;
+                model.clock.wide_exit_ns += @intFromFloat(took * 1e6);
+            }
+        }
+        @memcpy(self.drafts[0..drafts.len], drafts);
+        var go = run;
+        for (drafts, 0..) |d, i| {
+            self.proposals[i] = .one(d);
+            go = if (go != 0) go + 1 else 0;
+            self.repeats[i] = go;
+        }
+        self.runs += 1;
+        self.drafted = drafts.len;
+        self.made += drafts.len;
+        self.row = 0;
+        self.first_row = 0;
+        self.chunked = drafts.len > 0;
+        self.copying = drafts.len > 0;
+        self.shadow_n = 0;
+        self.shadow_live = false;
+        self.wide_out = out;
+    }
+
+    /// The next forward behind a wide round whose drafts did not all come: `again` of them came, run again ahead of
+    /// `token` from the saved state. In a wide round if the copy (`copy`, a repeat `run` tokens long) pays; else in the
+    /// row family where they fit (`room` rows with `token`'s: the forwards before it run the first of them), with the
+    /// copy's drafts if those pay (not the head's: it reads the streams of the token before, which the saved state
+    /// does not hold); else in a chunk forward of them and `token` alone.
+    fn runAgain(self: *Slot, md: anytype, token: u32, again: usize, copy: []const u32, run: usize, room: usize) !void {
+        const st = &self.st;
+        if (self.wideOut(md, copy.len, again)) |out| return self.wideRound(md, token, again, copy[0 .. out - 1], run);
+        if (again + 1 > room and again + 1 > model.max_rows) return self.wideRound(md, token, again, &.{}, run);
+        const base = st.ids.items.len - again;
+        var ids: [2 * model.max_wide]u32 = undefined;
+        @memcpy(ids[0..again], st.ids.items[base..]);
+        self.loadPending(md);
+        // The first tokens alone while the rest, `token` and a draft would not fit.
+        var at: usize = 0;
+        while (again - at + 1 > room) {
+            const k = @min(room, again - at);
+            try md.forward(st, ids[at..][0..k], 0, false);
+            at += k;
+        }
+        const ahead = again - at;
+        ids[again] = token;
+        const by_copy = if (!md.copy_drafts) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(room - ahead, 1 + copy.len));
+        const d = by_copy.n - 1;
+        @memcpy(ids[again + 1 ..][0..d], copy[0..d]);
+        try md.forward(st, ids[at .. again + 1 + d], 0, true);
+        st.ids.shrinkRetainingCapacity(base + again + 1);
+        st.cur = @intCast(ahead);
+        if (model.clock.on) {
+            model.clock.wide_settles += 1;
+            model.clock.wide_settle_rows += again;
+        }
+        @memcpy(self.drafts[0..d], copy[0..d]);
+        var go = run;
+        for (copy[0..d], 0..) |c, i| {
+            self.proposals[i] = .one(c);
+            go = if (go != 0) go + 1 else 0;
+            self.repeats[i] = go;
+        }
+        self.runs += 1;
+        self.drafted = d;
+        self.made += d;
+        self.row = 0;
+        self.first_row = ahead;
+        self.chunked = false;
+        self.copying = d > 0;
+        self.shadow_n = 0;
+        self.shadow_live = false;
+    }
+
+    /// A wide round's draft at `row`, verified: the copy's chance of going on, and MOTE_TIMING's counts.
+    fn wideVerified(self: *Slot, came: bool) void {
+        const rate = &self.wide_comes[self.bucket];
+        rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 32;
+        if (!model.clock.on) return;
+        const w = &model.clock.wide[model.WideStats.bucket(self.wide_out)];
+        if (came) {
+            w.stood += 1;
+        } else {
+            w.breaks += 1;
+            w.lost += self.drafted - self.row - 1;
+            w.again += self.row;
+        }
+    }
+
+    /// Back on the state a wide round saved, to run the tokens past it again: the slot holds them still.
+    fn loadPending(self: *Slot, md: anytype) void {
+        const from = self.wide_from.?;
+        md.loadWide(&self.st, self.wide_save.?);
+        self.st.ids.shrinkRetainingCapacity(from);
+        self.wide_from = null;
+    }
+
+    /// Back on the state a wide round saved, the tokens past it let go: what the slot holds is then what its state
+    /// has seen, for a request to resume from (or a forward to follow, if none are past it).
+    fn dropPending(self: *Slot, md: anytype) void {
+        const from = self.wide_from orelse return;
+        const st = &self.st;
+        // Other tokens may follow: `seen` reads the conversation again.
+        if (st.far_upto > from) st.far_upto = std.math.maxInt(usize);
+        self.loadPending(md);
+        self.drafted = 0;
+        self.row = 0;
+        self.first_row = 0;
+        self.chunked = false;
+    }
+
+    /// MOTE_WIDE_TWIN (bench): runs `ids` (a wide round's, from the state it starts from) on the row family, in
+    /// forwards of up to 5 rows (the narrow rounds' widest in the speed profile), keeps the logits of its last `out`
+    /// rows, and puts the state back as it was. The wide forward that follows overwrites the keys, values and head
+    /// history these wrote.
+    fn wideTwin(self: *Slot, md: *model.Model, ids: []const u32, out: usize) !void {
+        const st = &self.st;
+        const vocab = md.hp.vocab;
+        if (self.twin_save == null) self.twin_save = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+        if (self.wide_twin_rows.len == 0) self.wide_twin_rows = try gpa.alloc(f32, model.max_wide * vocab);
+        const pos = st.ids.items.len;
+        const cur = st.cur;
+        md.copyRecurrent(self.twin_save.?, st.recurrent(md, cur));
+        const piece = @min(5, md.slots);
+        const first = ids.len - out;
+        var at: usize = 0;
+        while (at < ids.len) {
+            const n = @min(piece, ids.len - at);
+            try md.forward(st, ids[at..][0..n], 0, true);
+            for (0..n) |m| if (at + m >= first) @memcpy(self.wide_twin_rows[(at + m - first) * vocab ..][0..vocab], md.logitsRow(m));
+            at += n;
+        }
+        st.ids.shrinkRetainingCapacity(pos);
+        md.copyRecurrent(st.recurrent(md, cur), self.twin_save.?);
+        st.cur = cur;
+    }
+
+    /// MOTE_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
+    /// row: `widetwin <position of its token> <row> <best ids the same 0/1> <largest |logit difference| among either
+    /// path's best 64> <KL(row family || wide) over the whole vocabulary, nats> <best id, row family> <best id, wide>
+    /// <the row family's gap between its best two logits>`.
+    fn wideCompare(self: *Slot, md: *model.Model, pos: usize, out: usize) void {
+        const vocab = md.hp.vocab;
+        for (0..out) |m| {
+            const one = self.wide_twin_rows[m * vocab ..][0..vocab];
+            const wide = md.logitsRow(m);
+            var cands: [sample.max_cands]model.Cand = undefined;
+            const lse_wide = md.top(m, &cands);
+            var mine: [sample.max_cands]model.Cand = undefined;
+            const gap = topOf(one, &mine);
+            var worst: f32 = 0;
+            for (cands) |c| worst = @max(worst, @abs(one[c.id] - wide[c.id]));
+            for (mine) |c| worst = @max(worst, @abs(one[c.id] - wide[c.id]));
+            var big: f64 = -std.math.inf(f64);
+            for (one) |v| big = @max(big, v);
+            var total: f64 = 0;
+            for (one) |v| total += @exp(@as(f64, v) - big);
+            const lse_one = big + @log(total);
+            var kl: f64 = 0;
+            for (one, wide) |a, b| {
+                const la = @as(f64, a) - lse_one;
+                kl += @exp(la) * (la - (@as(f64, b) - lse_wide));
+            }
+            std.debug.print("widetwin {d} {d} {d} {e} {e} {d} {d} {d:.5}\n", .{ pos + m, m, @intFromBool(mine[0].id == cands[0].id), worst, kl, mine[0].id, cands[0].id, gap });
+        }
+    }
+
+    /// The best `out.len` of `row`, best first (the lower id on a tie); the gap between the best two.
+    fn topOf(row: []const f32, out: []model.Cand) f32 {
+        var n: usize = 0;
+        for (row, 0..) |v, i| {
+            if (n == out.len and v <= out[n - 1].logit) continue;
+            var k = if (n < out.len) n else n - 1;
+            while (k > 0 and out[k - 1].logit < v) : (k -= 1) out[k] = out[k - 1];
+            out[k] = .{ .id = @intCast(i), .logit = v };
+            if (n < out.len) n += 1;
+        }
+        return out[0].logit - out[1].logit;
     }
 
     const Plan = struct { n: usize, rate: f32 };
@@ -568,6 +899,7 @@ pub const Slot = struct {
 
     /// Cuts the slot back to its last state at or before `keep` tokens, unless it holds no more than that.
     fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
+        self.dropPending(md);
         while (self.marks.items.len > 0 and self.marks.getLast().pos > keep) {
             const m = self.marks.pop().?;
             m.state.gdn.deinit();
@@ -763,6 +1095,37 @@ const RH = struct {
         return ids[ids.len - @min(ids.len, last_n) ..];
     }
 
+    /// The copy toy's target (`Fake.toy`): after `cur`, the next token of a cycle of V is likely, but at the places
+    /// `edited` names the one after it is likelier (greedy: it is picked), as an edit of a quoted text. `at` is the
+    /// place of the token to come. Nothing else matters: no penalties.
+    fn copyTarget(cur: u32, at: usize) [V]model.Cand {
+        var out: [V]model.Cand = undefined;
+        for (&out, 0..) |*c, i| c.* = .{ .id = @intCast(i), .logit = 0 };
+        out[(cur + 1) % V].logit = 2.2;
+        if (edited(at)) out[(cur + 2) % V].logit = 2.6;
+        std.mem.sort(model.Cand, &out, {}, better);
+        return out;
+    }
+
+    /// About 7 places in 100, at gaps of every length (a mixed hash: a linear one leaves few gap lengths).
+    fn edited(at: usize) bool {
+        var x: u64 = at *% 0x9e3779b97f4a7c15;
+        x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+        x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+        return (x ^ (x >> 31)) % 1000 < 70;
+    }
+
+    /// The state the fake keeps for the tokens it has taken: a hash of them.
+    fn mix(h: u64, id: u32) u64 {
+        return (h ^ id) *% 0x100000001b3;
+    }
+
+    fn hashOf(ids: []const u32) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (ids) |id| h = mix(h, id);
+        return h;
+    }
+
     const Fake = struct {
         pub const Dev = struct {
             pub fn dynamicCaching(_: Dev) bool {
@@ -786,7 +1149,21 @@ const RH = struct {
         speculative: bool = true,
         draft_log: bool = false,
         gpa: std.mem.Allocator = std.heap.page_allocator,
-        rows: [model.slots][2]u32 = undefined,
+        /// Row m of the last forward's logits: the token before and the token (`rows`), and the token's place.
+        rows: [2 * model.max_wide][2]u32 = undefined,
+        row_at: [2 * model.max_wide]usize = undefined,
+        /// The target: `RH.target`'s, or the copy toy's (`copyTarget`).
+        toy: enum { review, copy } = .review,
+        /// `Model.wide`, and the wide forwards run and their rows.
+        wide: usize = 0,
+        wide_forwards: usize = 0,
+        wide_rows: usize = 0,
+        narrow_forwards: usize = 0,
+        /// The recurrent state, as the tokens it has taken (`hashOf`): in each slot, the one kept for a forward's
+        /// `keep` row, and the one `saveWide` saved. A forward must start from the state of the tokens the slot holds.
+        hashes: [model.slots]u64 = @splat(0),
+        kept: ?u64 = null,
+        saved: ?u64 = null,
         short: usize = 4,
         /// The head's candidates are the target's own logits before the penalties (`target` over no window).
         same_head: bool = false,
@@ -801,13 +1178,65 @@ const RH = struct {
         pub fn forcedRows(self: *Fake) usize {
             return self.forced;
         }
+        /// The slot's tokens, as the state they put the fake in: what a request starts from.
+        pub fn begin(self: *Fake, slot: *Slot) void {
+            self.hashes[0] = hashOf(slot.st.ids.items);
+            slot.st.cur = 0;
+            slot.wide_from = null;
+            slot.chunked = false;
+            slot.first_row = 0;
+            self.row_at[0] = slot.st.ids.items.len - 1;
+        }
+        /// The row family: every row's logits, the state after row m in slot m.
         pub fn forward(self: *Fake, st: *model.State, ids: []const u32, keep: usize, logits: bool) !void {
             _ = keep;
             _ = logits;
-            for (ids, 0..) |id, m| self.rows[m] = .{ if (m == 0) st.ids.items[st.ids.items.len - 1] else ids[m - 1], id };
+            if (ids.len > self.slots) return error.TooManyRows;
+            if (st.ids.items.len + ids.len > self.ctx) return error.ContextFull;
+            if (self.hashes[st.cur] != hashOf(st.ids.items)) return error.StateNotTheTokens;
+            var h = self.hashes[st.cur];
+            for (ids, 0..) |id, m| {
+                self.rows[m] = .{ if (m == 0) st.ids.items[st.ids.items.len - 1] else ids[m - 1], id };
+                self.row_at[m] = st.ids.items.len + m;
+                h = mix(h, id);
+                self.hashes[m] = h;
+            }
             try st.ids.appendSlice(self.gpa, ids);
             st.cur = @intCast(ids.len - 1);
+            self.narrow_forwards += 1;
             now += 11.3 * row_ratio[ids.len - 1];
+        }
+        /// The chunk family's wide round: the last `out` rows' logits, the state after every row in slot 0 and the
+        /// one after row `keep - 1` kept.
+        pub fn forwardWide(self: *Fake, st: *model.State, ids: []const u32, keep: usize, out: usize) !void {
+            if (ids.len <= model.max_rows or out == 0 or out > ids.len or out > self.wide or keep >= ids.len) return error.BadWide;
+            if (st.ids.items.len + ids.len > self.ctx) return error.ContextFull;
+            if (self.hashes[st.cur] != hashOf(st.ids.items)) return error.StateNotTheTokens;
+            var h = self.hashes[st.cur];
+            self.kept = null;
+            const first = ids.len - out;
+            for (ids, 0..) |id, m| {
+                h = mix(h, id);
+                if (keep != 0 and m + 1 == keep) self.kept = h;
+                if (m < first) continue;
+                self.rows[m - first] = .{ if (m == 0) st.ids.items[st.ids.items.len - 1] else ids[m - 1], id };
+                self.row_at[m - first] = st.ids.items.len + m;
+            }
+            self.hashes[0] = h;
+            try st.ids.appendSlice(self.gpa, ids);
+            st.cur = 0;
+            self.wide_forwards += 1;
+            self.wide_rows += ids.len;
+            now += wide_prior_ms + wide_row_ms * @as(f64, @floatFromInt(ids.len));
+        }
+        pub fn saveWide(self: *Fake, to: *?model.Recurrent) !void {
+            self.saved = self.kept orelse return error.NothingKept;
+            to.* = .{ .gdn = undefined, .hist = undefined };
+        }
+        pub fn loadWide(self: *Fake, st: *model.State, from: model.Recurrent) void {
+            _ = from;
+            self.hashes[0] = self.saved.?;
+            st.cur = 0;
         }
         pub fn draftCands(self: *Fake, st: *const model.State, token: u32, ahead: usize, out: []model.Cand) !usize {
             now += 1.25;
@@ -834,9 +1263,13 @@ const RH = struct {
         const row = slot.row;
         const ids = slot.st.ids.items;
         // The row read must follow the tokens the slot holds.
-        try std.testing.expectEqual(ids[ids.len - 1], fm.rows[row][1]);
-        try std.testing.expectEqual(ids[ids.len - 2], fm.rows[row][0]);
-        const cands = target(fm.rows[row][0], fm.rows[row][1], window(ids));
+        try std.testing.expectEqual(ids[ids.len - 1], fm.rows[slot.logitRow()][1]);
+        try std.testing.expectEqual(ids[ids.len - 2], fm.rows[slot.logitRow()][0]);
+        try std.testing.expectEqual(ids.len - 1, fm.row_at[slot.logitRow()]);
+        const cands = switch (fm.toy) {
+            .review => target(fm.rows[slot.logitRow()][0], fm.rows[slot.logitRow()][1], window(ids)),
+            .copy => copyTarget(fm.rows[slot.logitRow()][1], ids.len),
+        };
         const pick = if (row < slot.drafted and fm.speculative) s.speculate(&cands, null, slot.drafts[row], &slot.proposals[row]) else s.pick(&cands, null);
         if (row < slot.drafted) {
             fm.verified += 1;
@@ -889,6 +1322,7 @@ const RH = struct {
             slot.drafted = 0;
             slot.row = 0;
             fm.rows[0] = .{ prompt[prompt.len - 2], prompt[prompt.len - 1] };
+            fm.begin(&slot);
             var last: ?u32 = null;
             var idx: usize = 0;
             for (0..L) |_| {
@@ -976,6 +1410,7 @@ test "the real slot loop at temperature 0 gives the greedy tokens" {
         slot.st.ids.clearRetainingCapacity();
         try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
         fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
         var ctx: std.ArrayList(u32) = .empty;
         try ctx.appendSlice(fm.gpa, &RH.prompt);
         var last: ?u32 = null;
@@ -1000,6 +1435,7 @@ test "set rows take the text's drafts where it repeats: the same tokens, fewer p
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
         try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
         fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
         var ctx: std.ArrayList(u32) = .empty;
         try ctx.appendSlice(fm.gpa, &RH.prompt);
         var last: ?u32 = null;
@@ -1017,6 +1453,281 @@ test "set rows take the text's drafts where it repeats: the same tokens, fewer p
     // The greedy text settles into a cycle: once it repeats, the text's drafts fill the rows and the head rests.
     try std.testing.expect(passes[1] * 2 < passes[0]);
     try std.testing.expect(came[1] >= came[0]);
+}
+
+/// Wide copy rounds over the copy toy (`RH.copyTarget`): a prompt of the toy's cycle with two of its edits, then a
+/// reply. `wide`: `Model.wide` (0: no wide rounds); `force`: `Slot.force_wide`.
+const WT = struct {
+    const prompt = blk: {
+        var p: [40]u32 = undefined;
+        var t: u32 = 0;
+        for (&p, 0..) |*x, i| {
+            x.* = t;
+            t = if (i == 12 or i == 27) (t + 2) % RH.V else (t + 1) % RH.V;
+        }
+        break :blk p;
+    };
+
+    fn fake(wide: usize, slots: usize) RH.Fake {
+        return .{ .slots = slots, .toy = .copy, .wide = wide, .copy_rows = true };
+    }
+
+    fn slot() Slot {
+        return .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    }
+
+    /// A request's start: the prompt run, its last row's logits the reply's first token's.
+    fn start(sl: *Slot, fm: *RH.Fake) !void {
+        sl.st.ids.clearRetainingCapacity();
+        try sl.st.ids.appendSlice(fm.gpa, &prompt);
+        sl.drafted = 0;
+        sl.row = 0;
+        fm.rows[0] = .{ prompt[prompt.len - 2], prompt[prompt.len - 1] };
+        fm.begin(sl);
+    }
+
+    /// The greedy reply of the toy, `len` tokens behind the prompt.
+    fn greedy(out: []u32) void {
+        var cur = prompt[prompt.len - 1];
+        for (out, 0..) |*t, i| {
+            t.* = RH.copyTarget(cur, prompt.len + i)[0].id;
+            cur = t.*;
+        }
+    }
+
+    /// The chance of each sequence of `L` tokens behind the prompt under `s`, as `RH.expected`.
+    const L = 5;
+    const cells = RH.V * RH.V * RH.V * RH.V * RH.V;
+    fn expected(s: *const sample.Sampler) [cells]f64 {
+        var out: [cells]f64 = undefined;
+        for (&out, 0..) |*e, idx| {
+            var seq: [L]u32 = undefined;
+            var x = idx;
+            for (0..L) |i| {
+                seq[L - 1 - i] = @intCast(x % RH.V);
+                x /= RH.V;
+            }
+            var prob: f64 = 1;
+            var cur = prompt[prompt.len - 1];
+            for (seq, 0..) |t, i| {
+                const c = RH.copyTarget(cur, prompt.len + i);
+                var p: [sample.max_cands]f32 = undefined;
+                const n = s.dist(&c, null, &p);
+                const w = for (c[0..n], p[0..n]) |cc, pp| {
+                    if (cc.id == t) break pp;
+                } else 0;
+                prob *= w;
+                cur = t;
+            }
+            e.* = prob;
+        }
+        return out;
+    }
+};
+
+test "wide copy rounds keep the sequences' distribution: breaks, the drafts that came run again, replies that end inside a round" {
+    const saved_clock = model.clock;
+    defer model.clock = saved_clock;
+    const Case = struct { name: []const u8, wide: usize, force: usize, slots: usize, temperature: f32, top_k: usize, top_p: f32 };
+    const cases = [_]Case{
+        .{ .name = "wide 16 slots 4 T1.0", .wide = 16, .force = 16, .slots = 4, .temperature = 1.0, .top_k = 0, .top_p = 1 },
+        .{ .name = "wide 12 slots 6 T0.8 top_p0.9", .wide = 12, .force = 12, .slots = 6, .temperature = 0.8, .top_k = 0, .top_p = 0.9 },
+        .{ .name = "wide 24 by the slot's own weighing, slots 6 T1.0 top_k3", .wide = 24, .force = 0, .slots = 6, .temperature = 1.0, .top_k = 3, .top_p = 1 },
+    };
+    const trials = 300_000;
+    for (cases, 0..) |c, ci| {
+        model.clock = .{ .on = true };
+        var fm = WT.fake(c.wide, c.slots);
+        var sl = WT.slot();
+        sl.force_wide = c.force;
+        // The slot's own weighing: a copy that comes as often as a long quote's, so that it goes wide.
+        if (c.force == 0) sl.wide_comes = @splat(0.995);
+        var s = sample.Sampler{ .temperature = c.temperature, .top_k = c.top_k, .top_p = c.top_p, .rng = .init(500 + ci) };
+        const want = WT.expected(&s);
+        var got: [WT.cells]f64 = @splat(0);
+        var ended_inside: usize = 0;
+        for (0..trials) |_| {
+            try WT.start(&sl, &fm);
+            var last: ?u32 = null;
+            var idx: usize = 0;
+            for (0..WT.L) |_| {
+                const t = try RH.step(&sl, &fm, &s, last);
+                idx = idx * RH.V + t;
+                last = t;
+            }
+            // The reply ends here, inside a round or not: the slot must stand on the state of what it holds once a
+            // request picks it up again (`rewind`).
+            if (sl.wide_from != null) ended_inside += 1;
+            sl.dropPending(&fm);
+            if (fm.hashes[sl.st.cur] != RH.hashOf(sl.st.ids.items)) return error.StateNotTheTokens;
+            got[idx] += 1;
+        }
+        var chi: f64 = 0;
+        var df: usize = 0;
+        var pool_e: f64 = 0;
+        var pool_g: f64 = 0;
+        for (want, got) |w, g| {
+            const e = w * @as(f64, @floatFromInt(trials));
+            if (w == 0) {
+                if (g != 0) return error.ImpossibleSequence;
+                continue;
+            }
+            if (e < 5) {
+                pool_e += e;
+                pool_g += g;
+                continue;
+            }
+            chi += (g - e) * (g - e) / e;
+            df += 1;
+        }
+        if (pool_e > 0) {
+            chi += (pool_g - pool_e) * (pool_g - pool_e) / pool_e;
+            df += 1;
+        }
+        df -= 1;
+        const d: f64 = @floatFromInt(df);
+        const a = 2.0 / (9.0 * d);
+        const crit = d * std.math.pow(f64, 1 - a + 3.09 * @sqrt(a), 3);
+        var w: model.WideStats = .{};
+        for (model.clock.wide) |b| {
+            w.stood += b.stood;
+            w.breaks += b.breaks;
+            w.again += b.again;
+        }
+        std.debug.print("wide [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; wide forwards {d} ({d:.1} rows each), narrow {d}; drafts stood {d}, breaks {d} ({d} drafts run again), row-family forwards that ran them {d}; replies ended inside a round {d}\n", .{
+            c.name, chi, df, crit, fm.wide_forwards, @as(f64, @floatFromInt(fm.wide_rows)) / @as(f64, @floatFromInt(@max(fm.wide_forwards, 1))), fm.narrow_forwards, w.stood, w.breaks, w.again, model.clock.wide_settles, ended_inside,
+        });
+        try std.testing.expect(chi <= crit);
+        try std.testing.expect(fm.wide_forwards > 0 and fm.wide_rows > fm.wide_forwards * (model.max_rows + 1));
+        // The slot's own weighing turns wide rounds off once the copy's chance falls to the toy's (it breaks often):
+        // the rounds it ran stay exact. The forced cases run every path: wide rounds from the slot's own state and
+        // behind drafts that came, breaks, replies ended inside a round, and the row family running the drafts that
+        // came.
+        if (c.force == 0) continue;
+        try std.testing.expect(fm.wide_forwards > trials / 2 and w.breaks > trials / 10 and w.again > trials / 10 and ended_inside > trials / 10);
+        try std.testing.expect(model.clock.wide_settles > trials / 50);
+    }
+}
+
+/// Greedy decoding of the copy toy over `len` tokens, checked token by token against `WT.greedy`. `breaks[r]`: a wide
+/// round's draft at row r did not come. `flip` (0: none): every `flip` tokens wide rounds are forced, or left to the
+/// slot's weighing, in turn.
+fn wideGreedy(fm: *RH.Fake, sl: *Slot, want: []const u32, breaks: []bool, flip: usize) !void {
+    var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+    try WT.start(sl, fm);
+    const force = sl.force_wide;
+    var last: ?u32 = null;
+    for (want, 0..) |w, i| {
+        if (flip != 0) sl.force_wide = if (i / flip % 2 == 0) force else 0;
+        const t = try RH.step(sl, fm, &s, last);
+        try std.testing.expectEqual(w, t);
+        if (sl.chunked and sl.row < sl.drafted and t != sl.drafts[sl.row]) breaks[sl.row] = true;
+        last = t;
+    }
+}
+
+test "wide copy rounds at temperature 0 give the greedy tokens, with a break at every row, each forward on its tokens' own state" {
+    const saved_clock = model.clock;
+    defer model.clock = saved_clock;
+    model.clock = .{ .on = true };
+    var want: [8000]u32 = undefined;
+    WT.greedy(&want);
+    var forwards: [3]usize = undefined;
+    for ([_]usize{ 0, 16, 16 }, [_]usize{ 0, 0, 7 }, &forwards) |wide, flip, *count| {
+        model.clock = .{ .on = true };
+        var fm = WT.fake(wide, 6);
+        var sl = WT.slot();
+        sl.force_wide = wide;
+        var breaks: [model.max_wide]bool = @splat(false);
+        try wideGreedy(&fm, &sl, &want, &breaks, flip);
+        count.* = fm.wide_forwards + fm.narrow_forwards;
+        std.debug.print("wide greedy, wide {d} flip {d}: forwards {d} (wide {d}, {d} rows each), drafts made {d} came {d}; chunk forwards that ended a stretch {d}, row-family forwards that ran drafts again {d}\n", .{
+            wide, flip, count.*, fm.wide_forwards, fm.wide_rows / @max(fm.wide_forwards, 1), sl.made, sl.came, model.clock.wide_exits, model.clock.wide_settles,
+        });
+        if (wide == 0) continue;
+        // Turned off behind drafts that came: a chunk forward of them and the token alone, or the row family's.
+        if (flip != 0) {
+            try std.testing.expect(model.clock.wide_exits > 0 and model.clock.wide_settles > 0);
+            continue;
+        }
+        // A break at every draft row of a 24-row round.
+        for (breaks[0 .. wide - 1], 0..) |b, r| if (!b) {
+            std.debug.print("no break at row {d}\n", .{r});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(model.clock.wide_settles > 0);
+    }
+    try std.testing.expect(forwards[1] * 2 < forwards[0]);
+}
+
+test "a reply that ends inside a wide round leaves the slot on the state of what it holds; a full context ends a round as it ends a narrow one" {
+    var want: [400]u32 = undefined;
+    WT.greedy(&want);
+    var inside: usize = 0;
+    var settled: usize = 0;
+    // Replies of every length up to 120 tokens: each ends inside a round, or where every draft of the last one came.
+    for (1..120) |len| {
+        var fm = WT.fake(16, 6);
+        var sl = WT.slot();
+        sl.force_wide = 16;
+        var breaks: [model.max_wide]bool = @splat(false);
+        try wideGreedy(&fm, &sl, want[0..len], &breaks, 0);
+        // `api.Run.next` has taken the last token: the slot has run what came before it.
+        if (sl.wide_from != null) inside += 1 else settled += 1;
+        if (sl.wide_from == null and !sl.chunked and fm.hashes[sl.st.cur] != RH.hashOf(sl.st.ids.items)) return error.StateNotTheTokens;
+        sl.dropPending(&fm);
+        if (fm.hashes[sl.st.cur] != RH.hashOf(sl.st.ids.items)) return error.StateNotTheTokens;
+        try std.testing.expectEqualSlices(u32, &WT.prompt, sl.st.ids.items[0..WT.prompt.len]);
+        try std.testing.expectEqualSlices(u32, want[0 .. sl.st.ids.items.len - WT.prompt.len], sl.st.ids.items[WT.prompt.len..]);
+    }
+    try std.testing.expect(inside > 20 and settled > 20);
+
+    // The context ends inside the rounds: the tokens up to it are the greedy ones, no forward runs past it.
+    for ([_]usize{ 0, 16 }) |wide| for (0..40) |extra| {
+        var fm = WT.fake(wide, 6);
+        fm.ctx = WT.prompt.len + 30 + extra;
+        var sl = WT.slot();
+        sl.force_wide = wide;
+        var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try WT.start(&sl, &fm);
+        var last: ?u32 = null;
+        var made: usize = 0;
+        while (true) {
+            // `api.Run.next`: the last token to the slot, then none once the context is full.
+            sl.sampler = &s;
+            if (last) |t| try sl.next(&fm, t);
+            if (sl.st.ids.items.len >= fm.ctx) break;
+            const t = try RH.step(&sl, &fm, &s, null);
+            try std.testing.expectEqual(want[made], t);
+            made += 1;
+            last = t;
+        }
+        try std.testing.expectEqual(fm.ctx - WT.prompt.len, made);
+    };
+}
+
+test "a wide round is weighed by the copy's chance and the forwards' times" {
+    var sl = WT.slot();
+    var fm = WT.fake(128, 6);
+    sl.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 24.5, 0 };
+    sl.bucket = 3;
+    // A long quote's copy, nearly every draft coming: wide, and wider than a chunk forward's least.
+    sl.wide_comes[3] = 0.995;
+    const out = sl.wideOut(&fm, 127, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(out >= 64);
+    // Few drafts to copy: no round of more rows than a narrow one takes.
+    try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 6, 0));
+    // A copy that breaks often: the narrow rounds make more tokens a millisecond.
+    sl.wide_comes[3] = 0.8;
+    try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
+    // Timed: through the two kinds, from the one timed, else the prior.
+    try std.testing.expectApproxEqAbs(@as(f32, wide_prior_ms + wide_row_ms * 40 + wide_out_ms * 30), sl.wideMs(40, 30), 1e-3);
+    sl.wide_ms = .{ 30, 0 };
+    sl.wide_rows = .{ 20, 0 };
+    try std.testing.expectApproxEqAbs(@as(f32, 30 + (wide_row_ms + wide_out_ms) * 10), sl.wideMs(30, 20), 1e-3);
+    sl.wide_ms = .{ 30, 50 };
+    sl.wide_rows = .{ 20, 100 };
+    try std.testing.expectApproxEqAbs(@as(f32, 40), sl.wideMs(60, 50), 1e-3);
 }
 
 /// A model with only what `Cache.forget` reaches: a Metal device and a tiny recurrent state (40 bytes of GDN state,
