@@ -116,11 +116,11 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
+| `OPENMX_SHARE` | unset | When set, each decode forward of 2 to 6 rows also counts, in each MoE layer, how many distinct experts its rows pick (a one-thread kernel, `kernels/moe_share.metal`). With `OPENMX_TIMING`, each request ends with a `timing share rows <m>` line for each row count: the layer-forwards, the mean distinct experts of `m` x 8 picks, `f` (the share of picks that go to an expert an earlier row of the same forward picked), and the histogram. The kernel adds GPU time to each forward it runs in; see the kernel tests for its cost. | exact (the count reads the picks; it writes only its own buffer) |
 | `OPENMX_STALLS` | 0 | With `OPENMX_TIMING`: a `stall` line for each forward that waits this many milliseconds or more past its GPU time. The line gives the kind of forward, its rows, the wait, the time before the GPU started it, and what the system paged in, swapped in and decompressed while it waited, with this process's major faults. 0: off. | no output effect |
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
 | `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
-| `OPENMX_SHARE` | unset | Counts on the GPU how many distinct experts the rows of a decode forward pick in each layer. | no output effect |
 
 ### Sampling
 
