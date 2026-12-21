@@ -1,8 +1,6 @@
 # Tuning variables
 
 This page lists every `OPENMX_*` environment variable that the engine reads in `src/`.
-MOTE_* names are still accepted: for each variable the engine reads `OPENMX_<name>` first, then the upstream
-name `MOTE_<name>`.
 Most of them are for measurement work. A normal user needs none of them: use `--profile` and the command-line
 options in the [README](../README.md) instead.
 
@@ -74,6 +72,7 @@ The product build does not read these variables.
 |---|---|---|---|
 | `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
 | `OPENMX_COPY_MAX` | 0 | With no set rows (the `exact` profile), the most rows of a decode forward whose drafts are copied from the text. The head's drafts keep `--draft-rows`. 0: `--draft-rows`. Not measured on a model yet. | exact |
+| `OPENMX_COPY_RESUME` | unset | When set, a copy goes on from its source for up to 8 tokens after the text stops repeating: past a token the text changed, or one it put in or left out. Copied drafts are verified as before. Not measured on a model yet. | exact |
 | `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. The rates of rows it does not run go back toward their prior, so the count climbs back when the drafts come again. Where the text repeats and copy rows are on, the set rows stay. `greedy`: only for requests whose drafts are not drawn (temperature 0); any other value: always. Measured on an M5 Pro with the bench build and `--profile fast`, before the `greedy` value and the climb back: at temperature 0 prose was faster with it and copy was not slower; at temperature 1.0 copy and mixed were slower. The `fast` profile does not set it. | exact |
 | `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed` or `stepwise`. The product build always uses `fixed`. | exact |
 | `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
@@ -109,12 +108,13 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 | Variable | Default | What it prints or does | Output |
 |---|---|---|---|
-| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance and whether it came. | no output effect |
+| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
+| `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
 | `OPENMX_SHARE` | unset | Counts on the GPU how many distinct experts the rows of a decode forward pick in each layer. | no output effect |
 
 ### Sampling

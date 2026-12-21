@@ -1,5 +1,5 @@
 // Lifted from mlx-serve (src/sdk/quant/gguf/metal/blocks/common.h); the emitters' template parameters are renamed
-// (ROWS, STRIDE, GROUPS) because Mote's kernels take K, N, M as preprocessor macros.
+// (ROWS, STRIDE, GROUPS) because the kernels take K, N, M as preprocessor macros.
 // One decoder per ggml block format: deq_<type>(block, u, o) decodes UNIT u of
 // a block and hands every group of 4 weights to the emitter: o.emit(i, v) is
 // weights [4i, 4i+4) of that unit. A unit is the smallest run of weights that

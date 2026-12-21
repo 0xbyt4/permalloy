@@ -94,6 +94,6 @@ test)
     ;;
 kernels)
     # shellcheck disable=SC2086
-    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast $FW
+    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O ReleaseFast $FW
     ;;
 esac

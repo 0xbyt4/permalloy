@@ -2,7 +2,6 @@
 /out/
 /.out/
 /zig-out/
-/mote
 /openmx
 # Zig caches
 .zig-cache/

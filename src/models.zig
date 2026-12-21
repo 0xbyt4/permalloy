@@ -91,10 +91,10 @@ const packs = [_]Pack{
     .{ .source = &gsq_rco, .name = "GSQ-RCO-IQ3_S", .shards = &.{ 16613949728, 21760487616 } },
 };
 
-/// Where packs are kept, under the home directory: openmx's own, the upstream engine's (Mote), mlx-serve's, Hugging Face's
+/// Where packs are kept, under the home directory: openmx's own, mlx-serve's, Hugging Face's
 /// cache, and LM Studio's.
 /// Not `~/Library`, `~/models`, or other volumes: opening those asks for permission.
-const places = [_][]const u8{ ".openmx/models", ".mote/models", ".mlx-serve/models", ".cache/huggingface/hub", ".lmstudio/models", ".cache/lm-studio/models" };
+const places = [_][]const u8{ ".openmx/models", ".mlx-serve/models", ".cache/huggingface/hub", ".lmstudio/models", ".cache/lm-studio/models" };
 /// Directories under a place a pack may lie: Hugging Face's cache has a file four down.
 const depth = 4;
 

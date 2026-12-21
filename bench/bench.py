@@ -148,29 +148,46 @@ CITIES = ["Avalon", "Brightwater", "Cobalt Bay", "Dunmore", "Eastfield", "Fairha
 GOODS = ["copper wire", "glass jars", "wool blankets", "lamp oil", "rope", "nails", "flour", "candles", "paper"]
 
 
-def long_document(records, seed):
-    """A shipping ledger of `records` invented entries, the same for the same seed, and one question about it."""
-    rng = random.Random(seed)
+def ledger(records, rng):
+    """A shipping ledger of `records` invented entries drawn from `rng`."""
     lines = ["Shipping ledger of the Northern Freight Company (an invented company)."]
     for n in range(1, records + 1):
         lines.append(
             f"Entry {n}: {rng.randint(2, 90)} crates of {rng.choice(GOODS)} left {rng.choice(CITIES)} for "
             f"{rng.choice(CITIES)} on day {rng.randint(1, 365)}, carried by wagon {rng.randint(100, 999)}."
         )
+    return "\n".join(lines)
+
+
+def long_document(records, seed):
+    """A shipping ledger of `records` invented entries, the same for the same seed, and one question about it."""
+    rng = random.Random(seed)
+    text = ledger(records, rng)
     target = rng.randint(1, records)
     question = f"\n\nIn the ledger above, which goods does entry {target} list, and how many crates? Answer in one sentence."
-    return "\n".join(lines) + question
+    return text + question
 
 
-def workloads(long_records, seed):
+def with_context(content, records, seed):
+    """`content` after a ledger of `records` entries that the task does not need: the same task at a longer context."""
+    if records == 0:
+        return content
+    return ledger(records, random.Random(seed)) + "\n\nThe ledger above is background only; ignore it.\n\n" + content
+
+
+def workloads(long_records, seed, context_records=0):
     """The workloads: name, messages, extra request fields, the token limit of the reply and, for some, whether the
-    model should think (`thinking`; `--thinking` overrides it)."""
+    model should think (`thinking`; `--thinking` overrides it). With `context_records`, prose, code, copy and mixed
+    put a ledger of that many entries before their task, so their replies are generated at a longer context."""
+    def ask(content):
+        return [{"role": "user", "content": with_context(content, context_records, seed)}]
+
     return [
-        {"name": "prose", "messages": [{"role": "user", "content": PROSE}], "extra": {}, "max_tokens": 512},
-        {"name": "code", "messages": [{"role": "user", "content": CODE}], "extra": {}, "max_tokens": 768},
+        {"name": "prose", "messages": ask(PROSE), "extra": {}, "max_tokens": 512},
+        {"name": "code", "messages": ask(CODE), "extra": {}, "max_tokens": 768},
         {
             "name": "copy",
-            "messages": [{"role": "user", "content": COPY}],
+            "messages": ask(COPY),
             "extra": {"tools": [WRITE_FILE_TOOL]},
             "max_tokens": 1536,
         },
@@ -190,7 +207,7 @@ def workloads(long_records, seed):
         },
         {
             "name": "mixed",
-            "messages": [{"role": "user", "content": MIXED}],
+            "messages": ask(MIXED),
             "extra": {"tools": [WRITE_FILE_TOOL]},
             "max_tokens": 3072,
             "thinking": True,
@@ -569,6 +586,13 @@ def parse_args(argv):
     )
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
     p.add_argument(
+        "--context-records",
+        type=int,
+        default=0,
+        help="ledger entries put before the prose, code, copy and mixed tasks, to measure at a longer context "
+        "(about 120 characters an entry; default %(default)s: none)",
+    )
+    p.add_argument(
         "--thinking",
         choices=["on", "off", "server"],
         default="server",
@@ -594,6 +618,8 @@ def parse_args(argv):
     args.thinking = {"on": True, "off": False, "server": None}[args.thinking]
     if args.runs < 1:
         p.error("--runs must be at least 1")
+    if args.context_records < 0:
+        p.error("--context-records must be 0 or more")
     if args.tag is None:
         args.tag = str(time.time_ns())
     return args
@@ -667,7 +693,7 @@ def main(argv=None):
             listed = endpoint.models()
             args.model = listed[0] if listed else None
         chosen = args.workloads.split(",")
-        all_workloads = {w["name"]: w for w in workloads(args.long_records, args.seed)}
+        all_workloads = {w["name"]: w for w in workloads(args.long_records, args.seed, args.context_records)}
         unknown = [n for n in chosen if n not in all_workloads]
         if unknown:
             log(f"error: unknown workloads: {', '.join(unknown)} (known: {', '.join(all_workloads)})")
@@ -715,6 +741,7 @@ def main(argv=None):
         "tag": args.tag,
         "runs": args.runs,
         "long_records": args.long_records,
+        "context_records": args.context_records,
         "client": {"python": platform.python_version(), "machine": platform.machine(), "system": platform.system()},
         "started": started,
         "workloads": results,

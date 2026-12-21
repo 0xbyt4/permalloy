@@ -61,7 +61,7 @@ out/openmx <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 
 ### If you give no model path
 
 Without a `.gguf` path the engine searches these directories under your home directory, down to four levels:
-`.openmx/models`, `.mote/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
+`.openmx/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
 It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
 
 If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
