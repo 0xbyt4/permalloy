@@ -297,3 +297,16 @@ To try the tool by hand, start the fake server in one terminal and run the tool 
 python3 -I bench/fake_server.py --port 8099
 python3 -I bench/bench.py --url http://127.0.0.1:8099 --runs 1
 ```
+
+## Where a forward's time goes by its rows
+
+`bench/profile_rows.py` reads a server log of the bench build run with `OPENMX_PROFILE=1`. It prints, for each
+kernel or weight, the milliseconds of a decode forward at each number of rows, and how much one more row adds.
+Give it a second log from the same build run with `OPENMX_TIMING=1` to scale the profile's milliseconds to the
+real GPU time of each forward. The profile alone runs each dispatch on its own and is 1.3 to 3 times slower.
+
+```sh
+python3 -I bench/profile_rows.py profile.log timing.log --rows 2-5
+```
+
+`--request N` keeps one request's tables. Its tests run without a server: `python3 -I bench/test_profile_rows.py`.
