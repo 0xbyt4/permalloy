@@ -25,10 +25,16 @@ const max_pixels = 1536 * 1536;
 /// 1536 of any of them. With both sides at most 16,384 their product and its four bytes a pixel stay far within a usize.
 pub const max_side = 16384;
 pub const max_decoded = 8192 * 8192;
+/// The most one side may be times the other (the processor's limit).
+pub const max_ratio = 200;
 
 extern "c" fn CFDataCreate(allocator: ?*anyopaque, bytes: [*]const u8, len: isize) ?*anyopaque;
 extern "c" fn CFRelease(object: ?*anyopaque) void;
 extern "c" fn CGImageSourceCreateWithData(data: ?*anyopaque, options: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGImageSourceGetType(source: ?*anyopaque) ?*anyopaque;
+extern "c" fn CFStringGetCString(string: ?*anyopaque, buf: [*]u8, len: isize, encoding: u32) bool;
+/// CFStringEncoding kCFStringEncodingUTF8.
+const cf_utf8 = 0x08000100;
 extern "c" fn CGImageSourceCreateImageAtIndex(source: ?*anyopaque, index: usize, options: ?*anyopaque) ?*anyopaque;
 extern "c" fn CGImageSourceCopyPropertiesAtIndex(source: ?*anyopaque, index: usize, options: ?*anyopaque) ?*anyopaque;
 extern "c" fn CFDictionaryGetValue(dict: ?*anyopaque, key: ?*const anyopaque) ?*anyopaque;
@@ -342,9 +348,26 @@ fn decode(bytes: []const u8) !Pixels {
     return .{ .px = px, .w = w, .h = h };
 }
 
-/// The first image of `source` (a `CGImageSource`), the caller's to release. The size its file declares in its
-/// header is checked first, before ImageIO makes an image of it or anything is allocated.
+/// The formats a picture may come in, as ImageIO names them: the common photo and screenshot formats. ImageIO reads
+/// many more (TGA, PNM, Radiance HDR, camera RAW and others); their decoders are refused before any of them reads a
+/// request's bytes past its type.
+const formats = [_][]const u8{ "public.png", "public.jpeg", "org.webmproject.webp", "com.compuserve.gif", "public.heic", "public.heif", "com.microsoft.bmp" };
+
+/// Refuses `source` (a `CGImageSource`) unless it holds one of `formats`: bytes of no format ImageIO knows are
+/// unreadable, those of another format unsupported.
+fn checkFormat(source: ?*anyopaque) !void {
+    var buf: [64]u8 = undefined;
+    const kind = CGImageSourceGetType(source) orelse return error.UnreadableImage;
+    if (!CFStringGetCString(kind, &buf, buf.len, cf_utf8)) return error.UnsupportedImageFormat;
+    const name = std.mem.sliceTo(&buf, 0);
+    for (formats) |f| if (std.mem.eql(u8, f, name)) return;
+    return error.UnsupportedImageFormat;
+}
+
+/// The first image of `source` (a `CGImageSource`), the caller's to release. Its format is checked first, then the
+/// size its file declares in its header, before ImageIO makes an image of it or anything is allocated.
 fn firstImage(source: ?*anyopaque) !?*anyopaque {
+    try checkFormat(source);
     const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
     defer CFRelease(props);
     try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
@@ -381,7 +404,7 @@ pub fn minRows(patch: usize) usize {
 /// The height and width an `h` x `w` image is resized to: multiples of `unit` near its own, scaled together to
 /// within the pixel bounds (the processor's `smart_resize`).
 fn fit(h: usize, w: usize, unit: usize) ![2]usize {
-    if (@max(h, w) > 200 * @min(h, w)) return error.UnreadableImage;
+    if (@max(h, w) > max_ratio * @min(h, w)) return error.ImageTooThin;
     const u: f64 = @floatFromInt(unit);
     const fh: f64 = @floatFromInt(h);
     const fw: f64 = @floatFromInt(w);
@@ -605,6 +628,37 @@ test "a picture is decoded only within the declared-size limits, and a small one
     try std.testing.expectError(error.ImageTooLarge, checkSize(1, max_side + 1));
     try std.testing.expectError(error.ImageTooLarge, checkSize(8193, 8192));
     try std.testing.expectError(error.UnreadableImage, checkSize(0, 5));
+}
+
+test "a picture's format is one of the common ones, checked before its header is read" {
+    // ImageIO reads all of these; only the BMP is let through. Each is a whole 2 x 2 picture (the Radiance one 1 x 1).
+    var bmp: [54 + 16]u8 = @splat(0);
+    bmp[0..2].* = "BM".*;
+    std.mem.writeInt(u32, bmp[2..6], bmp.len, .little);
+    std.mem.writeInt(u32, bmp[10..14], 54, .little);
+    std.mem.writeInt(u32, bmp[14..18], 40, .little);
+    std.mem.writeInt(i32, bmp[18..22], 2, .little);
+    std.mem.writeInt(i32, bmp[22..26], 2, .little);
+    std.mem.writeInt(u16, bmp[26..28], 1, .little);
+    std.mem.writeInt(u16, bmp[28..30], 24, .little);
+    bmp[54] = 200;
+    const shown = try decode(&bmp);
+    defer scratch.free(shown.px);
+    try std.testing.expectEqual(@as(usize, 2), shown.w);
+    var tga: [18 + 12]u8 = @splat(0x20);
+    tga[0..18].* = .{ 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 0 };
+    const pnm = "P6\n2 2\n255\n" ++ @as([12]u8, @splat(0x10));
+    const hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x80";
+    for ([_][]const u8{ &tga, pnm, hdr }) |bytes| try std.testing.expectError(error.UnsupportedImageFormat, decode(bytes));
+    // Bytes of no format at all, and none.
+    try std.testing.expectError(error.UnreadableImage, decode("not a picture"));
+    try std.testing.expectError(error.UnreadableImage, decode(""));
+}
+
+test "a picture whose long side is past max_ratio times its short one is refused" {
+    try std.testing.expectError(error.ImageTooThin, fit(1, max_ratio + 1, 32));
+    try std.testing.expectError(error.ImageTooThin, fit(10 * max_ratio + 1, 10, 32));
+    _ = try fit(1, max_ratio, 32);
 }
 
 test "every picture becomes at least minRows rows" {

@@ -13,7 +13,13 @@ Build commands and the Zig version are in [BUILD.md](BUILD.md).
 ```sh
 ./build.sh test      # unit tests: no kernel runs
 ./build.sh kernels   # kernel tests on the GPU
+./build.sh check     # both, the two builds, and the Python tests below
 ```
+
+`./build.sh check` runs `build`, `bench`, `test` and `kernels`, then `python3 -I -B` on every `bench/test_*.py`
+and `tests/test_*.py`. Every step runs, also after one fails. The last line names the failed steps, and the
+exit status is 1 if a step failed. It needs only `python3` beyond Zig. It takes a few minutes, most of them in
+the bench tests. It uses the GPU, so do not run it while you measure speed.
 
 ### `./build.sh test`
 
@@ -25,7 +31,7 @@ The script builds three test binaries:
 
 | Root | Tests that run |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers. `gguf.zig`: the model file reader refuses malformed tensor tables. `http.zig`: the Host, Origin and Content-Type checks, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `gguf.zig`: the model file reader refuses malformed tensor tables. `http.zig`: the Host, Origin and Content-Type checks, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
 | `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 
@@ -81,6 +87,7 @@ It uses the bench build (`./build.sh bench`, `out/openmx-bench`).
 |---|---|
 | `tests/quality.py logits out/openmx-bench <model.gguf> <ids file> [rows]` | The output head in q4_1 and the dense tiles, alone and together, against the exact model on the same tokens: how often the top token changes, how far its log-probability moves, and a lower bound of the KL divergence over the top 5. It loads the model four times, one after the other. |
 | `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `OPENMX_PQLOG=1` and `--profile fast` sampling at a temperature above 0. |
+| `tests/quality.py rules <server log>` | On the same log: the exact rule, lenient 0.5, lenient with a cap on the distance (`OPENMX_LENIENT_TV`) and lenient only for drafts that the row gives a chance of 0.1 to 0.3 or more. For each: the chance that a draft stands, the distance from the model's draw, and the tokens a forward would bring against lenient 0.5. |
 | `tests/quality.py widetwin <server log>` | Wide copy rounds against the row family: top-token changes and KL divergence per row. The log comes from the bench build run with `OPENMX_WIDE_TWIN=1`. |
 
 The ids file holds token ids separated by spaces, for example from the server's `POST /tokenize`.

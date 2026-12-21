@@ -120,12 +120,14 @@ curl -s http://127.0.0.1:8080/v1/models
 ```
 
 ```json
-{"object":"list","data":[{"id":"<model name>","object":"model","owned_by":"openmx"}]}
+{"object":"list","data":[{"id":"<model name>","object":"model","created":1766000000,"owned_by":"openmx"}]}
 ```
 
 - `id` is the `general.name` key of the GGUF file. If the file has no such key, `id` is the file name
   without the shard suffix and without `.gguf`.
 - `owned_by` is a fixed string in `src/api.zig`.
+- `created` is the time of the request in Unix seconds, as llama-server gives it. OpenAI's model object has
+  this field, and some clients expect it.
 
 ## POST /v1/chat/completions
 
@@ -428,9 +430,11 @@ An image part is one of:
 ```
 
 - The URL must be a `data:` URL with `;base64,`. The server does not fetch `http` or `https` URLs.
-- Any format that macOS ImageIO decodes is accepted (for example PNG and JPEG). The MIME type in the URL
-  is not checked.
+- The picture must be PNG, JPEG, WebP, GIF, HEIC (or HEIF) or BMP. The server reads the format from the
+  bytes. The MIME type in the URL is not checked. Of a GIF, only the first frame is used.
+- The base64 text must have no line breaks or spaces.
 - One picture may be 16384 pixels on a side and 67,108,864 pixels in total at most.
+- The long side of a picture may be at most 200 times its short side.
 - One request may hold 32 pictures at most.
 - `detail` is ignored.
 
@@ -447,7 +451,8 @@ For a large picture the body can be longer than the shell's argument limit. Then
 and send it with `-d @request.json`.
 
 The server keeps the encoded rows of the last 32 pictures. A picture that comes again (the same bytes)
-is not encoded again. A picture counts as many prompt tokens as it has rows. The fewest rows a picture can
+is not encoded again. The kept rows take up to about 19 MB a picture (2,304 rows of 2,048 floats), so up to
+about 600 MB for 32 large pictures. A picture counts as many prompt tokens as it has rows. The fewest rows a picture can
 have depends on the vision tower. The server refuses a prompt that cannot fit the context even with that
 fewest number.
 
@@ -458,6 +463,8 @@ Image errors (all `400`):
 | `images need the model's vision tower: start openmx with --mmproj` | No vision tower is loaded. |
 | ``an image must be a base64 `data:` URL of a picture ImageIO reads`` | Not a base64 `data:` URL, bad base64, or bytes ImageIO cannot decode. |
 | `a picture may be at most 16384 pixels on a side and 67108864 pixels in all` | The picture is too large. |
+| `a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP` | ImageIO knows the format, but the server does not take it (for example TIFF, TGA or camera RAW). |
+| `a picture's long side may be at most 200 times its short side` | The picture is too thin. |
 | `a request may hold at most 32 pictures` | More than 32 pictures. |
 | `two pictures of this request share an image id: send them in separate requests` | Two different pictures in one request have the same 31-bit id (about one chance in 2^31 per pair). |
 
@@ -600,3 +607,44 @@ client drops it. **Not confirmed**: no OpenAI client library was run against the
 - Audio and video input.
 - `/v1/completions` (the OpenAI text completion endpoint), `/v1/embeddings`, `/v1/responses`.
 - Listening on any address other than `127.0.0.1`.
+
+## What the server logs
+
+The server writes its log to stdout and stderr. It writes no log file.
+The log never contains the text of a prompt or of a reply, the content of an image, a request header, or the
+address of a client.
+
+### Product build (`out/openmx`)
+
+At startup, the server writes these lines:
+
+- `loading <pack>`: the name of the model file, without its folder.
+- When a vision tower beside the model does not fit the model: the path of that file and the error name.
+- When more than one file could be the one to load: the folder and the names of the files in it.
+- When the Metal kernels do not compile: the kernel folder, the kernel name and the compiler's message.
+- When the model file lacks a tensor or has a type the engine cannot read: the tensor name.
+- The profile and its settings, and the sizes of the repacked weights and of the scratch memory, in numbers.
+- `openmx: <model name> on http://127.0.0.1:<port>/v1 (...)`: the model name, the port, the context size and the
+  load time.
+
+Thus a startup line can contain a file path that you gave on the command line, or a folder that the engine
+searched. These lines come from the command line and the disk, never from a request.
+
+For each request, the server writes one line with numbers only:
+
+```
+request <n>: <prompt tokens> prompt tokens (<cached> cached) at <rate> tok/s, <generated> generated at <rate> tok/s, <a> of <b> drafts came (<c> of <d> that repeat the text)
+```
+
+For a request with an image, it also writes the image size, its token count and the time to read it.
+
+`OPENMX_TIMING` and `OPENMX_PROFILE` add more lines for each request ([TUNING.md](TUNING.md)).
+These lines contain numbers and the names of kernels and forwards only.
+
+### Bench build (`out/openmx-bench`)
+
+Some settings of the bench build write lines with token ids: `OPENMX_CANDLOG` (`cand` lines),
+`OPENMX_PQLOG` (`pq` and `pqd` lines), and `OPENMX_TWIN` (`twin` and `widetwin` lines). A token id maps to a
+piece of text through the model's vocabulary. So a log with these lines holds the reply, and in part the
+draft tokens, in a form that anyone with the model file can read back. Treat such a log as you treat the
+conversation itself. These settings are off unless you set them, and the product build does not read them.
