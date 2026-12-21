@@ -267,6 +267,15 @@ pub const Slot = struct {
         const forced = md.forcedRows();
         if (forced != 0 and md.hp.mtp) {
             n = @max(1, @min(forced, room));
+            // OPENMX_ROWS_ADAPT (bench): the set rows are the most a forward takes, not the count. The head's drafts
+            // fill as many rows as make the most tokens a millisecond by the slot's own rates and times (`fastest`):
+            // all of them while the drafts come, two or one while they do not. Every sixteenth run takes one row more,
+            // as the chance of a row not run is only known from trying. Every draft is still verified.
+            if (md.rows_adapt) {
+                const most = n;
+                n = self.fastest(&self.comes, self.draftMs(), most).n;
+                if (self.runs % 16 == 0 and n < most) n += 1;
+            }
             self.copying = false;
             if (md.copy_rows and !no_copy and found != 0) {
                 // The rows are set; whose drafts fill them is not. The text's are free where it repeats (no pass of
@@ -1116,6 +1125,7 @@ const RH = struct {
         draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
         chain: f32 = 0,
+        rows_adapt: bool = false,
         copy_rows: bool = false,
         copy_window: usize = copy_window,
         /// The rows every forward is set to (0: the policy's), and the passes of the head made.
@@ -1279,10 +1289,10 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: bool = false };
 
     fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
-        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head };
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
         // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
@@ -1351,6 +1361,8 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         // The bench build's other policies.
         .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
+        // Set rows as the most a forward takes (OPENMX_ROWS_ADAPT).
+        .{ .name = "rows 5 adapt T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .forced = 5, .rows_adapt = true },
     };
     const trials = 400_000;
     var failed = false;
@@ -1359,7 +1371,7 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         std.debug.print("review harness [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; drafts made {d} came {d}; tokens read at row 0..5: {any}\n", .{ cfg.name, r.chi, r.df, r.crit, r.made, r.stood, r.deep });
         if (r.chi > r.crit) failed = true;
         // The fixed policy runs exactly one draft a step (none with one row): a forward is always 2 rows here.
-        if (cfg.policy == .fixed) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
+        if (cfg.policy == .fixed and cfg.forced == 0) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
     }
     try std.testing.expect(!failed);
 }
@@ -1427,6 +1439,48 @@ test "set rows take the text's drafts where it repeats: the same tokens, fewer p
     // The greedy text settles into a cycle: once it repeats, the text's drafts fill the rows and the head rests.
     try std.testing.expect(passes[1] * 2 < passes[0]);
     try std.testing.expect(came[1] >= came[0]);
+}
+
+test "adapted rows give the same greedy tokens with fewer rows where the drafts do not come" {
+    // The toy's head often misses (`RH.head`): set at 5 rows, most of a forward's rows are lost there.
+    var rows: [2]usize = undefined;
+    var forwards: [2]usize = undefined;
+    var ms_a_token: [2]f64 = undefined;
+    var tokens: [2][600]u32 = undefined;
+    for ([_]bool{ false, true }, 0..) |adapt, k| {
+        var fm = RH.Fake{ .slots = model.slots, .forced = 5, .rows_adapt = adapt, .copy_drafts = false };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
+        var last: ?u32 = null;
+        const t0 = RH.Fake.now;
+        for (&tokens[k]) |*t| {
+            t.* = try RH.step(&slot, &fm, &s, last);
+            last = t.*;
+        }
+        ms_a_token[k] = (RH.Fake.now - t0) / 600;
+        forwards[k] = fm.narrow_forwards;
+        rows[k] = slot.made + slot.runs;
+        std.debug.print("rows 5, adapt {}: forwards {d}, rows {d}, drafts made {d} came {d}, {d:.2} fake ms a token\n", .{ adapt, fm.narrow_forwards, rows[k], slot.made, slot.came, ms_a_token[k] });
+    }
+    try std.testing.expectEqualSlices(u32, &tokens[0], &tokens[1]);
+    // Fewer rows a forward, and less time a token by the fake's costs.
+    try std.testing.expect(rows[1] * forwards[0] < rows[0] * forwards[1]);
+    try std.testing.expect(ms_a_token[1] < ms_a_token[0]);
+}
+
+test "adapted rows take all set rows while the drafts come, and two or one while they do not" {
+    // The plan the adapted rows take (`fastest` up to the set rows) by the forward times row_ratio gives on the
+    // prior and a pass of the head at its prior share.
+    var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    slot.comes = @splat(0.98);
+    try std.testing.expectEqual(@as(usize, 5), slot.fastest(&slot.comes, slot.draftMs(), 5).n);
+    slot.comes = @splat(0.4);
+    try std.testing.expect(slot.fastest(&slot.comes, slot.draftMs(), 5).n <= 2);
+    slot.comes = @splat(0.05);
+    try std.testing.expectEqual(@as(usize, 1), slot.fastest(&slot.comes, slot.draftMs(), 5).n);
 }
 
 /// Wide copy rounds over the copy toy (`RH.copyTarget`): a prompt of the toy's cycle with two of its edits, then a
