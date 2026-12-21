@@ -9,10 +9,17 @@ earlier request's tokens (its prompt and its reply, the reply as a client sends 
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
 the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
 there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
+
+It also offers llama-server's `/tokenize` and `/completion`, as openmx does. Its tokenizer gives each word an id,
+and with `parse_special` it splits control tokens (`<|...|>`, `<think>`, `<tool_call>` and their ends) off as
+words of their own. `/completion` reads ids, caches them as the chat path does, and streams one id a chunk: the
+thought's words, then `</think>`, then the reply's words, inside `<tool_call>` ... `</tool_call>` when the prompt
+has a tools block, then `<|im_end|>` as the stop token if it fits the limit. Its last chunk carries `timings`.
 """
 
 import argparse
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +44,19 @@ def prompt_tokens(messages):
     for m in messages:
         out += message_tokens(m)
     return out + ["<assistant>"]
+
+
+CONTROL = re.compile(r"(<\|[a-z_]+\|>|</?think>|</?tool_call>)")
+
+
+def tokenize(text, special, vocab):
+    """Ids of `text`, one a word, new words getting the next id. With `special`, control tokens are words of their own."""
+    parts = CONTROL.split(text) if special else [text]
+    out = []
+    for i, part in enumerate(parts):
+        for word in [part] if special and i % 2 else part.split():
+            out.append(vocab.setdefault(word, len(vocab)))
+    return out
 
 
 def shared(a, b):
@@ -73,8 +93,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
         self._json(404, {"error": {"message": "not found"}})
 
+    def tokenize(self, body):
+        with self.server.lock:
+            ids = tokenize(body.get("content", ""), body.get("parse_special", True), self.server.vocab)
+        self._json(200, {"tokens": ids})
+
+    def completion(self, body):
+        cfg = self.server.cfg
+        ids = body["prompt"]
+        with self.server.lock:
+            cached = min(len(ids) - 1, max((shared(ids, k) for k in self.server.ids_kept), default=0))
+            self.server.requests.append(body)
+            tools = self.server.vocab.get("<tools>") in ids
+
+            def vid(w):
+                return self.server.vocab.setdefault(w, len(self.server.vocab))
+
+            reply = [vid(f"r{i}") for i in range(cfg["reasoning_tokens"])] + [vid("</think>")]
+            made = [vid(f"w{i}") for i in range(cfg["reply_tokens"])]
+            reply += [vid("<tool_call>")] + made + [vid("</tool_call>")] if tools else made
+            stop = vid("<|im_end|>")
+        limit = int(body.get("n_predict", -1))
+        if limit < 0:
+            limit = len(reply) + 1
+        reply = reply[:limit]
+        ended = len(reply) < limit
+        if ended:
+            reply.append(stop)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        started = time.perf_counter()
+        time.sleep((len(ids) - cached) / cfg["prompt_tok_s"])
+        read = time.perf_counter()
+        for token in reply:
+            time.sleep(1 / cfg["generate_tok_s"])
+            self._event({"tokens": [token], "content": "", "stop": False})
+        with self.server.lock:
+            self.server.ids_kept.append(ids + reply)
+        done = time.perf_counter()
+        timings = {
+            "cache_n": cached,
+            "prompt_n": len(ids) - cached,
+            "prompt_ms": round((read - started) * 1000, 3),
+            "predicted_n": len(reply),
+            "predicted_ms": round((done - read) * 1000, 3),
+        }
+        if cfg.get("drafts"):
+            timings.update({"draft_n": len(reply), "draft_n_accepted": len(reply) // 2})
+        last = {"tokens": [], "content": "", "stop": True, "stop_type": "eos" if ended else "limit", "tokens_evaluated": len(ids), "timings": timings}
+        self._event(last)
+
     def do_POST(self):
         cfg = self.server.cfg
+        if self.path in ("/tokenize", "/completion"):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            return self.tokenize(body) if self.path == "/tokenize" else self.completion(body)
         if self.path != "/v1/chat/completions":
             return self._json(404, {"error": {"message": "not found"}})
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -171,6 +246,8 @@ def serve(
     }
     server.lock = threading.Lock()
     server.kept = []
+    server.ids_kept = []
+    server.vocab = {}
     server.requests = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server

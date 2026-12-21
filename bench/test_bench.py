@@ -359,5 +359,98 @@ class EdgeTest(unittest.TestCase):
         self.assertIn("error", err)
 
 
+
+ORACLE = HERE.parent / "tests" / "fixtures" / "oracle.json"
+
+
+class CompletionEndpointTest(unittest.TestCase):
+    """--endpoint completion: the prompt rendered here, tokenized by the server, sent as ids to /completion."""
+
+    def setUp(self):
+        self.server = fake.serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40, drafts=True)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_every_workload_runs_through_completion(self):
+        code, out, err = run(
+            ["--url", self.url, "--runs", "2", "--workloads", "prose,code,copy,long,mixed", "--long-records", "300", "--tag", "t", "--endpoint", "completion", "--temperature", "1.0", "--top-k", "20", "--samplers", "top_k,temperature"]
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["endpoint"], "completion")
+        sent = [b for b in self.server.requests if "prompt" in b]
+        # One warm-up, then two requests a run: every one went to /completion, none to the chat path.
+        self.assertEqual(len(sent), len(self.server.requests))
+        self.assertEqual(len(sent), 1 + 5 * 2 * 2)
+        self.assertTrue(all(b["stream"] and b["seed"] == 1 and b["temperature"] == 1.0 and b["top_k"] == 20 for b in sent))
+        self.assertEqual(sent[1]["samplers"], ["top_k", "temperature"])
+        self.assertEqual([b["n_predict"] for b in sent[1:5]], [1, 512, 1, 512])
+        vocab = self.server.vocab
+        for name, w in result["workloads"].items():
+            for r in w["runs"]:
+                # Only what comes before the tag is cached: the effort turn and "<|im_start|> system Request" (12
+                # fake tokens), with the tools block in it 99.
+                self.assertLessEqual(r["cached_tokens"], 99 if name in ("copy", "mixed") else 12, name)
+                # The thought's end, 40 words, and the stop token, which is not counted.
+                self.assertEqual(r["completion_tokens"], 41 + (2 if name in ("copy", "mixed") else 0), name)
+                self.assertIsNotNone(r["server_generate_tok_s"], name)
+                self.assertEqual(r["drafts"]["draft_n"], r["completion_tokens"] + 1, name)
+                if name != "long":
+                    self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
+                    self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
+        copy_run = result["workloads"]["copy"]["runs"][0]
+        self.assertEqual((copy_run["tool_calls"], copy_run["finish_reason"]), (1, "tool_calls"))
+        self.assertEqual(result["workloads"]["prose"]["runs"][0]["finish_reason"], "stop")
+        # The tools block is in the copy prompt, and the thought stays open in the mixed one.
+        copy_prompt = sent[1 + 2 * 2 * 2]["prompt"]  # after the warm-up, prose and code
+        self.assertIn(vocab["<tools>"], copy_prompt)
+        self.assertEqual(sent[-1]["prompt"][-1], vocab["<think>"])
+
+    def test_turns_send_the_ids_back_as_they_came(self):
+        code, out, err = run(["--url", self.url, "--runs", "1", "--workloads", "turns", "--warmup", "0", "--endpoint", "completion"])
+        self.assertEqual(code, 0, err)
+        r = json.loads(out)["workloads"]["turns"]["runs"][0]
+        first, second = self.server.requests
+        kept = self.server.ids_kept[0]
+        self.assertEqual(second["prompt"][: len(kept)], kept)
+        tail = second["prompt"][len(kept) :]
+        v = self.server.vocab
+        # Turn 1's reply ended on its stop token; after it come the tool's answer and the generation prompt.
+        # (The fake tokenizer gives whitespace no ids.)
+        self.assertEqual(kept[-1], v["<|im_end|>"])
+        words = [v[w] for w in bench.TOOL_RESULT.split()]
+        self.assertEqual(tail, [v["<|im_start|>"], v["tool"]] + words + [v["<|im_end|>"], v["<|im_start|>"], v["assistant"], v["<think>"]])
+        self.assertEqual(second["n_predict"], 1)
+        self.assertEqual(r["turn1_tool_calls"], 1)
+        self.assertEqual(r["reuse_share"], 1.0)
+        self.assertEqual(r["turn2_reread_tokens"], 0)
+
+    def test_drop_reasoning_needs_the_chat_endpoint(self):
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                bench.parse_args(["--endpoint", "completion", "--drop-reasoning"])
+
+    def test_the_rendered_control_tokens_follow_the_reference(self):
+        """The order of every control token in the reference encoder's ids (tests/fixtures/oracle.json) for each
+        text-only conversation. The data between them needs the real tokenizer: see bench/README.md."""
+        oracle = json.loads(ORACLE.read_text())
+        control = {248045: "<|im_start|>", 248046: "<|im_end|>", 248068: "<think>", 248069: "</think>", 248058: "<tool_call>", 248059: "</tool_call>"}
+        pattern = fake.CONTROL
+        checked = 0
+        for case in oracle["cases"]:
+            try:
+                segs = bench.render_segments(case["messages"], case["tools"] or [], case["effort"])
+            except ValueError:
+                continue  # pictures
+            mine = [m for text, special in segs if special for m in pattern.findall(text)]
+            reference = [control[i] for i in case["ids"] if i in control]
+            self.assertEqual(mine, reference, case["id"])
+            checked += 1
+        self.assertGreaterEqual(checked, 30)
+
+
 if __name__ == "__main__":
     unittest.main()

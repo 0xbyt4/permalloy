@@ -37,6 +37,7 @@ Useful options (run `--help` for all of them):
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
+| `--endpoint` | `chat` | `completion` sends token ids to `/completion` (see below). |
 | `--drop-reasoning` | off | In the `turns` workload, send turn 1's reply back without its `reasoning_content`, as some clients do. |
 | `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
@@ -181,6 +182,29 @@ Each run sends turn 1 in full, then turn 2 with a reply limit of 1 token. The ru
 The reply is sent back as the stream gave it: `content`, `reasoning_content` and `tool_calls`. With
 `--drop-reasoning` the thought is left out. A server does not run the last token of a reply (openmx does
 not), so that token is not in its cache: a perfect result shows a share just under 1.
+
+## The completion endpoint
+
+With `--endpoint completion` the tool does not use `/v1/chat/completions`. It does what an app that keeps token
+ids does:
+
+1. Render each request's messages in the Qwen4 chat protocol, as the engine's renderer (`src/chat.zig`) does.
+   Scaffolding is tokenized with control tokens recognized, message data without.
+2. Tokenize each segment with the server's `/tokenize`.
+3. Send the ids to `/completion`, streamed, with the same seed and sampling fields.
+
+The two endpoints can sample differently, so their rates can differ. The token counts come from the ids: the
+prompt is the ids sent, the reply is the ids received less the stop token. `cached_tokens` is the server's
+`cache_n`. `server_generate_tok_s` is `predicted_n / predicted_ms`, as on the chat endpoint. `output_chars` is
+`null`, because `/completion` streams ids without text. A tool call is a `<tool_call>` token in the reply.
+
+In the `turns` workload, turn 2 sends turn 1's prompt and reply ids back as they came. Only the end of the
+reply's turn, the tool's answer and the generation prompt are rendered anew. `--drop-reasoning` needs the chat
+endpoint.
+
+The renderer supports text content only. Its tests check the order of the control tokens against the
+reference encoder's ids in `tests/fixtures/oracle.json`. To check the full ids with a model, run both endpoints
+with the same `--tag` and compare the `prompt_tokens` of each workload: they must be equal.
 
 ## Compare two results
 
