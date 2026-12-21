@@ -188,7 +188,7 @@ pub const File = struct {
         var f = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
         errdefer f.deinit();
         const a = f.arena.allocator();
-        const first = try mapFile(a, path);
+        const first = mapFile(a, path) catch |e| return cannotOpen(e, path, "");
         try f.parse(first.map, 0);
         const count = std.math.cast(u32, f.getInt("split.count") orelse 1) orelse return error.BadSplit;
         const extra: usize = if (count <= 1 and ple != null) 1 else 0;
@@ -201,7 +201,7 @@ pub const File = struct {
         f.paths = paths[0..1];
         if (count <= 1) {
             if (ple) |ple_path| {
-                const m = try mapFile(a, ple_path);
+                const m = mapFile(a, ple_path) catch |e| return cannotOpen(e, ple_path, "");
                 maps[1] = m.map;
                 paths[1] = m.path;
                 f.maps = maps[0..2];
@@ -217,13 +217,14 @@ pub const File = struct {
         for (1..count) |i| {
             const last = i + 1 == count;
             const m = if (last and ple != null)
-                try mapFile(a, ple.?)
+                mapFile(a, ple.?) catch |e| return cannotOpen(e, ple.?, "")
             else blk: {
                 const shard_path = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ stem, i + 1, count });
                 break :blk mapFile(a, shard_path) catch |e| {
-                    if (e != error.FileNotFound or !last) return e;
-                    const shared = try findPle(a, path) orelse return e;
-                    break :blk try mapFile(a, shared);
+                    if (e != error.FileNotFound or !last) return cannotOpen(e, shard_path, "");
+                    const shared = try findPle(a, path) orelse
+                        return cannotOpen(e, shard_path, ", and no n-gram table (ngram/*.gguf) beside it or one directory up; name the table with --ple");
+                    break :blk mapFile(a, shared) catch |e2| return cannotOpen(e2, shared, "");
                 };
             };
             maps[i] = m.map;
@@ -270,6 +271,12 @@ pub const File = struct {
 
     fn isTable(name: []const u8) bool {
         return std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null;
+    }
+
+    /// Says which file did not open, and returns its error.
+    fn cannotOpen(e: anytype, path: []const u8, why: []const u8) @TypeOf(e) {
+        std.debug.print("cannot open {s} ({s}){s}\n", .{ path, @errorName(e), why });
+        return e;
     }
 
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {
