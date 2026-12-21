@@ -153,7 +153,7 @@ These numbers are true only under the conditions above.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
 speed for four public workloads: prose, code, a tool call that copies a file, and a long context. The table
-above was not made with this tool. It came from other prompts and another timing method. Thus a result of
+above was not made with this tool: it came from earlier runs with other prompts. Thus a result of
 `bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
 run `bench/bench.py` on each with the same options.
 
