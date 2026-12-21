@@ -1,8 +1,7 @@
-// Which decoder, block layout and codebook macro TY (a GGUF tensor type id) names, for the Metal and the CUDA kernels
-// alike (quant.h, cuda/quant.cuh). Defines BE / BB (weights and bytes per block), UNIT (weights per decode unit), UPB,
-// NB, ROWB, and GG_DEQ (the block decoder), with GG_GRID, GG_GRID_T and GG_GRID_LEN for a codebook. UNIT32 asks for
-// 32-weight units from the K-quants' wider ones. The decoders (blocks/*.h) and tables are written in Metal's dialect;
-// CUDA reads them through cuda/common.cuh.
+// Which decoder, block layout and codebook macro TY (a GGUF tensor type id) names, for the Metal kernels (quant.h).
+// Defines BE / BB (weights and bytes per block), UNIT (weights per decode unit), UPB, NB, ROWB, and GG_DEQ (the block
+// decoder), with GG_GRID, GG_GRID_T and GG_GRID_LEN for a codebook. UNIT32 asks for 32-weight units from the K-quants'
+// wider ones. The decoders are in blocks/*.h.
 #define BE 256
 #define UNIT 32
 
