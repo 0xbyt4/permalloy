@@ -24,8 +24,8 @@ The script builds three test binaries:
 
 | Root | Tests that run |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, penalties. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
-| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `sample.zig` again. |
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers. `http.zig`: the Host, Origin and Content-Type checks. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
+| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 
 The tests in `state.zig` run the real slot loop over a fake model, so they need no GPU.
@@ -53,13 +53,13 @@ Run the tests with no `OPENMX_*` variable set.
 ## Tests that need the model
 
 These scripts take the path of the model's first file.
-Each one builds the bench build first (`./build.sh bench`) and uses `out/openmx-bench`.
-With no `OPENMX_*` variable set, the bench build has no lossy setting.
+Each one builds the product build first (`./build.sh`) and uses `out/openmx`.
+They start it with `--profile exact`, so that no lossy setting changes the results.
 
 | Script | What it checks | What it needs besides the model |
 |---|---|---|
 | `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, and the chat API end to end (`tests/api.py`) | `curl` and `python3`. Ports 8794 and 8795 must be free. |
-| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `torch`, `transformers` and `pillow` for the vision part |
+| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `numpy`, `torch`, `transformers` and `pillow` for the vision part |
 | `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | llmprobe and mlx-serve (`LLMPROBE`, `MLX_SERVE` name them) |
 
 `tests/gen_oracle.py` makes `tests/fixtures/oracle.json` again from the model release's tokenizer.
