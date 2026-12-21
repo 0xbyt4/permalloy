@@ -1,8 +1,8 @@
 // out[M, N] = act(x[M, K] w^T) on the matrix units (mx_walk.h), M at most 8: matvec.metal's outputs and buffers, off a
-// packed weight. A threadgroup takes one group of 32 weight rows, SPLIT simdgroups a part of K each: a weight of few
+// packed weight. A threadgroup takes one group of NT weight rows, SPLIT simdgroups a part of K each: a weight of few
 // long rows would otherwise make too few simdgroups for the GPU's cores. Their sums meet in threadgroup memory,
 // where a lane of the first simdgroup finds every token of its output, as the activations below need.
-// Macros: TY, K, N, M, SPLIT, XS (floats between rows of x, default K), OS (of out, default N), and of matvec.metal
+// Macros: TY, K, NT, N, M, SPLIT, XS (floats between rows of x, default K), OS (of out, default N), and of matvec.metal
 //   ACT    0 nothing, 1 the hyper-connection's low-rank output (HC, LOW), 8 GatedDeltaNet's conv (CH, TAPS, SLOTS, SLOT)
 //   PAIR   w is a SwiGLU's gate and `up` its other half: out = silu(x w^T) * (x up^T)
 #include "mx_walk.h"
@@ -34,15 +34,15 @@ kernel void mx_matvec(const device uchar *w [[buffer(0)]], const device float *x
 #else
     const device uchar *wg = w + off;
 #endif
-    threadgroup float part[SPLIT * (1 + PAIR)][M][32];
+    threadgroup float part[SPLIT * (1 + PAIR)][M][NT];
     const MxSums s = mx_walk(wg, x, XS, M, sg % SPLIT * steps, steps, lane MX_LUT_PASS);
     if (s.m < M) {
         *(threadgroup float4 *)&part[sg][s.m][s.n] = s.v[0];
-        *(threadgroup float4 *)&part[sg][s.m][s.n + 16] = s.v[1];
+        if (NT == 32) *(threadgroup float4 *)&part[sg][s.m][s.n + 16] = s.v[1];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint row = g * 32 + lane;
-    if (sg != 0 || row >= N) return;
+    const uint row = g * NT + lane;
+    if (sg != 0 || lane >= NT || row >= N) return;
 #if ACT == 8
     float c[TAPS];
     if (row < CH) for (uint k = 0; k < TAPS - 1; k++) c[k] = cs[size_t(ctl->cur) * SLOT + row * (TAPS - 1) + k];

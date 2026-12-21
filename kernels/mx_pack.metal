@@ -1,5 +1,5 @@
-// A weight's rows as mx_walk.h reads them: a simdgroup packs the group of 32 rows at its index. Rows past N are zeros.
-// Macros: TY, K, N.
+// A weight's rows as mx_walk.h reads them: a simdgroup packs the group of NT rows at its index. Rows past N are zeros.
+// Macros: TY, K, NT, N.
 #include "mx_walk.h"
 #include "quant.h"
 
@@ -65,42 +65,44 @@ inline half2 raw_floats(const device uchar *b, uint k) {
 kernel void mx_pack(const device uchar *w [[buffer(0)]], device uchar *out [[buffer(1)]], GG_ARGS) {
     const uint lane = thread_index_in_simdgroup;
     const uint g = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
-    if (g * 32 >= N) return;
+    if (g * NT >= N) return;
     MxOp op;
 #if !MX_NATIVE
     auto b = op.get_right_input_cooperative_tensor<half, MX_T, float>();
 #endif
     device uchar *p = out + size_t(g) * MX_GROUP;
-    const uint row = g * 32 + lane;
-    const bool live = row < N;
+    const uint row = g * NT + lane;
+    // Under NT 16 half the lanes have no row; they write nothing.
+    const bool mine = lane < NT;
+    const bool live = mine && row < N;
     const device uchar *wr = w + size_t(row) * ROWB;
     for (uint s = 0; s < K / MX_KS; s++) {
         const uint k0 = s * MX_KS;
 #if MX_BLOCK > 1
         if (s % MX_BLOCK == 0) {
             const half2 f = live ? raw_floats(wr, k0) : half2(0);
-            ((device half *)p)[lane] = f.x;
-            if (MX_MIN) ((device half *)p)[32 + lane] = f.y;
+            if (mine) ((device half *)p)[lane] = f.x;
+            if (mine && MX_MIN) ((device half *)p)[NT + lane] = f.y;
             p += MX_FLOATS;
         }
         const char2 sc = live ? raw_scale(wr, k0) : char2(0);
-        ((device char *)p)[lane] = sc.x;
-        if (MX_MIN) ((device char *)p)[32 + lane] = sc.y;
+        if (mine) ((device char *)p)[lane] = sc.x;
+        if (mine && MX_MIN) ((device char *)p)[NT + lane] = sc.y;
 #else
         const half2 sc = live ? raw_scale(wr, k0) : half2(0);
-        ((device half *)p)[lane] = sc.x;
-        if (MX_MIN) ((device half *)p)[32 + lane] = sc.y;
+        if (mine) ((device half *)p)[lane] = sc.x;
+        if (mine && MX_MIN) ((device half *)p)[NT + lane] = sc.y;
 #endif
         p += MX_HEAD;
 #if MX_NATIVE && MX_BITS == 8
-        for (uint k = 0; k < 32; k++) p[lane * 32 + k] = live ? uchar(raw_q(wr, k0 + k)) : 0;
+        for (uint k = 0; mine && k < 32; k++) p[lane * 32 + k] = live ? uchar(raw_q(wr, k0 + k)) : 0;
 #elif MX_NATIVE
-        for (uint k = 0; k < 16; k++) p[lane * 16 + k] = live ? uchar(raw_q(wr, k0 + 2 * k) | (raw_q(wr, k0 + 2 * k + 1) << 4)) : 0;
+        for (uint k = 0; mine && k < 16; k++) p[lane * 16 + k] = live ? uchar(raw_q(wr, k0 + 2 * k) | (raw_q(wr, k0 + 2 * k + 1) << 4)) : 0;
 #else
         uint q[MX_KS];
         for (uint e = 0; e < MX_KS; e++) {
             const uint2 at = mx_at(b, e);
-            q[e] = g * 32 + at.y < N ? raw_q(w + size_t(g * 32 + at.y) * ROWB, k0 + at.x) : 0;
+            q[e] = g * NT + at.y < N ? raw_q(w + size_t(g * NT + at.y) * ROWB, k0 + at.x) : 0;
         }
 #if MX_LUT
         for (uint i = 0; i < 4; i++) {
