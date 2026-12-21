@@ -51,6 +51,12 @@ pub const speed_profile = struct {
     pub const tile_min: usize = 3;
     pub const rows: u8 = 5;
     pub const chain: f32 = 0.65;
+    /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
+    /// chance for it, is under this (`Pick.least`).
+    pub const least: f32 = 0.3;
+    /// Drawn drafts are drawn on the GPU, the head's passes behind one another with no wait of the host between
+    /// (`Model.draftChain`). The draws follow the same distribution; a seed gives other tokens than the host's draws.
+    pub const gpu_chain = true;
     /// Lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
     /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
@@ -109,6 +115,7 @@ pub const Tuning = struct {
     seen_far: usize = short_far,
     chain: f32 = 0,
     least: f32 = 0,
+    gpu_chain: bool = false,
     copy_rows: bool = false,
     copy_window: usize = default_copy_window,
     force_rows: [8]u8 = @splat(0),
@@ -127,6 +134,8 @@ pub const Tuning = struct {
             t.draft_seen = speed_profile.draft_seen;
             t.seen_far = speed_profile.seen_far;
             t.chain = speed_profile.chain;
+            t.least = speed_profile.least;
+            t.gpu_chain = speed_profile.gpu_chain;
             t.copy_rows = speed_profile.copy_rows;
             t.copy_window = speed_profile.copy_window;
             t.force_rows[0] = speed_profile.rows;
@@ -141,6 +150,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_SEEN_FAR")) |v| t.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
         if (knob("OPENMX_CHAIN")) |v| t.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         if (knob("OPENMX_LEAST")) |v| t.least = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (knob("OPENMX_GPU_CHAIN")) |v| t.gpu_chain = v[0] != '0';
         if (knob("OPENMX_COPY") != null) t.copy_rows = true;
         if (knob("OPENMX_COPY_WINDOW")) |v| t.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch t.copy_window;
         if (knob("OPENMX_ROWS")) |v| {
@@ -769,7 +779,12 @@ pub const State = struct {
     /// What `init` allocates.
     pub fn bytes(md: *const Model) usize {
         const hp = md.hp;
-        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * 4;
+        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * (4 + farRow(md));
+    }
+
+    /// The bytes `far_embd` keeps an id: none without a draft chain on the GPU.
+    fn farRow(md: *const Model) usize {
+        return if (md.gpu_chain) kernels.rowBytes(md.embd.ty, md.hp.dim) else 0;
     }
 
     pub fn init(md: *const Model) !State {
@@ -786,6 +801,7 @@ pub const State = struct {
                 md.dev.zero(list, @max(md.draft_seen, 1) * 4);
                 break :far list;
             },
+            .far_embd = if (md.gpu_chain) try md.dev.buffer(@max(md.draft_seen, 1) * farRow(md)) else null,
         };
     }
 
@@ -795,10 +811,6 @@ pub const State = struct {
         const cap = md.draft_seen;
         const ids = self.ids.items;
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
-        if (md.links != null and self.far_embd == null) {
-            self.far_embd = md.dev.buffer(@max(cap, 1) * row) catch null;
-            self.far_upto = std.math.maxInt(usize);
-        }
         if (cap == 0 or ids.len == self.far_upto) return;
         const list = self.far.as(u32)[0..cap];
         if (ids.len < self.far_upto) {
@@ -1309,6 +1321,8 @@ pub const Model = struct {
     /// wait of the host between them (`draftChain`); null: off, or no shortlist.
     links: ?Links = null,
     links_kept: ?Links = null,
+    /// `links` were made: a state keeps the embedding's rows of its own ids for them (`State.far_embd`).
+    gpu_chain: bool = false,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
@@ -1522,6 +1536,9 @@ pub const Model = struct {
         loadPhase("repack", &phase);
         try md.loadParams();
         loadPhase("params", &phase);
+        // Before the context is fitted: what it takes is not free.
+        if (tuning.gpu_chain) try md.makeLinks();
+        loadPhase("the draft chain's buffers", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
@@ -1965,9 +1982,9 @@ pub const Model = struct {
                 return;
             }
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
-            // OPENMX_PER_ONCE (bench): the rows of all the tokens, which lie behind one another, go through the weight as
-            // many at a time as a matvec takes: it is read once for them, not once for each of a token's rows.
-            if (o.per > 1 and b.m <= slots and knob("OPENMX_PER_ONCE") != null) {
+            // The rows of all the tokens, which lie behind one another, go through the weight as many at a time as a
+            // matvec takes: it is read once for them, not once for each of a token's rows (OPENMX_PER_ONCE=0).
+            if (o.per > 1 and b.m <= slots and (if (knob("OPENMX_PER_ONCE")) |v| v[0] != '0' else true)) {
                 const all = b.m * o.per;
                 var at: usize = 0;
                 while (at < all) : (at += max_rows) try b.add(wt.leaf, try b.md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = n, .m = @min(max_rows, all - at) }), &.{
@@ -2585,7 +2602,8 @@ pub const Model = struct {
         if (md.dense_half) md.halfs_mode = .collect;
         try md.buildAll();
         if (md.halfs_mode == .collect) try md.keepDenseHalfs();
-        if (knob("OPENMX_GPU_CHAIN") != null) try md.makeLinks();
+        // A pass and its draw have `link_steps` places for their grids.
+        if (md.links != null and (try md.program(.chain_short)).len >= link_steps) md.links = null;
     }
 
     /// OPENMX_TURNS (bench): the settings a reply runs under, by turns, a letter each: `s` rows staged before the
@@ -2616,6 +2634,8 @@ pub const Model = struct {
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
         const specials = md.hp.vocab - special_from;
         var l: Links = undefined;
+        l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands) });
+        if (l.pick.maxThreads() < wide) return;
         for (&l.ctl) |*c| c.* = try md.dev.hostBuffer(@sizeOf(Ctl));
         l.picks = try md.dev.hostBuffer(l.ctl.len * @sizeOf(Pick));
         l.drawn = try md.dev.hostBuffer((l.ctl.len + 1) * @sizeOf(Drawn));
@@ -2624,14 +2644,13 @@ pub const Model = struct {
         l.embd = try md.dev.hostBuffer((md.draft_below + specials) * row);
         @memcpy(l.embd.bytes()[0 .. md.draft_below * row], md.embd.data[0 .. md.draft_below * row]);
         @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
-        l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands) });
-        std.debug.assert(l.pick.maxThreads() >= wide);
         md.links = l;
+        md.gpu_chain = true;
     }
 
     /// Whether `draftChain` can make the drafts behind the state in `st`.
     pub fn canChain(md: *const Model, st: *State) bool {
-        if (md.links == null or md.short_check or md.profile != null) return false;
+        if (md.links == null or st.far_embd == null or md.short_check or md.profile != null) return false;
         st.seen(md);
         return md.shortFits(st);
     }
@@ -2695,7 +2714,6 @@ pub const Model = struct {
         }
         // The grids of every pass before the first is committed: it writes the second's.
         const chain_steps = try md.program(.chain_short);
-        std.debug.assert(chain_steps.len < link_steps);
         for (1..picks.len) |k| {
             const blocks = (n + k) / c;
             for (chain_steps, 0..) |step, i| {
@@ -2728,7 +2746,7 @@ pub const Model = struct {
             cmds.setBuffer(l.drawn, (k + 1) * @sizeOf(Drawn), 3);
             cmds.setBuffer(l.drawn, k * @sizeOf(Drawn), 4);
             cmds.setBuffer(l.embd, 0, 5);
-            cmds.setBuffer(st.far_embd orelse l.embd, 0, 6);
+            cmds.setBuffer(st.far_embd.?, 0, 6);
             cmds.setBuffer(md.scratch.embd_rows, row_at, 7);
             const to = k * link_steps * 12;
             cmds.setBuffer(l.plan, to, 8);
@@ -3716,7 +3734,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX" };
+    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX", "OPENMX_LEAST", "OPENMX_GPU_CHAIN" };
     for (names) |n| _ = c.unsetenv(n);
     defer for (names) |n| {
         _ = c.unsetenv(n);
@@ -3730,6 +3748,8 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(speed_profile.rows, plain.force_rows[0]);
     try std.testing.expectEqualStrings(speed_profile.repack, plain.repack.?);
     try std.testing.expectEqual(speed_profile.chain, plain.chain);
+    try std.testing.expectEqual(speed_profile.least, plain.least);
+    try std.testing.expect(plain.gpu_chain);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
     // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
@@ -3739,6 +3759,8 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     _ = c.setenv("OPENMX_TILE", "ffn_down", 1);
     _ = c.setenv("OPENMX_REPACK", "out=q8_0", 1);
     _ = c.setenv("OPENMX_CHAIN", "0", 1);
+    _ = c.setenv("OPENMX_LEAST", "0", 1);
+    _ = c.setenv("OPENMX_GPU_CHAIN", "0", 1);
     _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
     _ = c.setenv("OPENMX_WIDE", "0", 1);
     const set = Tuning.resolve();

@@ -120,7 +120,7 @@ pub const Device = struct {
             if (resident != null) {
                 msg(void, resident, "requestResidency", .{});
                 if (@import("model.zig").knob("OPENMX_SET_ON_QUEUE") != null) msg(void, queue, "addResidencySet:", .{resident});
-                (try std.Thread.spawn(.{}, stayResident, .{})).detach();
+                if (@import("model.zig").knob("OPENMX_ASK_ONCE") == null) (try std.Thread.spawn(.{}, stayResident, .{})).detach();
             }
         };
         return .{ .dev = dev, .queue = queue };
