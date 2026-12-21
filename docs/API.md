@@ -39,6 +39,8 @@ The examples use port 8080, the default. Change it with `--port N`.
 - A request body needs a `Content-Length` header. A `Transfer-Encoding` header (chunked upload) gives `411`.
 - The request head may be 64 KiB at most. Past that limit the server returns `400`.
 - The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
+- The arrays and objects of a request body may nest 512 levels deep at most. A deeper body gives `400`
+  with the message `request body nests deeper than 512 levels`.
 - The bodies of all requests in progress may be 1 GiB together (by their `Content-Length`). A request past
   that limit gets `503` with the message `server busy: too many requests at once`.
 - The server serves 64 connections at once. Connection 65 gets the same `503` and the server closes it.
