@@ -19,7 +19,7 @@ const SIMDGROUPS = 2;
 const MIN_SIMDGROUPS = 512;
 
 /// Simdgroups a packed weight's matvec should make (`mxSplit`), or OPENMX_MX_SGS (bench).
-const MX_SIMDGROUPS = 128;
+const MX_SIMDGROUPS = 256;
 
 /// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather), the
 /// latter 2 without matrix units (M4: 2.5% more tokens a second decoding than 8).
@@ -277,14 +277,15 @@ pub const Kernels = struct {
     /// Simdgroups that split the K of a packed weight: enough that the weight makes MX_SIMDGROUPS in all, while each
     /// keeps a whole number of block floats. By the weight's shape alone: a row's sums must not depend on how many rows
     /// a forward has.
-    fn mxSplit(ty: GgmlType, k: usize, groups: usize) usize {
+    /// Nor does the threadgroup memory of MATVEC_MAX_ROWS rows' sums allow more than 16 simdgroups a threadgroup.
+    fn mxSplit(ty: GgmlType, k: usize, groups: usize, halves: usize) usize {
         const want = if (model.knob("OPENMX_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
         const least: usize = switch (ty) {
             .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
             else => 32,
         };
         var split: usize = 1;
-        while (split < 16 and groups * split < want and k % (2 * split * least) == 0) split *= 2;
+        while (split * halves < 16 and groups * halves * split < want and k % (2 * split * least) == 0) split *= 2;
         return split;
     }
 
@@ -293,7 +294,7 @@ pub const Kernels = struct {
         std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 0 and !o.list and (o.act == .none or o.act == .hc or o.act == .conv));
         const groups = (o.n + 31) / 32;
         const halves = @as(usize, 1) + @intFromBool(o.pair);
-        const split = mxSplit(o.ty, o.k, groups * halves);
+        const split = mxSplit(o.ty, o.k, groups, halves);
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{

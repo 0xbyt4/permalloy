@@ -52,6 +52,7 @@ Caching, no matrix units).
 | Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig:1697 | attn_walk | attn_walk | verified on M5 Pro only |
 | MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig:2026, src/kernels.zig:39-43 | 32, 8 in short chunks | 32, 8 in short chunks | verified on M5 Pro only |
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig:162-163, src/model.zig:2122 | 256 | 256 | verified on M5 Pro only |
+| Packed weights (`OPENMX_MX`, `mx_matvec`, `mx_hc`; `auto` in the `fast` profile): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off | verified on M5 Pro only |
 | Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:48-49, src/model.zig:1340 | Off | Off | verified on M5 Pro only |
 | Wide copy rounds (`OPENMX_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1098-1101 | Off | Off | verified on M5 Pro only |
 

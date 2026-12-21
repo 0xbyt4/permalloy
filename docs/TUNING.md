@@ -48,7 +48,8 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. | lossy below 1 | 0.5 |
 | `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
 | `OPENMX_LENIENT_TV` | unset | The most that a lenient row's draw may differ from the model's own distribution (total variation distance, 0 to 1). The lenient rule moves exactly as much probability as it adds to the chance that a draft stands; this caps that added chance on every row. Unset: no cap. When set, every lenient row draws one random number, so a run is not draw for draw the same as one without it, even at a large cap. | lossy, by at most this much a row (it limits `OPENMX_LENIENT`) | unset |
-| `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel, which rounds the activations to halfs. Only on GPUs with matrix units (M5). | lossy (half activations; KL 0.004 for the output head by the kernel's own note; not measured separately in this project) | `attn_qkv_gate,attn_q.,output.weight` |
+| `OPENMX_MX` | unset | Weights that run on `mx_matvec` and `mx_hc` in forwards of 1 to 8 rows, where the matrix units multiply the weight's own 4-bit to 8-bit integers. `auto`: the weights, by row count, that ran faster so on an M5 Pro. `all`: every weight outside the expert banks that has a packed layout. Else: parts of weight names, separated by commas (`none`: no weight has this name, so none). The load packs a copy of each weight with the same values, beside the original: 1.7 GB for the 35B model. Needs matrix units and Metal 4.1 (macOS 27); without them the engine uses `OPENMX_TILE` and the plain matvec, without a message. | not bit-identical to `exact`: the numbers add up in another order, and an activation keeps about 22 bits. Mean KL 7e-8 from the plain matvec with `all` (592 rows of logits, no best token changed). A row's result does not depend on the number of rows as long as the same weights are packed (tests/quants.zig) | `auto` |
+| `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel, which rounds the activations to halfs. Only on GPUs with matrix units (M5). | lossy (half activations; mean KL 1.3e-3 from the plain matvec over 643 rows of logits, 2 best tokens changed) | `attn_qkv_gate,attn_q.,output.weight` |
 | `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | lossy with `OPENMX_TILE` (it decides which forwards use `dense_tile`) | 3 |
 | `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 5 |
 | `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
@@ -60,7 +61,9 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
 
 Four parts of the `fast` profile are known to change the output distribution: the output head repack, half
-activations on dense tiles, lenient acceptance and wide copy rounds. The other parts change only how many drafts
+activations on dense tiles (only where weights cannot run packed), lenient acceptance and wide copy rounds.
+The packed weights change the logits by rounding only. The `exact` profile does not use them, because it
+promises the results of the plain matvec. The other parts change only how many drafts
 run and where they come from; the engine verifies every draft.
 
 ## Bench-only variables
@@ -99,8 +102,7 @@ The product build does not read these variables.
 |---|---|---|---|
 | `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
 | `OPENMX_BANK_RPT` | 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
-| `OPENMX_MX` | unset | Parts of weight names, separated by commas, or `all`, or `auto` (the weights, by row count, that ran faster so on an M5 Pro). In forwards of 1 to 8 rows, these weights run on `mx_matvec` and `mx_hc`: the matrix units multiply the weight's own 4-bit to 8-bit integers. The first use packs a copy of the weight, with the same values, which takes about the weight's size in memory again. Only on GPUs with matrix units, with Metal 4.1. | not bit-identical: the numbers add up in another order, and an activation keeps about 22 bits. The result of a row does not depend on the number of rows (tests/quants.zig) |
-| `OPENMX_MX_SGS` | 128 | The simdgroups that a packed weight's matvec has at least, by a split of the K dimension (at most 16 parts). | not bit-identical |
+| `OPENMX_MX_SGS` | 256 | The simdgroups that a packed weight's matvec has at least, by a split of the K dimension (at most 16 parts). | not bit-identical |
 | `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
 | `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
 | `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |
