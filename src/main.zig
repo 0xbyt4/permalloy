@@ -1,5 +1,4 @@
-//! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1, or, with
-//! `--agent`, as a coding agent in the terminal.
+//! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
 const std = @import("std");
 /// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how mote
 /// runs (MOTE_ROWS, MOTE_SKIP, MOTE_SHARE, MOTE_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
@@ -18,17 +17,13 @@ pub const model = @import("model.zig");
 pub const state = @import("state.zig");
 pub const sample = @import("sample.zig");
 pub const vision = if (metal.is_cuda) @import("vision_none.zig") else @import("vision.zig");
-const agent = @import("agent.zig");
 const models = @import("models.zig");
-const tui = @import("tui.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N] [--agent]
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
-    \\         --agent: a coding agent in this terminal instead; it reads, writes and edits files and runs shell
-    \\                  commands without asking first, with access to every file this user can reach
-    \\         --no-agent: accepted for older scripts; the API is the default
+    \\         --no-agent: accepted for older scripts; it does nothing
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
@@ -80,7 +75,6 @@ pub fn main(init: std.process.Init) !void {
     var mtp = true;
     var vision_on = true;
     var port: u16 = 8080;
-    var in_agent = false;
     var mmproj: ?[]const u8 = null;
     var ple: ?[]const u8 = null;
     var slots: usize = state.max_slots;
@@ -101,10 +95,8 @@ pub fn main(init: std.process.Init) !void {
             warm_table = false;
         } else if (std.mem.eql(u8, arg, "--no-copy")) {
             copy_drafts = false;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            in_agent = true;
         } else if (std.mem.eql(u8, arg, "--no-agent")) {
-            in_agent = false;
+            // The terminal agent this flag turned off is gone; older command lines still carry the flag.
         } else {
             i += 1;
             if (i == args.items.len) return out("{s}", .{usage});
@@ -133,33 +125,28 @@ pub fn main(init: std.process.Init) !void {
         mtp = false;
         copy_drafts = false;
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
+    return serve(gpa, path, port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
 }
 
-/// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
+/// The model at `named`, or the one models.zig picks, behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
 /// `ctx` null: as long a context as the memory holds.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, opts: Opts) !void {
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, opts: Opts) !void {
     // A name that is not a .gguf file names a pack.
     const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
     var pack = std.fs.path.stem(path);
     if (std.mem.indexOf(u8, pack, "-00001-of-")) |at| pack = pack[0..at];
-    if (port == null) agent.greet(pack);
-    defer tui.close();
-    // The weights, the kernels and the first forward take seconds and print nothing.
-    var loading: tui.Loading = .{};
-    loading.start(pack);
-    errdefer loading.stop();
+    // The weights, the kernels and the first forward take seconds and print nothing else.
+    out("loading {s}\n", .{pack});
     const t0 = os.nowNs();
     // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
     var gate: Gate = .{};
-    const acceptor = if (port) |on| try std.Thread.spawn(.{}, http.accept, .{ try http.listen(on), &gate, Gate.handle }) else null;
-    // The tower and the conversations kept (the agent's one, or one a slot of the API's) take memory the context
-    // and the chunk are fitted around.
+    const acceptor = try std.Thread.spawn(.{}, http.accept, .{ try http.listen(port), &gate, Gate.handle });
+    // The tower and the conversations kept (one a slot) take memory the context and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
     const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
-        .conversations = if (port == null) 1 else opts.slots,
+        .conversations = opts.slots,
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
         .warm_table = opts.warm_table,
     });
@@ -178,9 +165,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         .top_p = @floatCast(f.getFloat("general.sampling.top_p") orelse 1.0),
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
     };
-    // The agent's one conversation takes one slot; the API's clients hold `slots`.
-    if (port != null) server.cache.count = opts.slots;
-    try server.cache.warm(if (port == null) 1 else opts.slots);
+    server.cache.count = opts.slots;
+    try server.cache.warm(opts.slots);
     if (tower_file) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
@@ -191,18 +177,16 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
             std.debug.print("{s}: not this model's vision tower ({s})\n", .{ file, @errorName(e) });
         }
     }
-    loading.stop();
     if (model.fast()) {
         std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
             model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
     } else std.debug.print("profile exact\n", .{});
-    const on = port orelse return agent.run(gpa, &server, pack);
     out("Mote: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
-        server.model_name, on, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
+        server.model_name, port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
     });
     gate.server.store(&server, .release);
-    acceptor.?.join();
+    acceptor.join();
 }
 
 /// `serve`'s switches: the API's slots, the n-gram table's sweep, drafts copied from the text, a decode forward's rows.
