@@ -179,7 +179,7 @@ pub const Kernels = struct {
         // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
         // The most activation rows the column-major walk takes. On an M5 a verify forward's 2 rows run faster striped
-        // (OPENMX_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
+        // (OPENMX_TIMING: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
         // rows of activations cost simdgroups in flight.
         const cols_rows: usize = if (self.dev.matrixUnits()) 1 else 2;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
