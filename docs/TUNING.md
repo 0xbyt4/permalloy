@@ -80,6 +80,7 @@ The product build does not read these variables.
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
 | `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
 | `OPENMX_EARLY` | 32 | The steps of a forward that go to the GPU in a command buffer of their own, first, so the GPU runs them while the CPU encodes the rest. `0`: the whole forward in one command buffer. Drafts of the MTP head always use one. The default was chosen on an M5 Ultra. | no output effect |
+| `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). If the copies do not fit the working set next to the conversations' states, the load prints so and the setting stays off. Not measured yet. | exact |
 
 ### Model changes
 

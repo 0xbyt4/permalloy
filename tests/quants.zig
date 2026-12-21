@@ -109,6 +109,35 @@ test "GPU dequant equals the CPU reference for every type" {
     }
 }
 
+test "halfs decoded once into their own buffer equal a forward's decode into the shared scratch, bit for bit: every type, a weight at an offset" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    inline for (all_types) |ty| {
+        const n = 4096;
+        const bytes = n / ty.blockElems() * ty.blockBytes();
+        // The weight sits past another tensor in its shard, as the model's do.
+        const off = 2 * ty.blockBytes() * 64;
+        const w = try g.dev.buffer(off + bytes);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, n);
+        defer gpa.free(ref);
+        try makeWeight(ty, prng.random(), n, 1, w.bytes()[off..], ref);
+        // The scratch is the widest weight's size and holds the last weight decoded into it.
+        const scratch = try g.dev.buffer(4 * n * 2);
+        defer scratch.deinit();
+        for (scratch.as(u16)) |*v| v.* = 0x7bff;
+        const own = try g.dev.buffer(n * 2);
+        defer own.deinit();
+        const l = try g.ks.dequantHalf(ty, n);
+        try g.run(l, &.{ w, scratch }, &.{ off, 0 });
+        try g.run(l, &.{ w, own }, &.{ off, 0 });
+        try std.testing.expectEqualSlices(u16, scratch.as(u16)[0..n], own.as(u16)[0..n]);
+    }
+}
+
 /// out = x w^T on the GPU against a CPU dot product over `ref`, to 1e-5 of the sum of magnitudes.
 fn checkMatvec(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: metal.Buffer, w_off: usize, ref: []const f32, rng: std.Random) !void {
     const x = try g.dev.buffer(m * k * 4);
