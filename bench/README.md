@@ -30,6 +30,7 @@ Useful options (run `--help` for all of them):
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
 | `--top-k` | none | `top_k` to send. Without it, the server's own default applies. |
+| `--samplers` | none | Comma-separated sampler chain to send as llama-server's `samplers` field, for example `top_p,top_k,temperature`. A server that supports it then applies the samplers in that order. Without it, the server's own chain applies. |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
 | `--long-records` | 400 | Ledger entries in the long workload. More entries make a longer prompt. |
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
@@ -67,6 +68,12 @@ Each run of a workload sends two streamed requests with the same messages:
    speed. The generation time is the difference of two requests, and the prompt time varies from run to run.
    When the reply is short, that variation is a large part of the difference. The run then has
    `generate_tok_s: null` and a `generate_note` that says why.
+
+The server's own clock gives a second pair of rates, when the stream carries a llama-server `timings`
+object (openmx sends one in the last chunk). `server_generate_tok_s` is `predicted_n / predicted_ms` of the
+full request: the server starts that clock at its first generated token, so it leaves out the prompt, HTTP
+and the client. `server_prompt_tok_s` is `prompt_n / prompt_ms` of the probe. Both are `null` when the
+server sends no timings. The client rates stay the main result: they include everything a user waits for.
 
 Token counts come from the `usage` object that the server sends at the end of the stream
 (`stream_options.include_usage`). If the server sends no usage, the token rates are `null` and the tool
@@ -123,6 +130,8 @@ reply length. The summary rounds every value to two decimals.
           "finish_reason": "stop",
           "tool_calls": 0,
           "output_chars": "<int>",
+          "server_generate_tok_s": "<float or null>",
+          "server_prompt_tok_s": "<float or null>",
           "drafts": {"draft_n": "<int>", "draft_n_accepted": "<int>"},
           "draft_accept_rate": "<float>"
         }
@@ -130,6 +139,8 @@ reply length. The summary rounds every value to two decimals.
       "summary": {
         "prompt_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
         "generate_tok_s": {"median": "<float or null>", "min": "<float or null>", "max": "<float or null>"},
+        "server_prompt_tok_s": {"median": "<float or null>", "min": "<float or null>", "max": "<float or null>"},
+        "server_generate_tok_s": {"median": "<float or null>", "min": "<float or null>", "max": "<float or null>"},
         "first_output_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
         "completion_tokens": {"median": "<float>", "min": "<int>", "max": "<int>"}
       }
@@ -177,11 +188,12 @@ python3 -I bench/bench.py --compare before.json after.json
 ```
 
 For each workload in both files, the command prints the median and the range (minimum to maximum) of
-`prompt_tok_s`, `generate_tok_s` and, when present, `draft_accept_rate`, then B / A of the medians. The last
+`prompt_tok_s`, `generate_tok_s` and, when present, `server_generate_tok_s`, `draft_accept_rate`, `reuse_share`
+and `turn2_prompt_s`, then B / A of the medians. The last
 column says `overlap` when the two ranges overlap: the difference is then within the run-to-run spread, and
 more runs are needed before you call it a gain or a loss. `apart` means the ranges do not overlap. The command
-prints a note when the two results used a different `--seed`, `--temperature`, `--top-p`, `--top-k` or
-`--thinking`.
+prints a note when the two results used a different `--seed`, `--temperature`, `--top-p`, `--top-k`,
+`--samplers` or `--thinking`.
 
 When you publish a result, also state the machine, its memory, the operating system, the model file and
 the server's options. A number without these conditions cannot be compared.

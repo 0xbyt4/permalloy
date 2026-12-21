@@ -205,6 +205,39 @@ class BenchTest(unittest.TestCase):
 
 
 class EdgeTest(unittest.TestCase):
+    def test_server_rates_and_samplers(self):
+        server = fake.serve(prompt_tok_s=2000, generate_tok_s=100, timings=True)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            argv = ["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m", "--warmup", "0"]
+            code, out, err = run(argv + ["--samplers", "top_p,top_k,temperature"])
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertEqual(result["samplers"], ["top_p", "top_k", "temperature"])
+            self.assertTrue(all(b["samplers"] == ["top_p", "top_k", "temperature"] for b in server.requests))
+            r = result["workloads"]["prose"]["runs"][0]
+            # The server's clock leaves out HTTP and the client, so it is at least the client's rate, and below
+            # the nominal 100 tok/s (each sleep runs a little long).
+            self.assertLessEqual(r["server_generate_tok_s"], 100 * 1.01)
+            self.assertGreater(r["server_generate_tok_s"], 100 * 0.6)
+            self.assertGreater(r["server_prompt_tok_s"], 2000 * 0.5)
+            self.assertIn("server_generate_tok_s", result["workloads"]["prose"]["summary"])
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(["--samplers", "top_p,,temperature"])
+        finally:
+            server.shutdown()
+            server.server_close()
+        # Without timings the server rates are null.
+        server = fake.serve()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            out = run(["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m", "--warmup", "0"])[1]
+            self.assertIsNone(json.loads(out)["workloads"]["prose"]["runs"][0]["server_generate_tok_s"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_turns_send_the_reply_back_and_see_what_the_cache_lost(self):
         server = fake.serve(reply_tokens=30, reasoning_tokens=20)
         try:
