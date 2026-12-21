@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build and test with a Zig that is already installed. This script never downloads anything.
 #
-#   ./build.sh            product build (speed profile baked in) -> out/mote
+#   ./build.sh            product build (--profile exact|fast, fast by default) -> out/mote
 #   ./build.sh bench      bench build (reads the MOTE_* knobs)   -> out/mote-bench
 #   ./build.sh test       unit tests (no model, no GPU)
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
@@ -75,7 +75,7 @@ case "$TARGET" in
 build)
     link_kernels
     # shellcheck disable=SC2086
-    "$ZIG" build-exe src/speed.zig -O ReleaseFast $FW --name "$NAME" -femit-bin="$OUT/$NAME"
+    "$ZIG" build-exe src/main.zig -O ReleaseFast $FW --name "$NAME" -femit-bin="$OUT/$NAME"
     echo "built $OUT/$NAME"
     ;;
 bench)
@@ -85,7 +85,8 @@ bench)
     echo "built $OUT/$NAME-bench"
     ;;
 test)
-    for f in src/api.zig src/vision.zig src/state.zig; do
+    # A test binary runs the tests of the files its root uses: api.zig also runs sample.zig's and vision.zig's.
+    for f in src/api.zig src/state.zig src/repack.zig; do
         echo "== $f"
         # shellcheck disable=SC2086
         "$ZIG" test "$f" $FW -O ReleaseSafe
