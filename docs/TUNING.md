@@ -96,6 +96,7 @@ The product build does not read these variables.
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
+| `OPENMX_BANK_RPT` | 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
 | `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
 | `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
 | `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |
