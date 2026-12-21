@@ -1,6 +1,5 @@
 //! The few OS services openmx needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
 const std = @import("std");
-const builtin = @import("builtin");
 
 /// An environment setting: `name`, which starts with OPENMX_.
 pub fn setting(comptime name: [:0]const u8) ?[*:0]const u8 {
@@ -121,14 +120,8 @@ pub fn makeDirs(path: [:0]u8) void {
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
 /// puts `bin/openmx` beside `libexec/openmx`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
-    if (builtin.os.tag == .macos) {
-        var n: u32 = buf.len;
-        if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
-    } else {
-        const n = std.os.linux.readlink("/proc/self/exe", buf, buf.len);
-        if (@as(isize, @bitCast(n)) <= 0) return error.NameTooLong;
-        buf[n] = 0;
-    }
+    var n: u32 = buf.len;
+    if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
     return dirname(try resolve(buf));
 }
 
@@ -147,19 +140,6 @@ fn dirname(path: []const u8) ![]const u8 {
 
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
 
-/// `bytes` into the file at `path`, whole or not at all: written beside it and renamed over it.
-pub fn writeFileAtomic(path: []const u8, bytes: []const u8) void {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return;
-    const t = std.fmt.bufPrintSentinel(&tbuf, "{s}.{d}.tmp", .{ path, std.c.getpid() }, 0) catch return;
-    const fd = std.c.open(t, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return;
-    writeAll(fd, bytes);
-    _ = std.c.close(fd);
-    if (std.c.rename(t, z) != 0) _ = std.c.unlink(t);
-}
-
 pub const Mutex = struct {
     m: std.c.pthread_mutex_t = .{},
 
@@ -173,84 +153,13 @@ pub const Mutex = struct {
 };
 
 /// Runs `work(ctx, i)` for every i below `count`, over all the CPUs, and returns when the last is done: GCD's
-/// dispatch_apply on macOS, a pool of workers kept waiting between calls elsewhere.
+/// dispatch_apply.
 pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void {
-    if (builtin.os.tag == .macos) return dispatch_apply_f(count, null, ctx, work);
-    pool.run(count, ctx, work);
+    dispatch_apply_f(count, null, ctx, work);
 }
 
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
-const Pool = struct {
-    const Work = *const fn (?*anyopaque, usize) callconv(.c) void;
-
-    /// One call at a time.
-    call: Mutex = .{},
-    lock: Mutex = .{},
-    wake: std.c.pthread_cond_t = .{},
-    done: std.c.pthread_cond_t = .{},
-    started: bool = false,
-    workers: usize = 0,
-    generation: u64 = 0,
-    finished: usize = 0,
-    next: std.atomic.Value(usize) = .init(0),
-    count: usize = 0,
-    ctx: ?*anyopaque = null,
-    work: ?Work = null,
-
-    fn run(self: *Pool, count: usize, ctx: ?*anyopaque, work: Work) void {
-        self.call.lock();
-        defer self.call.unlock();
-        if (!self.started) {
-            self.started = true;
-            const cpus = std.Thread.getCpuCount() catch 1;
-            for (1..@min(cpus, 16)) |_| {
-                const t = std.Thread.spawn(.{}, loop, .{self}) catch break;
-                t.detach();
-                self.workers += 1;
-            }
-        }
-        self.lock.lock();
-        self.count = count;
-        self.ctx = ctx;
-        self.work = work;
-        self.finished = 0;
-        self.next.store(0, .release);
-        self.generation += 1;
-        _ = std.c.pthread_cond_broadcast(&self.wake);
-        self.lock.unlock();
-        self.claim();
-        self.lock.lock();
-        while (self.finished < self.workers) _ = std.c.pthread_cond_wait(&self.done, &self.lock.m);
-        self.lock.unlock();
-    }
-
-    /// Takes indices until none are left.
-    fn claim(self: *Pool) void {
-        while (true) {
-            const i = self.next.fetchAdd(1, .acq_rel);
-            if (i >= self.count) return;
-            self.work.?(self.ctx, i);
-        }
-    }
-
-    fn loop(self: *Pool) void {
-        var seen: u64 = 0;
-        while (true) {
-            self.lock.lock();
-            while (self.generation == seen) _ = std.c.pthread_cond_wait(&self.wake, &self.lock.m);
-            seen = self.generation;
-            self.lock.unlock();
-            self.claim();
-            self.lock.lock();
-            self.finished += 1;
-            if (self.finished == self.workers) _ = std.c.pthread_cond_signal(&self.done);
-            self.lock.unlock();
-        }
-    }
-};
-
-var pool: Pool = .{};
 
 test "onlyFile takes the one match, none, or refuses to choose among several" {
     const a = std.testing.allocator;

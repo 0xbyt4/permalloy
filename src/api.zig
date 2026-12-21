@@ -8,7 +8,7 @@ const chat = @import("chat.zig");
 const model = @import("model.zig");
 const state = @import("state.zig");
 const sample = @import("sample.zig");
-const vision = if (@import("gpu.zig").is_cuda) @import("vision_none.zig") else @import("vision.zig");
+const vision = @import("vision.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const Value = std.json.Value;
 

@@ -15,10 +15,6 @@ pub const Macro = metal.Macro;
 pub const MATVEC_MAX_ROWS = 8;
 const SIMD_WIDTH = 32;
 const SIMDGROUPS = 2;
-/// Warps a CUDA matvec block puts in flight.
-const CUDA_WARPS = 4;
-/// The blocks of a matvec's grid a multiprocessor holds (kernels/cuda/matvec.cu): its warps loop over the rows.
-const CUDA_BLOCKS = 8;
 /// Simdgroups a matvec should put in flight before it starts packing rows.
 const MIN_SIMDGROUPS = 512;
 
@@ -38,24 +34,19 @@ pub const Conv = struct { ch: usize, taps: usize, slots: usize, slot: usize };
 
 /// The chunk family's tile (kernels/gemm.metal): rows by outputs a threadgroup of the matrix units takes, and its
 /// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
-pub const GEMM_ROWS = if (metal.is_cuda) 128 else 64;
-/// CUDA's integer `gemm`: the rows a block takes, and the K its steps (kernels/cuda/imma.cuh) divide.
-pub const GEMM_INT_ROWS = 64;
-pub const INT_K = 128;
+pub const GEMM_ROWS = 64;
 /// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
 pub const MOE_TILE_ROWS = 64;
 /// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
 /// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
 pub const MOE_SIMD_TILE_ROWS = 32;
 pub const MOE_SMALL_TILE_ROWS = 8;
-/// A short chunk's on CUDA: an expert gets only a few of its rows.
-pub const MOE_CUDA_SMALL_TILE_ROWS = 16;
 const MOE_SIMD_STEP = 32;
 /// Rows a `qgemm` threadgroup takes: the weight rows are decoded once per that many.
 pub const QGEMM_ROWS = 32;
-/// Outputs and simdgroups of a `gemm` threadgroup. On CUDA (kernels/cuda/gemm.cu) 8 warps take 64 x 128, or 64 x 64.
-const GEMM_COLS = if (metal.is_cuda) 128 else 64;
-const GEMM_SIMDGROUPS = if (metal.is_cuda) 8 else 4;
+/// Outputs and simdgroups of a `gemm` threadgroup.
+const GEMM_COLS = 64;
+const GEMM_SIMDGROUPS = 4;
 
 pub const Mat = struct {
     ty: GgmlType,
@@ -81,8 +72,6 @@ pub const Mat = struct {
     pair: bool = false,
     /// `.conv`: its shape. Buffers 3 the conv's weights, 4 its state, 5 the control block.
     conv: ?Conv = null,
-    /// CUDA: buffer 1 holds the activations as `quantX` made them, for the integer kernel (`dp4a`), not as floats.
-    quantized: bool = false,
 };
 
 /// Whether a K-quant's units, wider than 32 weights, would leave lanes of a simdgroup idle on rows this short:
@@ -159,7 +148,7 @@ pub const Kernels = struct {
     /// Whether a bank over `m` tokens of `picks` experts each can read an expert once for all the tokens that picked
     /// it (kernels/matvec_share.metal): a simdgroup's lanes look at every pick of the forward, two a lane.
     pub fn shares(self: *Kernels, m: usize, picks: usize) bool {
-        return !metal.is_cuda and self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
+        return self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
     }
 
     /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
@@ -167,7 +156,6 @@ pub const Kernels = struct {
     /// weight (`pair`), 4 the picks.
     pub fn matvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and (o.picks > 0 or o.m <= MATVEC_MAX_ROWS) and o.k % unitElems(o.ty) == 0);
-        if (metal.is_cuda) return self.matvecCuda(o);
         // M1/M2 (no Dynamic Caching) thrash L1 on stride-256B x reads and spill on multi-row plain matvecs: use
         // coalesced 16-lanes/block K-quant matvec (kernels/matvec_k.h) and split M across grid.z for wide batches.
         const dyn = self.dev.dynamicCaching();
@@ -236,80 +224,9 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
-    /// Bytes of codebook a type's `dp4a` kernel stages in shared memory (kernels/cuda/dp4a.cuh), or null where it has
-    /// no integer dot product.
-    fn dp4aGrid(ty: GgmlType) ?usize {
-        return switch (ty) {
-            .q8_0, .q4_k, .q5_k, .iq4_xs => 0,
-            .iq2_xxs, .iq3_xxs => 2048,
-            .iq3_s => 2048,
-            .iq2_xs => 4096,
-            .iq1_s, .iq1_m, .iq2_s => 8192,
-            else => null,
-        };
-    }
-
-    /// Whether a bank or weight of `ty` runs in integers on the matrix units (`moeGather`'s `moe_mma`, `gemmInt`): the
-    /// type has the matvec's dot product.
-    pub fn intMma(ty: GgmlType) bool {
-        if (!metal.is_cuda) return false;
-        return (dp4aGrid(ty) orelse return false) <= 47 * 1024;
-    }
-
-    /// Whether `matvecCuda` runs `o` in integers against the activations quantized to 8 bits (`quantX`): its type has
-    /// the dot product, its rows' slices of 32 weights divide among the lanes, and the codebook fits a block's static
-    /// shared memory.
-    pub fn dp4a(o: Mat) bool {
-        if (!metal.is_cuda) return false;
-        const grid = dp4aGrid(o.ty) orelse return false;
-        const slices = o.k / 32;
-        return o.k % 32 == 0 and (slices >= 32 or std.math.isPowerOfTwo(slices)) and grid <= 47 * 1024;
-    }
-
-    /// The activation rows `o` multiplies, which `quantX` quantizes.
-    pub fn quantRows(o: Mat) usize {
-        return if (o.picks > 0) o.m * o.picks / (if (o.own_rows) 1 else o.picks) else o.m;
-    }
-
-    /// The `rows` rows of `k` floats or, `half_in`, halfs, `xs` apart, as the records an integer matvec or MoE bank reads
-    /// (kernels/cuda/quant_x.cu), `k / 32 * 48` bytes a row. Buffers: 0 the values, 1 the records.
-    pub fn quantX(self: *Kernels, k: usize, xs: usize, rows: usize, half_in: bool) !Launch {
-        const p = try self.get("quant_x", &.{
-            .{ .name = "K", .value = @intCast(k) },       .{ .name = "XS", .value = @intCast(xs) },
-            .{ .name = "XR", .value = @intCast(rows) },   .{ .name = "XH", .value = @intFromBool(half_in) },
-        });
-        return .{ .pipeline = p, .groups = .{ (rows * (k / 32) + 15) / 16, 1, 1 }, .group = .{ 128, 1, 1 } };
-    }
-
-    /// `matvec` on CUDA (kernels/cuda/matvec.cu): a warp an output row at a time, `CUDA_WARPS` warps a block.
-    fn matvecCuda(self: *Kernels, o: Mat) !Launch {
-        var macros: std.ArrayList(Macro) = .empty;
-        defer macros.deinit(self.gpa);
-        try macros.appendSlice(self.gpa, &.{
-            .{ .name = "TY", .value = @backingInt(o.ty) },      .{ .name = "K", .value = @intCast(o.k) },
-            .{ .name = "N", .value = @intCast(o.n) },           .{ .name = "M", .value = @intCast(o.m) },
-            .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
-            .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
-            .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
-            .{ .name = "PAIR", .value = @intFromBool(o.pair) },
-            .{ .name = "DP4A", .value = @intFromBool(o.quantized) },
-        });
-        if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
-            .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
-            .{ .name = "SLOTS", .value = @intCast(c.slots) }, .{ .name = "SLOT", .value = @intCast(c.slot) },
-        });
-        if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
-        if (wantsSlices(unitElems(o.ty), o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
-        const p = try self.get("matvec", macros.items);
-        const tasks = o.n * (if (o.picks > 0) o.m * o.picks else 1);
-        const blocks = @min((tasks + CUDA_WARPS - 1) / CUDA_WARPS, self.dev.cores() * CUDA_BLOCKS);
-        return .{ .pipeline = p, .groups = .{ 1, blocks, 1 }, .group = .{ SIMD_WIDTH, CUDA_WARPS, 1 } };
-    }
-
     /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
     /// normed streams, 3 out [m, dim].
     pub fn hcMix(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
-        if (metal.is_cuda) return self.hcMixCuda(ty, low, dim, hc, m, xs);
         const raw_unit = unitElems(ty);
         const want_slices = wantsSlices(raw_unit, low);
         // On GPUs with Dynamic Caching (M3+), packing wide-unit K-quants (e.g. Q4_K UNIT=64 -> 2 outputs/simdgroup)
@@ -337,33 +254,13 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ 1, (dim + per_tg - 1) / per_tg, 1 }, .group = .{ SIMD_WIDTH, SIMDGROUPS, 1 } };
     }
 
-    /// `hcMix` on CUDA (kernels/cuda/hc_mix.cu): a warp packs `32 / (hc * units)` outputs, which needs the low rank's units
-    /// to be a power of two that fit: the weight's wide units, or their 32-weight slices, whichever does.
-    fn hcMixCuda(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
-        const raw_unit = unitElems(ty);
-        const slices = !(low % raw_unit == 0 and std.math.isPowerOfTwo(low / raw_unit) and hc * (low / raw_unit) <= SIMD_WIDTH);
-        const lanes = hc * low / (if (slices) 32 else raw_unit);
-        var macros: std.ArrayList(Macro) = .empty;
-        defer macros.deinit(self.gpa);
-        try macros.appendSlice(self.gpa, &.{
-            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) },
-            .{ .name = "N", .value = @intCast(hc * dim) }, .{ .name = "M", .value = @intCast(m) },
-            .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "HC", .value = @intCast(hc) },
-            .{ .name = "DIM", .value = @intCast(dim) },
-        });
-        if (slices) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
-        const p = try self.get("hc_mix", macros.items);
-        const per_block = CUDA_WARPS * (SIMD_WIDTH / lanes);
-        return .{ .pipeline = p, .groups = .{ 1, (dim + per_block - 1) / per_block, 1 }, .group = .{ SIMD_WIDTH, CUDA_WARPS, 1 } };
-    }
-
     /// out[rows, n] = act(a[rows, k] b[n, k]^T) on the matrix units, a and b halfs, out floats or, `half_out`, halfs
     /// (kernels/gemm.metal), `per` rows a token. Buffers:
     /// 0 a, 1 b, 2 out, 3 what the activation reads, 4 the control block. The grid's y counts GEMM_ROWS rows.
     pub fn gemm(self: *Kernels, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
         // Half as wide a tile where that leaves fewer idle columns: the hyper-connections' 260 outputs.
         const cols: usize = if ((n - 1) % GEMM_COLS < GEMM_COLS / 2) GEMM_COLS / 2 else GEMM_COLS;
-        const simdgroups = if (metal.is_cuda) GEMM_SIMDGROUPS else GEMM_SIMDGROUPS * cols / GEMM_COLS;
+        const simdgroups = GEMM_SIMDGROUPS * cols / GEMM_COLS;
         const p = try self.get("gemm", &.{
             .{ .name = "K", .value = @intCast(k) },         .{ .name = "N", .value = @intCast(n) },
             .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "HC", .value = @intCast(hc) },
@@ -373,21 +270,6 @@ pub const Kernels = struct {
             self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + cols - 1) / cols, 1, 1 }, .group = .{ SIMD_WIDTH * simdgroups, 1, 1 } };
-    }
-
-    /// `gemm` in integers on the matrix units (kernels/cuda/gemm_mma.cu), for a type `intMma` takes and a `k` that
-    /// `INT_K` divides: buffer 0 holds `quantX`'s records of the rows, buffer 1 the weight's own blocks. The grid's y
-    /// counts GEMM_INT_ROWS rows.
-    pub fn gemmInt(self: *Kernels, ty: GgmlType, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
-        std.debug.assert(k % INT_K == 0);
-        const p = try self.get("gemm_mma", &.{
-            .{ .name = "TY", .value = @backingInt(ty) },    .{ .name = "K", .value = @intCast(k) },
-            .{ .name = "N", .value = @intCast(n) },         .{ .name = "ACT", .value = @intFromEnum(act) },
-            .{ .name = "HC", .value = @intCast(hc) },       .{ .name = "LOW", .value = @intCast(low) },
-            .{ .name = "TR", .value = GEMM_INT_ROWS },      .{ .name = "HOUT", .value = @intFromBool(half_out) },
-            .{ .name = "PER", .value = @intCast(per) },
-        });
-        return .{ .pipeline = p, .groups = .{ (n + 63) / 64, 1, 1 }, .group = .{ 128, 1, 1 } };
     }
 
     /// `gemm` split across `sk` K-slices on the matrix units for short chunks where small N starves wide GPUs:
@@ -440,19 +322,9 @@ pub const Kernels = struct {
     /// An MoE bank over a chunk's pairs sorted by expert (kernels/moe_gather.metal): `n` outputs
     /// an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
     /// 5 the order, 6 the runs. The grid's y counts tiles of `tile` rows (one of the MOE_*_TILE_ROWS).
-    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize, xt: usize) !Launch {
+    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize) !Launch {
         std.debug.assert(k % 64 == 0 and n % 64 == 0);
         const cols: usize = if (pair) 32 else 64;
-        if (intMma(ty)) {
-            // x is `quantX`'s records: a token's, of which each of `xt` pairs reads one, or (0) a sorted pair's own.
-            const p = try self.get("moe_mma", &.{
-                .{ .name = "TY", .value = @backingInt(ty) },    .{ .name = "K", .value = @intCast(k) },
-                .{ .name = "N", .value = @intCast(n) },         .{ .name = "EXPERTS", .value = @intCast(experts) },
-                .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
-                .{ .name = "TR", .value = @intCast(tile) },     .{ .name = "XT", .value = @intCast(xt) },
-            });
-            return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
-        }
         const shape: Macro = if (tile <= MOE_SIMD_TILE_ROWS) .{ .name = "NK", .value = MOE_SIMD_STEP } else self.run();
         const p = try self.get("moe_gather", &.{
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
@@ -464,8 +336,6 @@ pub const Kernels = struct {
     }
 
     fn dequantThreads(ty: GgmlType, n: usize) usize {
-        // kernels/cuda/dequant.cu has the one layout: a thread a decode unit.
-        if (metal.is_cuda) return n / (if (ty.isQuantized()) ty.unitElems() else 4);
         return switch (ty) {
             .q8_0 => n / 4,
             .q4_k, .q5_k, .q6_k, .iq4_xs => n / 8,
@@ -544,7 +414,7 @@ pub const Kernels = struct {
             self.lock.unlock();
             return p;
         }
-        const src = self.source(if (metal.is_cuda) "cuda/" ++ file ++ ".cu" else file ++ ".metal") catch |e| {
+        const src = self.source(file ++ ".metal") catch |e| {
             self.lock.unlock();
             return e;
         };
