@@ -18,6 +18,12 @@ struct Ctl {
     // The slot of the recurrent state the forward starts from. A state has SLOTS of them, so a forward can be cut
     // back to its first rows: it leaves the state after row m in slot min(m, SLOTS - 1).
     uint cur;
+    // OPENMX_GDN_LAZY (kernels/gdn_log.h): the slot of GatedDeltaNet's base state, the log's entries to do to it first,
+    // and whether the base then takes them.
+    uint base;
+    uint log_at;
+    uint log_n;
+    uint log_flush;
     uint ids[MAX_ROWS];
     // Rope angles of each row's position, and of the first position of the QSA block a row completes.
     float cos[MAX_ROWS][ROPE_PAIRS];
