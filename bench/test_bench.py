@@ -52,10 +52,20 @@ class BenchTest(unittest.TestCase):
             for r in w["runs"]:
                 self.assertEqual(r["cached_tokens"], 0, name)
                 self.assertEqual(r["completion_tokens"], 40, name)
+                if name == "long":
+                    continue
                 # The fake server sleeps once a token, and each sleep runs a little long, so it measures below
                 # its nominal rate. Sleep overshoot and HTTP overhead only make it look slower, never faster.
                 self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
                 self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
+                self.assertIsNone(r["generate_note"], name)
+        # The long prompt takes longer to read (over 1.2 s) than its 40-token reply takes to make (0.2 s): the
+        # generation rate is not reported, and the summary has none.
+        for r in result["workloads"]["long"]["runs"]:
+            self.assertIsNone(r["generate_tok_s"])
+            self.assertGreater(r["generate_s"], 0)
+            self.assertIn("short reply", r["generate_note"])
+        self.assertIsNone(result["workloads"]["long"]["summary"]["generate_tok_s"]["median"])
         long_run = result["workloads"]["long"]["runs"][0]
         self.assertGreater(long_run["prompt_tokens"], 5000)
         self.assertLess(long_run["prompt_tok_s"], 4000 * 1.05)

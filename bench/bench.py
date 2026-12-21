@@ -299,6 +299,7 @@ def measure(endpoint, w, run, args, log):
         "first_output_s": None if full["first_output_s"] is None else round(full["first_output_s"], 4),
         "generate_s": None,
         "generate_tok_s": None,
+        "generate_note": None,
         "finish_reason": full["finish_reason"],
         "tool_calls": full["tool_calls"],
         "output_chars": full["output_chars"],
@@ -310,7 +311,12 @@ def measure(endpoint, w, run, args, log):
     generated = None if completion is None else completion - (pu.get("completion_tokens") or 0)
     if generated and generated > 0 and generate_s > 0:
         result["generate_s"] = round(generate_s, 4)
-        result["generate_tok_s"] = round(generated / generate_s, 2)
+        # The generation time is the difference of two requests' times. When it is shorter than the prompt time,
+        # the run-to-run spread of the prompt time is a large part of it, and the rate is not reliable.
+        if generate_s >= probe["total_s"]:
+            result["generate_tok_s"] = round(generated / generate_s, 2)
+        else:
+            result["generate_note"] = "short reply: generation took less time than the prompt; rate not reported"
     if not full["usage"] or not probe["usage"]:
         log(f"warning: {w['name']} run {run}: the server sent no usage; token rates are null")
     # A prefix cache may still serve the few template tokens before the tag; more than that means a stale result.
