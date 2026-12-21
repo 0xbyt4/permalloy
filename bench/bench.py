@@ -437,7 +437,7 @@ def next_turn(messages, reply, keep_reasoning):
 
 def measure_turns(endpoint, w, run, args, log):
     """One run of the two-turn workload: turn 1 in full, then turn 2's prompt (1 token asked). See bench/README.md."""
-    first_body = request_body(w, tag_for(args.tag, w["name"], run, "turn1"), args.model, args.seed, w["max_tokens"], args.temperature, args.thinking)
+    first_body = request_body(w, tag_for(args.tag, w["name"], run, "turn1"), args.model, args.seed, w["max_tokens"], sampling(args), args.thinking)
     first = endpoint.stream_chat(first_body)
     second_body = dict(first_body)
     second_body["messages"] = next_turn(first_body["messages"], first["message"], not args.drop_reasoning)
