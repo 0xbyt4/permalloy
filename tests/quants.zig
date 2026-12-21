@@ -1814,3 +1814,125 @@ test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-
     // The pool of 8 made full sharing happen for every row count: 8 distinct experts, 3 times each at least.
     for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
 }
+
+test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, as the CPU does, and hands the next pass its token row and its grids or none" {
+    const model = openmx.model;
+    const sample = openmx.sample;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(71);
+    const rng = prng.random();
+    const below = 3000;
+    const specials = 20;
+    const special_from = 9000;
+    const far_n = 37;
+    const places = below + specials + far_n;
+    const dim = 8;
+    const steps = 5;
+    const pipe = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = sample.max_cands } });
+    const logits = try g.dev.buffer(places * 4);
+    const far = try g.dev.buffer(far_n * 4);
+    const pick = try g.dev.buffer(@sizeOf(model.Pick));
+    const drawn = try g.dev.buffer(2 * @sizeOf(model.Drawn));
+    const embd = try g.dev.buffer((below + specials) * dim * 2);
+    const far_embd = try g.dev.buffer(far_n * dim * 2);
+    const row = try g.dev.buffer(dim * 2);
+    const plan = try g.dev.buffer(steps * 12);
+    const grids = try g.dev.buffer(steps * 12);
+    const bufs = [_]metal.Buffer{ logits, far, pick, drawn, drawn, embd, far_embd, row, plan, grids };
+    defer for (bufs, 0..) |b, i| if (i != 4) b.deinit();
+    for (far.as(u32), 0..) |*id, i| id.* = @intCast(4000 + 7 * i);
+    for (embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 31);
+    for (far_embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 57 + 5);
+    for (plan.as(u32), 0..) |*v, i| v.* = @intCast(i + 1);
+    const orders = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &.{ .top_k, .temperature, .top_p }, &.{ .min_p, .temperature }, &.{ .top_k, .top_p, .min_p, .temperature } };
+    for (0..60) |trial| {
+        // Whole and half steps, so that ties are common.
+        for (logits.as(f32)) |*v| v.* = @round(rng.floatNorm(f32) * 4) / 2;
+        // A clear winner now and then, in each part of the list.
+        if (trial % 4 == 1) logits.as(f32)[rng.uintLessThan(usize, below)] = 30;
+        if (trial % 4 == 2) logits.as(f32)[below + rng.uintLessThan(usize, specials)] = 30;
+        if (trial % 4 == 3) logits.as(f32)[below + specials + rng.uintLessThan(usize, far_n)] = 30;
+        const sp = sample.Sampler{ .temperature = 0.7 + 0.1 * @as(f32, @floatFromInt(trial % 5)), .top_k = if (trial % 3 == 0) 0 else 20, .top_p = 0.9, .min_p = 0.05, .rng = .init(1), .order = orders[trial % orders.len] };
+        const o = &pick.as(model.Pick)[0];
+        o.* = sp.forGpu().?;
+        o.places = places;
+        o.below = below;
+        o.special_from = special_from;
+        o.specials = specials;
+        o.keep = sample.max_cands;
+        o.chain = 0.4;
+        o.least = if (trial % 2 == 0) 0 else 0.35;
+        o.u = rng.float(f32);
+        o.last = @intFromBool(trial % 7 == 6);
+        drawn.as(model.Drawn)[0].run = 0.9;
+        @memset(grids.as(u32), 99);
+        try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &bufs, &.{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0 });
+
+        // The CPU's: the places sorted best first, the lower place on a tie, then the sampler's own `propose`.
+        var order: [places]u32 = undefined;
+        for (&order, 0..) |*p, i| p.* = @intCast(i);
+        std.mem.sort(u32, &order, logits.as(f32), struct {
+            fn better(l: []f32, a: u32, b: u32) bool {
+                return l[a] > l[b] or (l[a] == l[b] and a < b);
+            }
+        }.better);
+        var cands: [sample.max_cands]model.Cand = undefined;
+        for (&cands, order[0..sample.max_cands]) |*c, p| c.* = .{ .id = if (p < below) p else if (p < below + specials) special_from + p - below else far.as(u32)[p - below - specials], .logit = logits.as(f32)[p] };
+        var q: sample.Proposal = .{};
+        sp.propose(&cands, &q);
+        const d = &drawn.as(model.Drawn)[1];
+        try std.testing.expectEqual(q.n, d.n);
+        try std.testing.expectEqualSlices(u32, q.ids[0..q.n], d.ids[0..q.n]);
+        for (q.p[0..q.n], d.p[0..q.n]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+        // The draw: the first candidate the chances up to it exceed `u`.
+        var sum: f64 = 0;
+        const at = for (d.p[0..q.n], 0..) |p, i| {
+            sum += p;
+            if (sum > o.u + 1e-6) break i;
+        } else q.n - 1;
+        if (@abs(sum - o.u) > 1e-5 and @abs(sum - d.p[at] - o.u) > 1e-5) try std.testing.expectEqual(d.ids[at], d.id);
+        const own = std.mem.indexOfScalar(u32, d.ids[0..q.n], d.id).?;
+        try std.testing.expectApproxEqAbs(0.9 * d.p[own], d.run, 1e-5);
+        const worth = 0.9 * d.p[0] >= o.least;
+        try std.testing.expectEqual(@as(u32, @intFromBool(worth)), d.kept);
+        const more = worth and o.last == 0 and d.run >= o.chain;
+        try std.testing.expectEqual(@as(u32, @intFromBool(more)), d.more);
+        for (grids.as(u32), plan.as(u32)) |a, b| try std.testing.expectEqual(if (more) b else 0, a);
+        const p = order[own];
+        const want = if (p < below + specials) embd.as(u16)[p * dim ..][0..dim] else far_embd.as(u16)[(p - below - specials) * dim ..][0..dim];
+        try std.testing.expectEqualSlices(u16, want, row.as(u16)[0..dim]);
+    }
+}
+
+test "a token's rows through one matvec (OPENMX_PER_ONCE) leave the outputs of a matvec a row, bit for bit: every type, 4 and 8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(83);
+    const rng = prng.random();
+    const k = 4096;
+    const n = 64;
+    inline for (all_types) |ty| {
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        for ([_]usize{ 4, 8 }) |m| {
+            const x = try g.dev.buffer(m * k * 4);
+            defer x.deinit();
+            for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+            const together = try g.dev.buffer(m * n * 4);
+            defer together.deinit();
+            const apart = try g.dev.buffer(m * n * 4);
+            defer apart.deinit();
+            try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, together }, &.{ 0, 0, 0 });
+            for (0..m) |i| try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n }), &.{ w, x, apart }, &.{ 0, i * k * 4, i * n * 4 });
+            try std.testing.expectEqualSlices(u32, apart.as(u32), together.as(u32));
+        }
+    }
+}
