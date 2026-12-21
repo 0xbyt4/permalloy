@@ -196,7 +196,8 @@ pub const Slot = struct {
                 wide_rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - wide_rate.*) / 32;
             }
             if (md.draft_log and !self.copying) {
-                std.debug.print("draftlog {d} {d:.4} {d:.4} {d}\n", .{ self.row + 1, self.chance[self.row], self.top_chance[self.row], @intFromBool(came) });
+                const q = &self.proposals[self.row];
+                std.debug.print("draftlog {d} {d:.4} {d:.4} {d} {d} {d:.4}\n", .{ self.row + 1, self.chance[self.row], self.top_chance[self.row], @intFromBool(came), rankIn(q, token), q.of(token) });
             }
             const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
@@ -804,6 +805,18 @@ pub const Slot = struct {
             }
         }
         return keep + 1;
+    }
+
+    /// The place of `token` among the head's candidates by their chance (0: its best; -1: not among them), for
+    /// OPENMX_DRAFTLOG: how often the token that came was the head's second or third pick says what drafting more
+    /// than one candidate at a place could gain.
+    fn rankIn(q: *const sample.Proposal, token: u32) i32 {
+        const w = for (q.ids[0..q.n], q.p[0..q.n]) |id, p| {
+            if (id == token) break p;
+        } else return -1;
+        var above: i32 = 0;
+        for (q.p[0..q.n]) |p| above += @intFromBool(p > w);
+        return above;
     }
 
     fn chanceBin(chance: f32) usize {
@@ -1606,6 +1619,16 @@ test "copied drafts past the draft rows give the same greedy tokens in fewer for
     try std.testing.expectEqual(@as(usize, 1), most[0]);
     try std.testing.expect(most[1] > 1);
     try std.testing.expect(forwards[1] < forwards[0]);
+}
+
+test "a token's place among the head's candidates" {
+    var q = sample.Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 7, 4, 9 };
+    q.p[0..3].* = .{ 0.2, 0.5, 0.3 };
+    try std.testing.expectEqual(@as(i32, 0), Slot.rankIn(&q, 4));
+    try std.testing.expectEqual(@as(i32, 1), Slot.rankIn(&q, 9));
+    try std.testing.expectEqual(@as(i32, 2), Slot.rankIn(&q, 7));
+    try std.testing.expectEqual(@as(i32, -1), Slot.rankIn(&q, 5));
 }
 
 /// Wide copy rounds over the copy toy (`RH.copyTarget`): a prompt of the toy's cycle with two of its edits, then a
