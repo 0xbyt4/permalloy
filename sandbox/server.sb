@@ -6,7 +6,7 @@
 ;     -D BINARY=<the openmx binary> -D KERNELS=<its kernels folder, as a real path> \
 ;     -D KERNELS_LINK=<the binary's folder>/kernels \
 ;     -D MODEL_DIR=<a folder that holds the model, the vision tower and the n-gram table> \
-;     -D USER_CACHE="$(getconf DARWIN_USER_CACHE_DIR)" \
+;     -D USER_CACHE="$(realpath "$(getconf DARWIN_USER_CACHE_DIR)")" \
 ;     <the openmx binary> <model.gguf> --port 8080 ...
 (deny default)
 
@@ -47,9 +47,16 @@
 ; library in the user's cache folder (com.apple.metalfe); the kernels compile only with those modules. Metal looks at
 ; the cache folder (its metadata) and gives the compiler a read-write extension for it. The server itself cannot
 ; read or write the folder: the profile honours no extension.
+; USER_CACHE must be the real path (/private/var/...): getconf gives /var/..., a symlink, and a rule on that path
+; does not match.
 (allow file-read-metadata (literal (param "USER_CACHE")))
 (allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read-write")
                                          (subpath (string-append (param "USER_CACHE") "/com.apple.metalfe"))))
+; The same for com.apple.gpuarchiver, a second Metal cache folder in USER_CACHE. Without this rule Metal logs
+; "sandbox_extension_issue_file failed" for it at every start. The extension is for Metal's services outside the
+; sandbox; the server still cannot read or write the folder, as the profile honours no extension.
+(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read-write")
+                                         (subpath (string-append (param "USER_CACHE") "/com.apple.gpuarchiver"))))
 
 ; No other program: only the binary itself may be exec'd (sandbox-exec execs it). No rule allows a fork, so the
 ; model downloader (curl) cannot run.
