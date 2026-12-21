@@ -568,6 +568,17 @@ def server_rate(timings, n_key, ms_key):
     return None
 
 
+def reply_rate(r):
+    """The progress line's generation rate: the client's, and the server's clock beside it when the server sends
+    one. When the client rate is not reported (a short reply), the server's still is."""
+    client, server = r["generate_tok_s"], r["server_generate_tok_s"]
+    if client is None and server is not None:
+        return f"{server} tok/s by the server's clock (client rate not reported: short reply)"
+    if server is not None:
+        return f"{client} tok/s (server {server})"
+    return f"{client} tok/s"
+
+
 def measure(endpoint, w, run, args, log):
     """One run of one workload: a prompt-only request, then the full request. See bench/README.md."""
     probe = endpoint.stream_chat(
@@ -613,6 +624,8 @@ def measure(endpoint, w, run, args, log):
             result["generate_tok_s"] = round(generated / generate_s, 2)
         else:
             result["generate_note"] = "short reply: generation took less time than the prompt; rate not reported"
+            if result["server_generate_tok_s"] is not None:
+                result["generate_note"] += "; use server_generate_tok_s"
     drafts = draft_counters(full)
     if drafts:
         result["drafts"] = drafts
@@ -1047,7 +1060,7 @@ def main(argv=None):
                     r = measure(endpoint, w, run, args, log)
                     log(
                         f"{name:6} run {run}: prompt {r['prompt_tokens']} tok at {r['prompt_tok_s']} tok/s, "
-                        f"reply {r['completion_tokens']} tok at {r['generate_tok_s']} tok/s ({r['finish_reason']})"
+                        f"reply {r['completion_tokens']} tok at {reply_rate(r)} ({r['finish_reason']})"
                     )
                 runs.append(r)
             results[name] = {"runs": runs, "summary": summary(runs)}
