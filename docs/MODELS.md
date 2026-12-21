@@ -72,11 +72,13 @@ Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO pack
 The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hugging Face repository
 `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `38e9fe264223145a2c0b52e77d569da0a1161e9f`.
 
-- Hub repository and revision: the weights file at this revision is the measured file (same SHA-256). An
-  earlier revision, `97be0ad8caca2bdc547333da095d8551bc8019c2`, holds a different weights file of the same size.
-  The n-gram tables, the vision tower and the other GSQ-RCO packs at this revision: TO VERIFY.
-- Licence of the weights, of the n-gram table and of the vision tower: TO VERIFY. Read the licence on the model
-  card before you use the files.
+- Revision: at this revision the weights file is the measured file (same SHA-256). An earlier revision,
+  `97be0ad8caca2bdc547333da095d8551bc8019c2`, holds a different weights file of the same size. The vision tower
+  and both n-gram tables are the same files in both revisions.
+- The other GSQ-RCO packs the downloader offers (IQ2_S, Q2_K_XL, IQ3_S) have the sizes in `src/models.zig` at
+  this revision. They were not measured with this engine.
+- Licence: the GSQ-RCO repository and the base Qwen4-35B-A3B model are under the Apache License 2.0. Read the
+  licence on the model card before you use the files.
 
 ## How to check the files
 
@@ -94,9 +96,9 @@ The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hu
 
 | File | SHA-256 |
 |---|---|
-| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | TO VERIFY |
-| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | TO VERIFY |
-| `mmproj-Qwen4-35B-A3B-BF16.gguf` | TO VERIFY |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | `6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033` |
+| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` |
 
 At load the engine also checks the file itself. It refuses a file whose architecture is not `qwen4exp` or that
 holds a tensor type its kernels cannot decode.
