@@ -1892,3 +1892,39 @@ test "a copied draft stops at a picture: its ids are no token a reply can have" 
     const text = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 20, 10, 11 };
     try std.testing.expectEqual(@min(out.len, 5), Slot.copied(&text, 12, &out, copy_window).n);
 }
+
+test "a copied draft takes the longest earlier run, the latest of equal ones, and none shorter than copy_match" {
+    var out: [4]u32 = undefined;
+    // The text ends "1 2 3 4" and the next token is 9. "4 9" came twice before: "1 2 3 4 9" (5 tokens) at the
+    // start and "3 4 9" (3 tokens) later. The longer run wins, though it is older.
+    const ids = [_]u32{ 1, 2, 3, 4, 9, 50, 7, 3, 4, 9, 60, 61, 1, 2, 3, 4 };
+    const long = Slot.copied(&ids, 9, &out, copy_window);
+    try std.testing.expectEqual(@as(usize, 5), long.run);
+    try std.testing.expectEqual(@as(usize, 1), long.bucket);
+    try std.testing.expectEqual(@as(usize, 4), long.n);
+    try std.testing.expectEqualSlices(u32, &.{ 50, 7, 3, 4 }, &out);
+    // Two runs of the same length: the latest one.
+    const ties = [_]u32{ 3, 4, 9, 70, 3, 4, 9, 80, 3, 4 };
+    const tie = Slot.copied(&ties, 9, &out, copy_window);
+    try std.testing.expectEqual(@as(usize, 3), tie.run);
+    try std.testing.expectEqual(@as(usize, 0), tie.bucket);
+    try std.testing.expectEqual(@as(u32, 80), out[0]);
+    // A run of 2 tokens is under copy_match: no draft.
+    const short = [_]u32{ 4, 9, 5, 6, 4 };
+    try std.testing.expectEqual(@as(usize, 0), Slot.copied(&short, 9, &out, copy_window).n);
+}
+
+test "a copied draft looks back only as far as the window" {
+    var out: [4]u32 = undefined;
+    const ids = [_]u32{ 1, 2, 3, 4, 9, 50, 7, 3, 4, 9, 60, 61, 1, 2, 3, 4 };
+    // The 5-token run ends at index 4. A window of 13 reaches it (index 4 > 16 - 13).
+    const far = Slot.copied(&ids, 9, &out, 13);
+    try std.testing.expectEqual(@as(usize, 5), far.run);
+    try std.testing.expectEqual(@as(u32, 50), out[0]);
+    // A window of 12 stops at index 4: only the later 3-token run is left.
+    const near = Slot.copied(&ids, 9, &out, 12);
+    try std.testing.expectEqual(@as(usize, 3), near.run);
+    try std.testing.expectEqualSlices(u32, &.{ 60, 61, 1, 2 }, &out);
+    // A window that holds only the text's own end: nothing to copy.
+    try std.testing.expectEqual(@as(usize, 0), Slot.copied(&ids, 9, &out, 2).n);
+}

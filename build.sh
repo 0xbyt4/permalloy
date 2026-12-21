@@ -85,7 +85,8 @@ bench)
     echo "built $OUT/$NAME-bench"
     ;;
 test)
-    for f in src/api.zig src/vision.zig src/state.zig; do
+    # A test binary runs the tests of the files its root uses: api.zig also runs sample.zig's and vision.zig's.
+    for f in src/api.zig src/state.zig src/repack.zig; do
         echo "== $f"
         # shellcheck disable=SC2086
         "$ZIG" test "$f" $FW -O ReleaseSafe
