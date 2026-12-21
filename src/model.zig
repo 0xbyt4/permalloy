@@ -1231,9 +1231,8 @@ pub const Model = struct {
     /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
     /// of a forward is what the leaf costs inside the forward (`twice`).
     twice: ?[]const u8 = null,
-    /// OPENMX_GDN_LAZY (bench): a decode forward leaves each row's update of GatedDeltaNet's state, not the state after
-    /// each row (`State.log`). The outputs are the same bits. While on, a variant of OPENMX_AB with "0" is
-    /// the forward without it. `settle` puts a state together (`copyState`).
+    /// A decode forward leaves each row's update of GatedDeltaNet's state, not the state after each row (`State.log`).
+    /// The outputs are the same bits. OPENMX_GDN_LAZY=0 (bench) turns it off; in a variant of OPENMX_AB, for its forward. `settle` puts a state together (`copyState`).
     gdn_lazy: bool = false,
     settle: ?metal.Pipeline = null,
     settle_ctl: ?Buf = null,
@@ -1489,7 +1488,7 @@ pub const Model = struct {
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
-        md.gdn_lazy = knob("OPENMX_GDN_LAZY") != null and !turnedOff("OPENMX_GDN_LAZY");
+        md.gdn_lazy = !turnedOff("OPENMX_GDN_LAZY");
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         loadPhase("open the file, the GPU and the settings", &phase);

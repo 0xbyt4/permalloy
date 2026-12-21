@@ -914,7 +914,7 @@ pub const Slot = struct {
     }
 
     /// Keeps `state`, the recurrent state after `pos` tokens (null: the slot's own).
-    fn mark(self: *Slot, md: *model.Model, periodic: bool, pos: usize, state: ?model.Recurrent) !void {
+    pub fn mark(self: *Slot, md: *model.Model, periodic: bool, pos: usize, state: ?model.Recurrent) !void {
         if (self.marks.items.len > 0 and self.marks.getLast().pos == pos) return;
         // The marks near the end of the prompt before have served: the older one's memory goes to this one.
         var near: usize = 0;
@@ -932,7 +932,7 @@ pub const Slot = struct {
 
     /// Keeps the recurrent state after the tokens the slot holds, a reply's: the oldest of two such marks gives its
     /// memory to this one.
-    fn markReply(self: *Slot, md: *model.Model) !void {
+    pub fn markReply(self: *Slot, md: *model.Model) !void {
         const pos = self.st.ids.items.len;
         var replies: usize = 0;
         for (self.marks.items) |m| replies += @intFromBool(m.reply);
@@ -979,7 +979,7 @@ pub const Slot = struct {
     }
 
     /// Cuts the slot back to its last state at or before `keep` tokens, unless it holds no more than that.
-    fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
+    pub fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
         self.dropPending(md);
         while (self.marks.items.len > 0 and self.marks.getLast().pos > keep) {
             const m = self.marks.pop().?;
