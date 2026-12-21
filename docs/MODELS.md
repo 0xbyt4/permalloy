@@ -185,7 +185,8 @@ cannot open <model dir>/<name>-00002-of-00002.gguf (FileNotFound), and no n-gram
 The tensor type is the GGUF type number. 39 is MXFP4 in ggml's numbering.
 
 Only one file set was measured with this engine: the GSQ-RCO IQ3_XXS pack in the table above. Other packs that
-pass the check load and run, but their speed and output quality with this engine are not known.
+pass the check should load, but none was run with this engine: whether they run, how fast, and with what output
+quality is not known.
 
 ## Memory
 
