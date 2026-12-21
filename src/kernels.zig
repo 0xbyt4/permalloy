@@ -484,11 +484,14 @@ pub const Kernels = struct {
             }
         }.of;
         // A weight of few rows: K split among a threadgroup's simdgroups, up to OPENMX_TILE_SPLIT (8) of them, while
-        // the weight makes no more than OPENMX_TILE_WIDE (1024) simdgroups in all.
+        // the weight makes no more than OPENMX_TILE_WIDE (1024) simdgroups in all, and while each simdgroup's tile at
+        // one unit a step and its partial sums over the `tm` rows of room fit the threadgroup's memory. By the room,
+        // not by `m`: a row's sums must not depend on how many rows the forward has.
         var split: usize = 1;
         const units = k / 32;
         if (n % 32 == 0) {
-            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0) split *= 2;
+            const per_sg = 32 * (32 + 8) * 2 + tm * 32 * 4;
+            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0 and split * 2 * per_sg <= 30 << 10) split *= 2;
         }
         // Units a step: OPENMX_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
         // parts' sums fit the threadgroup's memory.

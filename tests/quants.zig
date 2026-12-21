@@ -507,11 +507,12 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
     var prng = std.Random.DefaultPrng.init(23);
     const rng = prng.random();
     // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's; outputs ragged against a
-    // simdgroup's 32, and enough of them that K is not split (the head's 248,320) or is (a few hundred).
+    // simdgroup's 32, and enough of them that K is not split (the head's 248,320), or few (a few hundred), and a
+    // multiple of 32, which splits K among a threadgroup's simdgroups.
     const k = 2048;
     const most = 128;
     inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16 }) |ty| {
-        for ([_]usize{ 40_000 + 13, 300 }) |n| {
+        for ([_]usize{ 40_000 + 13, 300, 256 }) |n| {
             const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
             defer w.deinit();
             const ref = try gpa.alloc(f32, k * n);
@@ -552,6 +553,17 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
             defer o.deinit();
             // A wide round's readout: tiles of `tm` rows, the last one short.
             for ([_]usize{ 16, 32, 64 }) |tm| for ([_]usize{ 9, 37, 64, 104, 128 }) |rows| {
+                // A weight that splits K splits it by the room `tm` leaves in threadgroup memory: one row's tile with
+                // the same room is the one to match.
+                if (n % 32 == 0 and rows == 9) {
+                    const room = try g.dev.buffer(tm * k * 2);
+                    defer room.deinit();
+                    for (0..most) |m| {
+                        @memcpy(room.as(f16)[0..k], xv[m * k ..][0..k]);
+                        try denseTile(g, ty, k, n, 1, tm, w, room, 0, row_out);
+                        @memcpy(single.as(u32)[m * n ..][0..n], row_out.as(u32)[0..n]);
+                    }
+                }
                 @memset(o.as(u32)[0 .. most * n], 0xffffffff);
                 var at: usize = 0;
                 while (at < rows) : (at += tm) {
