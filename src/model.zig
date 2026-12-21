@@ -182,6 +182,8 @@ pub const Trial = struct {
     /// The recurrent state the forward started from.
     from: ?Recurrent = null,
     plain: []f32 = &.{},
+    /// The variants' logits, `max_rows` rows each: compared once all have run, for the GPU not to idle ahead of one.
+    got: []f32 = &.{},
     samples: std.ArrayList(Sample) = .empty,
     /// Rows of logits compared, and those not the same bits; the widest gap; the sum of the rows' KL from the plain
     /// forward's distribution, and the rows whose best token is another one.
@@ -2750,6 +2752,8 @@ pub const Model = struct {
         md.copyRecurrent(t.from.?, cur);
         const size = n * md.hp.vocab;
         if (t.plain.len < size) t.plain = try md.gpa.realloc(t.plain, max_rows * md.hp.vocab);
+        const most = max_rows * md.hp.vocab;
+        if (t.got.len == 0) t.got = try md.gpa.alloc(f32, t.variants.len * most);
         const total = t.variants.len + 1;
         const base = t.samples.items.len;
         var gpu: f64 = 0;
@@ -2774,17 +2778,7 @@ pub const Model = struct {
                 gpu = md.last_gpu;
                 wall = md.last_run;
             } else {
-                for (0..n) |r| {
-                    const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
-                    const b = got[r * md.hp.vocab ..][0..md.hp.vocab];
-                    t.compared[v - 1] += 1;
-                    if (std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) continue;
-                    t.differ[v - 1] += 1;
-                    for (a, b) |x, y| t.gap[v - 1] = @max(t.gap[v - 1], @abs(x - y));
-                    const far = Trial.divergence(a, b);
-                    t.kl[v - 1] += far.kl;
-                    t.flips[v - 1] += @intFromBool(!far.same_best);
-                }
+                @memcpy(t.got[(v - 1) * most ..][0..size], got);
                 try t.samples.append(md.gpa, .{ .rows = n, .variant = v - 1, .base = 0, .ms = md.last_gpu, .base_wall = 0, .wall = md.last_run });
             }
         }
@@ -2792,6 +2786,17 @@ pub const Model = struct {
             s.base = gpu;
             s.base_wall = wall;
         }
+        for (0..t.variants.len) |v| for (0..n) |r| {
+            const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
+            const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
+            t.compared[v] += 1;
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) continue;
+            t.differ[v] += 1;
+            for (a, b) |x, y| t.gap[v] = @max(t.gap[v], @abs(x - y));
+            const far = Trial.divergence(a, b);
+            t.kl[v] += far.kl;
+            t.flips[v] += @intFromBool(!far.same_best);
+        };
         t.turn += 1;
     }
 
