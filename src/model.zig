@@ -2673,6 +2673,22 @@ pub const Model = struct {
 
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
     /// readout too if `logits`; `Program.wide`'s readout over `out` rows.
+    var diag_nowait = false;
+    var diag_skip: ?[]const u8 = null;
+    var diag_read = false;
+    fn diagSkip(name: []const u8) bool {
+        if (!diag_read) {
+            diag_read = true;
+            diag_nowait = knob("OPENMX_DIAG_NOWAIT") != null;
+            if (knob("OPENMX_DIAG_SKIP")) |v| diag_skip = std.mem.span(v);
+        }
+        const list = diag_skip orelse return false;
+        const only = list[0] == '+';
+        var it = std.mem.splitScalar(u8, if (only) list[1..] else list, ',');
+        while (it.next()) |p| if (p.len > 0 and std.mem.indexOf(u8, name, p) != null) return !only;
+        return only;
+    }
+
     fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool, out: usize) !void {
         const hp = md.hp;
         const steps = try md.program(which);
@@ -2709,6 +2725,8 @@ pub const Model = struct {
                 cmds = md.dev.concurrent();
             }
             wait = wait or step.wait;
+            if (diagSkip(step.name) and !which.drafting()) continue;
+            if (diag_nowait and !which.drafting()) wait = false;
             var groups = step.launch.groups;
             if (step.when == .logits) {
                 if (!logits) continue;
