@@ -530,7 +530,8 @@ def parse_args(argv):
     p.add_argument("--runs", type=int, default=3, help="measured runs per workload (default %(default)s)")
     p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
     p.add_argument(
-        "--workloads", default="prose,code,copy,long,mixed,turns", help="comma-separated subset (default %(default)s)"
+        "--workloads", default="prose,code,copy,long,mixed",
+        help="comma-separated subset; 'turns' runs only when named (default %(default)s)",
     )
     p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
     p.add_argument(

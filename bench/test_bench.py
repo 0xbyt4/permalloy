@@ -47,9 +47,11 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["model"], "fake-model")
-        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed", "turns"})
+        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed"})
+        code, out, err = run(["--url", self.url, "--runs", "2", "--workloads", "turns", "--tag", "t"])
+        self.assertEqual(code, 0, err)
         # The fake server sends the reply back word for word, so turn 2 reads all of turn 1 from its cache.
-        for r in result["workloads"]["turns"]["runs"]:
+        for r in json.loads(out)["workloads"]["turns"]["runs"]:
             self.assertEqual(r["reuse_share"], 1.0)
             self.assertEqual(r["turn2_reread_tokens"], 0)
             self.assertEqual(r["turn1_tool_calls"], 1)

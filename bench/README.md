@@ -15,7 +15,7 @@ other engines on the same prompts. It needs only Python 3 and its standard libra
 
 3. Read the progress lines on standard error. Read the full result in `result.json`.
 
-The tool sends 2 requests per run, 3 runs per workload and 1 warm-up request: 37 requests with the
+The tool sends 2 requests per run, 3 runs per workload and 1 warm-up request: 31 requests with the
 defaults. It runs one request at a time.
 
 Useful options (run `--help` for all of them):
@@ -25,7 +25,7 @@ Useful options (run `--help` for all of them):
 | `--url` | `http://127.0.0.1:8080` | Server base URL. A URL that ends in `/v1` also works. |
 | `--model` | first entry of `/v1/models` | Model name to send. |
 | `--runs` | 3 | Measured runs per workload. |
-| `--workloads` | `prose,code,copy,long,mixed,turns` | Comma-separated subset. |
+| `--workloads` | `prose,code,copy,long,mixed`; `turns` runs only when you name it | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
