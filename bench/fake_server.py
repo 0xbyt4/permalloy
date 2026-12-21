@@ -4,15 +4,23 @@
 
 It counts one token per word, sleeps as long as a server with the given speeds would take, and streams
 made-up words. With `tools` in the request it answers with one call of the first tool, sent whole at the
-end as openmx sends tool calls. `POST /tokenize` counts the words of `content`, unless `no_tokenize`. Its prefix cache works as openmx's: a prompt's tokens that equal the start of an
+end as openmx sends tool calls. `POST /tokenize` is there unless `no_tokenize` (see below). Its prefix cache
+works as openmx's: a prompt's tokens that equal the start of an
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
 the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
 there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
+
+It also offers llama-server's `/tokenize`, `/detokenize` and `/completion`, as openmx does. Its tokenizer gives each word an id,
+and with `parse_special` it splits control tokens (`<|...|>`, `<think>`, `<tool_call>` and their ends) off as
+words of their own. `/completion` reads ids, caches them as the chat path does, and streams one id a chunk: the
+thought's words, then `</think>`, then the reply's words, as the first parameter of a call of the first tool
+(`<tool_call>`, `<function=...>`, `<parameter=...>` ... `</tool_call>`) when the prompt has a tools block, then `<|im_end|>` as the stop token if it fits the limit. Its last chunk carries `timings`.
 """
 
 import argparse
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +45,19 @@ def prompt_tokens(messages):
     for m in messages:
         out += message_tokens(m)
     return out + ["<assistant>"]
+
+
+CONTROL = re.compile(r"(<\|[a-z_]+\|>|</?think>|</?tool_call>)")
+
+
+def tokenize(text, special, vocab):
+    """Ids of `text`, one a word, new words getting the next id. With `special`, control tokens are words of their own."""
+    parts = CONTROL.split(text) if special else [text]
+    out = []
+    for i, part in enumerate(parts):
+        for word in [part] if special and i % 2 else part.split():
+            out.append(vocab.setdefault(word, len(vocab)))
+    return out
 
 
 def shared(a, b):
@@ -73,15 +94,86 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
         self._json(404, {"error": {"message": "not found"}})
 
+    def tokenize(self, body):
+        with self.server.lock:
+            ids = tokenize(body.get("content", ""), body.get("parse_special", True), self.server.vocab)
+        self._json(200, {"tokens": ids})
+
+    def detokenize(self, body):
+        """The ids' words, one a line: a call's tags and values then read as the Qwen4 format lays them out."""
+        with self.server.lock:
+            word = {v: k for k, v in self.server.vocab.items()}
+            if not all(isinstance(i, int) and i in word for i in body.get("tokens", [])):
+                return self._json(400, {"error": {"message": "not a token id"}})
+            text = "\n".join(word[i] for i in body["tokens"])
+        self._json(200, {"content": text})
+
+    def completion(self, body):
+        cfg = self.server.cfg
+        ids = body["prompt"]
+        with self.server.lock:
+            cached = min(len(ids) - 1, max((shared(ids, k) for k in self.server.ids_kept), default=0))
+            self.server.requests.append(body)
+            tools = self.server.vocab.get("<tools>") in ids
+            word = {v: k for k, v in self.server.vocab.items()}
+            prompt_text = " ".join(word.get(i, "") for i in ids)
+
+            def vid(w):
+                return self.server.vocab.setdefault(w, len(self.server.vocab))
+
+            reply = [vid(f"r{i}") for i in range(cfg["reasoning_tokens"])] + [vid("</think>")]
+            made = [vid(f"w{i}") for i in range(cfg["reply_tokens"])]
+            if tools:
+                # A call of the first tool, its first parameter holding the words, in the Qwen4 format.
+                name = re.search(r'"name": "([^"]+)"', prompt_text)
+                param = re.search(r'"properties": \{"([^"]+)"', prompt_text)
+                head = ["<tool_call>", f"<function={name.group(1) if name else 'tool'}>", f"<parameter={param.group(1) if param else 'value'}>"]
+                reply += [vid(w) for w in head] + made + [vid(w) for w in ("</parameter>", "</function>", "</tool_call>")]
+            else:
+                reply += made
+            stop = vid("<|im_end|>")
+        limit = int(body.get("n_predict", -1))
+        if limit < 0:
+            limit = len(reply) + 1
+        reply = reply[:limit]
+        ended = len(reply) < limit
+        if ended:
+            reply.append(stop)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        started = time.perf_counter()
+        time.sleep((len(ids) - cached) / cfg["prompt_tok_s"])
+        read = time.perf_counter()
+        for token in reply:
+            time.sleep(1 / cfg["generate_tok_s"])
+            self._event({"tokens": [token], "content": "", "stop": False})
+        with self.server.lock:
+            self.server.ids_kept.append(ids + reply)
+        done = time.perf_counter()
+        timings = {
+            "cache_n": cached,
+            "prompt_n": len(ids) - cached,
+            "prompt_ms": round((read - started) * 1000, 3),
+            "predicted_n": len(reply),
+            "predicted_ms": round((done - read) * 1000, 3),
+        }
+        if cfg.get("drafts"):
+            timings.update({"draft_n": len(reply), "draft_n_accepted": len(reply) // 2})
+        last = {"tokens": [], "content": "", "stop": True, "stop_type": "eos" if ended else "limit", "tokens_evaluated": len(ids), "timings": timings}
+        self._event(last)
+
     def do_POST(self):
         cfg = self.server.cfg
-        if self.path not in ("/v1/chat/completions", "/tokenize"):
+        if self.path in ("/tokenize", "/detokenize", "/completion"):
+            if self.path == "/tokenize" and cfg.get("no_tokenize"):
+                return self._json(404, {"error": {"message": "not found"}})
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            return {"/tokenize": self.tokenize, "/detokenize": self.detokenize, "/completion": self.completion}[self.path](body)
+        if self.path != "/v1/chat/completions":
             return self._json(404, {"error": {"message": "not found"}})
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-        if self.path == "/tokenize":
-            if cfg.get("no_tokenize"):
-                return self._json(404, {"error": {"message": "not found"}})
-            return self._json(200, {"tokens": list(range(len(words(body.get("content")))))})
         if cfg.get("key") and self.headers.get("Authorization") != f"Bearer {cfg['key']}":
             return self._json(401, {"error": {"message": "bad key"}})
         messages = body["messages"]
@@ -186,6 +278,8 @@ def serve(
     }
     server.lock = threading.Lock()
     server.kept = []
+    server.ids_kept = []
+    server.vocab = {}
     server.requests = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server

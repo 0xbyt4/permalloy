@@ -13,6 +13,7 @@ Items marked **Not confirmed** are what the code suggests, but nobody checked th
 | `POST` | `/v1/chat/completions` | OpenAI-style chat completions, with and without streaming. |
 | `POST` | `/completion` (also `/completions`) | llama-server-style completion over token ids. |
 | `POST` | `/tokenize` | Text to token ids. |
+| `POST` | `/detokenize` | Token ids to text. |
 
 Any other path returns `404`. A wrong method on any of these paths returns `405`.
 `/v1/completions` and `/v1/embeddings` do not exist.
@@ -498,7 +499,8 @@ When the reply reaches the end of the context, it ends with `finish_reason` `len
 ## POST /completion
 
 This endpoint follows llama-server's `/completion` for clients that send token ids. `/completions` is
-the same endpoint. It does not decode text: `content` is always `""`. Use `/tokenize` to get ids.
+the same endpoint. It does not decode text: `content` is always `""`. Use `/tokenize` to get ids and
+`/detokenize` to read them back as text.
 
 ```sh
 curl -s http://127.0.0.1:8080/completion \
@@ -588,6 +590,25 @@ curl -s http://127.0.0.1:8080/tokenize \
   their ids. With `false` they stay plain text.
 - `add_special` has no effect: Qwen4 adds no BOS token.
 - This endpoint does not wait for the engine lock. It answers while a generation runs.
+
+## POST /detokenize
+
+```sh
+curl -s http://127.0.0.1:8080/detokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"tokens":[9419,11,1879]}'
+```
+
+```json
+{"content":"..."}
+```
+
+(The ids in this example are placeholders.)
+
+- `tokens` must be a list of token ids. An id outside the vocabulary gives `400`.
+- Control tokens are written out as their text, for example `<|im_end|>`.
+- Bytes that do not form valid UTF-8 become U+FFFD. Decode a whole reply at once: a character can span two ids.
+- This endpoint does not wait for the engine lock.
 
 ## Using OpenAI client libraries
 
