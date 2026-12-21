@@ -1,0 +1,128 @@
+# Model files
+
+This guide lists the files the engine needs to run Qwen4-35B-A3B, where to put them, and how much memory they
+take. The engine does not ship model weights. You download them yourself.
+
+## The files
+
+The setup that all published numbers were measured with uses three files:
+
+| File | Bytes | What it is | Required |
+|---|---|---|---|
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 | The model weights: a community quant of about 3 bits a weight. | Yes |
+| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | The per-layer n-gram embedding table (PLE). The model's second part. | Yes |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 | The vision tower. It turns images into rows the model reads. | No: only for image input |
+
+The total download is about 57.4 GB.
+
+### The n-gram table: BF16 or Q8_0
+
+The weights file says it is part 1 of 2. Part 2 is the n-gram table. The engine cannot load the model without
+it: the load stops with `FileNotFound`.
+
+The engine accepts two versions of the table:
+
+- `Qwen4-35B-A3B-ngram-Q8_0.gguf`, 21,760,487,616 bytes. The engine prefers this one when both are present.
+- `Qwen4-35B-A3B-ngram-BF16.gguf`, 40,960,917,696 bytes.
+
+All published numbers were measured with the BF16 table. The Q8_0 table was not measured. It is smaller, but
+its speed and output quality with this engine are not known.
+
+## Where to put the files
+
+Keep the repository layout of the model files. The engine looks for the parts beside the weights file:
+
+```
+<model dir>/
+  Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+  mmproj-Qwen4-35B-A3B-BF16.gguf
+  ngram/
+    Qwen4-35B-A3B-ngram-BF16.gguf
+```
+
+The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
+
+1. Part 2 of the weights. If `...-00002-of-00002.gguf` is not beside part 1, the engine searches for a shared
+   n-gram table. It looks in the directory of part 1, then one directory up. In each directory it tries
+   `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`, `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the same two names without
+   `ngram/`, and then any `.gguf` file under `ngram/` whose name contains `ngram`.
+2. To name the table yourself, use `--ple <path to the table>`.
+3. The vision tower. The engine uses the first `mmproj*.gguf` file in the directory of the weights, or one
+   directory up. To name it yourself, use `--mmproj <path>`.
+
+Start the engine with the path of part 1:
+
+```
+mote <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+```
+
+### If you give no model path
+
+Without a `.gguf` path the engine searches these directories under your home directory, down to four levels:
+`.mote/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
+It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
+
+If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
+Without a terminal it does not download and exits. A download goes to `~/.mote/models/` with `/usr/bin/curl`.
+Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO packs, not the measured BF16 one.
+`mote models` lists the packs and the ones on your Mac.
+
+## Where to get the files
+
+The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hugging Face repository
+`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `97be0ad8caca2bdc547333da095d8551bc8019c2`.
+
+- Hub repository and revision: TO VERIFY. The project has not checked that this repository and revision hold
+  the files measured above.
+- Licence of the weights, of the n-gram table and of the vision tower: TO VERIFY. Read the licence on the model
+  card before you use the files.
+
+## How to check the files
+
+1. Compare the size of each file with the table above:
+
+   ```
+   stat -f '%z %N' <model dir>/*.gguf <model dir>/ngram/*.gguf
+   ```
+
+2. Compare the SHA-256 of each file with the list below:
+
+   ```
+   shasum -a 256 <model dir>/*.gguf <model dir>/ngram/*.gguf
+   ```
+
+| File | SHA-256 |
+|---|---|
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | TO VERIFY |
+| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | TO VERIFY |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | TO VERIFY |
+
+At load the engine also checks the file itself. It refuses a file whose architecture is not `qwen4exp` or that
+holds a tensor type its kernels cannot decode.
+
+## Memory
+
+The engine splits the files between GPU memory and the file cache:
+
+- The GPU holds the weights file (all tensors of part 1) and, when it is used, the vision tower.
+- The n-gram table stays on disk, mapped into memory. The engine copies only the rows a step needs. After the
+  load a background thread reads the whole table once, so that later rows come from the file cache. To skip
+  this read, use `--no-warm`. The rows are then read from disk when they are needed.
+- The engine aims to keep its GPU memory under 80% of the GPU working set that macOS reports. Without
+  `--ctx`, it fits the context to the memory left after the weights, the vision tower and the conversations,
+  up to 131,072 tokens and not under 4,096.
+
+Measured on one machine only (M5 Pro, 48 GB, macOS 27), with the three files above: memory footprint 24.4 GB,
+model load 25-26 s. No other Mac, memory size or model file was measured.
+
+## Without the vision tower
+
+The vision tower is optional. Without it the engine serves text only, and its startup line says `text only`.
+The server then refuses a request that holds an image with status 400, and
+`GET /health` reports `"images":false`.
+
+- If no `mmproj*.gguf` is found, the engine starts in text-only mode.
+- If a tower found beside the model belongs to another model, the engine prints a warning and starts in
+  text-only mode.
+- If you name a tower with `--mmproj` and it does not load, the engine stops with an error.
+- `--no-vision` skips the tower even when it is present. This keeps its memory (about 0.9 GB) free.
