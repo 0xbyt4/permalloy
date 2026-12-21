@@ -236,6 +236,14 @@ pub const Slot = struct {
                 return st.ids.append(md.gpa, token);
             }
         }
+        if (md.draft_log and !self.copying and !self.chunked and self.drafted > 0) {
+            // The whole run, for a rule that would have stopped it elsewhere: how many came, then each draft's chance
+            // under the head and the head's best.
+            var line: [256]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&line);
+            for (self.chance[0..self.drafted], self.top_chance[0..self.drafted]) |c, t| w.print(" {d:.3} {d:.3}", .{ c, t }) catch break;
+            std.debug.print("draftrun {d}{s}\n", .{ self.row, w.buffered() });
+        }
         // The tokens a wide round left behind the state it saved: none, and its state is the slot's again; else they
         // run again ahead of this one.
         var again: usize = 0;

@@ -86,9 +86,8 @@ The product build does not read these variables.
 | `OPENMX_EARLY` | 32 | The steps of a forward that go to the GPU in a command buffer of their own, first, so the GPU runs them while the CPU encodes the rest. `0`: the whole forward in one command buffer. Drafts of the MTP head always use one. The default was chosen on an M5 Ultra. | no output effect |
 | `OPENMX_STAGE_SERIAL` | unset | Copies a forward's n-gram rows before the forward is encoded, as before. Unset: other threads copy them while the forward is encoded and its first layer runs. | no output effect |
 | `OPENMX_GPU_CHAIN` | unset | Draws a step's drafts on the GPU, one pass of the MTP head behind another, with no wait of the CPU between them. The n-gram rows of each draft are copied as soon as it is known. Needs the head's shortlist and a temperature above 0. Requests with a logit bias or penalties keep the CPU's draws. Takes a copy of the shortlist's embedding rows (about 135 MB). | the distribution is exact, a seed gives other tokens |
-| `OPENMX_PREPARE` | unset | With `OPENMX_GPU_CHAIN`: encodes the trunk's next forward while a pass of the MTP head runs. | no output effect |
 | `OPENMX_PER_ONCE` | unset | The MTP head's input projection reads its weight once for up to eight rows, not once for each of a token's four. | exact |
-| `OPENMX_TURNS` | unset | Letters: the settings that replies run under by turns, to compare them within one load. `s`: `OPENMX_STAGE_SERIAL`, `a`: the default, `g`: `OPENMX_GPU_CHAIN` (which must be set), `p`: that and `OPENMX_PREPARE`, `w`: those and `OPENMX_SPIN`. | as the settings it takes |
+| `OPENMX_TURNS` | unset | Letters: the settings that replies run under by turns, to compare them within one load. `s`: `OPENMX_STAGE_SERIAL`, `a`: the default, `g`: `OPENMX_GPU_CHAIN` (which must be set), `w`: that and `OPENMX_SPIN`. | as the settings it takes |
 | `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). The load keeps room for them (every dense weight of a block as halfs) before it fits the context, so the default context can be shorter. If the copies still do not fit, the load prints so and the setting stays off. Not measured yet. | exact |
 
 ### Model changes
@@ -118,7 +117,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 | Variable | Default | What it prints or does | Output |
 |---|---|---|---|
-| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
+| `OPENMX_DRAFTLOG` | unset | A line per run of drafts (`draftrun`: how many came, then each draft's chance and the head's best), and one per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |

@@ -97,14 +97,11 @@ var resident: Id = null;
 var resident_lock: os.Mutex = .{};
 
 fn stayResident() void {
-    const trace = os.setting("OPENMX_RESIDENT_TRACE") != null;
     while (true) {
         _ = std.c.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
         resident_lock.lock();
         defer resident_lock.unlock();
-        const t0 = hostSeconds();
         msg(void, resident, "requestResidency", .{});
-        if (trace) std.debug.print("resident at {d:.3}: request took {d:.3} ms\n", .{ t0, (hostSeconds() - t0) * 1e3 });
     }
 }
 
@@ -345,21 +342,6 @@ pub const Commands = struct {
         msg(void, self.enc, "setBufferOffset:atIndex:", .{ offset, index });
     }
 
-    /// Ends the encoding and holds the buffer past the pool it was made in, for a `commitKept` later or a `drop`.
-    pub fn keep(self: Commands) void {
-        msg(void, self.enc, "endEncoding", .{});
-        _ = retain(self.cb);
-    }
-
-    pub fn commitKept(self: Commands) void {
-        msg(void, self.cb, "commit", .{});
-    }
-
-    /// Lets go of a buffer `keep` held (never committed, or done with).
-    pub fn drop(self: Commands) void {
-        release(self.cb);
-    }
-
     pub fn setBytes(self: Commands, bytes: []const u8, index: usize) void {
         msg(void, self.enc, "setBytes:length:atIndex:", .{ bytes.ptr, bytes.len, index });
     }
@@ -398,11 +380,6 @@ pub const Commands = struct {
             std.debug.print("command buffer: {s}\n", .{utf8(msg(Id, msg(Id, self.cb, "error", .{}), "localizedDescription", .{}))});
             return error.GpuCommandFailed;
         }
-    }
-
-    /// Whether the GPU is not done with it yet.
-    pub fn running(self: Commands) bool {
-        return msg(usize, self.cb, "status", .{}) < 4;
     }
 
     /// OPENMX_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
