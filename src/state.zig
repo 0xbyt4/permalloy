@@ -2253,6 +2253,11 @@ test "OPENMX_MARK_INTERVAL sets the tokens between periodic marks, 512 at least;
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
     try std.testing.expectEqual(@as(usize, 16384), Cache.markInterval(262144));
     _ = c.setenv("OPENMX_MARK_INTERVAL", "2048", 1);
+    if (!model.bench) {
+        // The product build does not read the variable.
+        try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
+        return;
+    }
     try std.testing.expectEqual(@as(usize, 2048), Cache.markInterval(131072));
     _ = c.setenv("OPENMX_MARK_INTERVAL", "100", 1);
     try std.testing.expectEqual(@as(usize, 512), Cache.markInterval(131072));
