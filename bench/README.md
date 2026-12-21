@@ -246,12 +246,46 @@ result without `context_records` (made before that option) counts as 0.
 When you publish a result, also state the machine, its memory, the operating system, the model file and
 the server's options. A number without these conditions cannot be compared.
 
+## Run several engine configurations
+
+`sweep.py` starts openmx itself, once per configuration and launch, and runs `bench.py` against each start:
+
+```sh
+python3 -I bench/sweep.py plan.json --out-dir results/tonight
+```
+
+The plan is a JSON file. The top of `sweep.py` shows its fields. In short:
+
+- `binary` and `model`: the engine build (usually `out/openmx-bench`) and the model's first file.
+- `configs`: a list of named configurations, each with a `profile`, the `env` settings (`OPENMX_*`) and,
+  if needed, extra `bench_args` and `server_args`.
+- `bench_args`: the `bench.py` options for every configuration, for example the sampling that your clients send.
+- `launches` (default 2): how many times each configuration starts. The runner starts them in turn
+  (A B A B), so a slow period of the machine falls on every configuration.
+
+Rules that the runner applies:
+
+1. Every launch runs under `sandbox/server.sb` with `--no-warm --slots 1`.
+2. The server gets only the plan's `OPENMX_*` settings. The runner drops the ones in its own
+   environment.
+3. Before anything starts, the runner looks for every setting name in the binary. If one is missing, it
+   stops: a build without the setting ignores it and measures the default.
+4. The runner stops if the port is in use, so it never measures a server that was already running.
+
+The runner prints one table: the client and the server generation rates of every workload as
+median[min-max] over all runs of all launches. Below the table, one line for each configuration gives the
+totals of the server log's evidence lines: prompt token counts (every request, the probes and the warm-up
+included), drafts by phase, `OPENMX_DRAFTLOG` ranks of the missed drafts, `OPENMX_STALLS` lines, barriers
+for each decode forward, and `OPENMX_WIDE_TWIN` rows. The server logs, the `bench.py` results and
+`sweep.json` stay in the output folder. `--dry-run` prints the launches without running them.
+
 ## Test the tool
 
 The tests run the tool against `fake_server.py`, a small server with known speeds. They need no model.
 
 ```sh
 python3 -I bench/test_bench.py
+python3 -I bench/test_sweep.py
 ```
 
 To try the tool by hand, start the fake server in one terminal and run the tool in another:
