@@ -99,7 +99,7 @@ pub fn run(gpa: std.mem.Allocator, server: *api.Server, pack: []const u8) !void 
     try agent.messages.append(gpa, '}');
     agent.head = agent.messages.items.len;
     _ = signal(@intFromEnum(c.SIG.INT), onInterrupt);
-    os.out("{s} in {s}, {d}k token context\nThe model reads, writes and edits files and runs shell commands here without asking first.\n{s}Ctrl-C stops a reply, Ctrl-D quits, /compact summarizes the conversation.\n", .{
+    os.out("{s} in {s}, {d}k token context\nThe model reads, writes and edits files and runs shell commands without asking first, anywhere this user can.\n{s}Ctrl-C stops a reply, Ctrl-D quits, /compact summarizes the conversation.\n", .{
         pack, cwd, server.md.ctx / 1000, if (tui.on) "Ctrl-J breaks a line, " else "",
     });
     while (true) {

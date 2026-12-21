@@ -27,7 +27,7 @@ const usage =
     \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--port N] [--slots N] [--agent]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
     \\         --agent: a coding agent in this terminal instead; it reads, writes and edits files and runs shell
-    \\                  commands in the current directory without asking first
+    \\                  commands without asking first, with access to every file this user can reach
     \\         --no-agent: accepted for older scripts; the API is the default
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)

@@ -11,14 +11,19 @@ The `sandbox/` folder has two profiles for macOS `sandbox-exec`. They limit what
 
 ## Defaults without a sandbox
 
-The engine is safe by default, also without a profile:
+Without a profile, these are the defaults:
 
 - The engine starts the API server. The agent mode starts only with `--agent`.
 - The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
 - `--no-agent` is still accepted, so older scripts work. It has no effect.
 
-The agent mode reads, writes and edits files and runs shell commands in the current folder. It does not ask
-before it does these things. Use it only in a folder that you can lose.
+These defaults do not stop the programs on this Mac. Any local process can call the API. A web page in a browser
+on this Mac can also send requests to 127.0.0.1. The "Connection rules" section of [API.md](API.md) says which
+of these requests the server refuses.
+
+The agent mode reads, writes and edits files and runs shell commands. It does not ask before it does these things.
+The commands start in the current folder, but they can reach every file that the user can reach. A separate
+folder does not contain them. To limit the agent, run it as a user that has no access to your files.
 
 ## Run the server in the sandbox
 
