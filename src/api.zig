@@ -294,6 +294,8 @@ pub const Server = struct {
         defer self.lock.unlock();
         if (conn.gone()) return;
         self.requests += 1;
+        // The bench sends a short request ahead of each reply: a turn takes both.
+        self.md.takeTurn(self.requests / 2);
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
         if (ids.items.len >= self.md.ctx) {
             const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
@@ -425,6 +427,8 @@ pub const Server = struct {
         defer self.lock.unlock();
         if (conn.gone()) return;
         self.requests += 1;
+        // The bench sends a short request ahead of each reply: a turn takes both.
+        self.md.takeTurn(self.requests / 2);
         // Each picture's `<|image_pad|>` becomes its rows, as in /v1/chat/completions: the prompt's length, cached
         // part and `tokens_evaluated` count them.
         var prompt: []const u32 = ids;

@@ -277,6 +277,9 @@ pub const Clock = struct {
     made: u64 = 0,
     came: u64 = 0,
     short_drafts: u64 = 0,
+    /// The passes of runs of drafts the GPU makes (`Model.draftChain`) and their GPU time, by the pass's place.
+    links: [slots - 1]u64 = @splat(0),
+    link_ns: [slots - 1]u64 = @splat(0),
     /// Where a forward's wait goes, by kind: from the first buffer's commit to the GPU starting it (`sched`), the
     /// driver's part of that (kernelStartTime to GPUStartTime, `driver`), the GPU idle between the two buffers
     /// (`between`), and from the GPU's end to this thread running again (`wake`). Forwards whose wait beat their
@@ -635,6 +638,8 @@ pub const State = struct {
     far_n: usize = 0,
     far_next: usize = 0,
     far_upto: usize = 0,
+    /// The token embedding's rows of `far`'s ids, for the drafts the GPU draws itself (`Model.gpu_chain`).
+    far_embd: ?Buf = null,
     /// One past the places in the conversation of the last ids that joined `far` (0: none).
     far_new: [far_news]usize = @splat(0),
 
@@ -666,6 +671,11 @@ pub const State = struct {
     pub fn seen(self: *State, md: *const Model) void {
         const cap = md.draft_seen;
         const ids = self.ids.items;
+        const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
+        if (md.links != null and self.far_embd == null) {
+            self.far_embd = md.dev.buffer(@max(cap, 1) * row) catch null;
+            self.far_upto = std.math.maxInt(usize);
+        }
         if (cap == 0 or ids.len == self.far_upto) return;
         const list = self.far.as(u32)[0..cap];
         if (ids.len < self.far_upto) {
@@ -680,6 +690,7 @@ pub const State = struct {
             if (id < md.draft_below or id >= special_from) continue;
             if (std.mem.indexOfScalar(u32, list[0..self.far_n], id) != null) continue;
             list[self.far_next] = id;
+            if (self.far_embd) |b| @memcpy(b.bytes()[self.far_next * row ..][0..row], md.embd.data[id * row ..][0..row]);
             self.far_next = (self.far_next + 1) % cap;
             self.far_n = @min(self.far_n + 1, cap);
             std.mem.copyForwards(usize, self.far_new[0 .. far_news - 1], self.far_new[1..]);
@@ -728,6 +739,7 @@ pub const State = struct {
         self.ids.deinit(gpa);
         self.where.deinit(gpa);
         inline for (@typeInfo(Slot).@"enum".fields) |f| @field(self, f.name).deinit();
+        if (self.far_embd) |b| b.deinit();
     }
 
     fn buf(self: *const State, which: Slot) Buf {
@@ -925,6 +937,81 @@ const Program = enum(usize) {
     }
 };
 
+/// What kernels/draft_pick.metal reads and writes for a draft the GPU draws itself: `Pick` and `Drawn` there.
+pub const Pick = extern struct {
+    places: u32 = 0,
+    below: u32 = 0,
+    special_from: u32 = 0,
+    specials: u32 = 0,
+    keep: u32 = 0,
+    last: u32 = 0,
+    stages: u32 = 0,
+    top_k: u32 = 0,
+    top_p: f32 = 1,
+    min_p: f32 = 0,
+    temperature: f32 = 1,
+    chain: f32 = 0,
+    u: f32 = 0,
+
+    /// The chain's top-k, null without one.
+    fn cutsTo(p: Pick) ?u32 {
+        if (p.top_k == 0) return null;
+        for (0..4) |s| if (p.stages >> @intCast(4 * s) & 15 == 1) return p.top_k;
+        return null;
+    }
+};
+pub const Drawn = extern struct {
+    id: u32,
+    n: u32,
+    more: u32,
+    run: f32,
+    ids: [sample_cands]u32,
+    p: [sample_cands]f32,
+};
+/// The most dispatches a pass of the head over its shortlist and its `draft_pick` take.
+const link_steps = 48;
+/// What an encoder has bound: a dispatch sends only what it changes. Most of a forward's encode time is these calls.
+const Binder = struct {
+    pipeline: metal.Id = null,
+    bufs: [31]metal.Id = @splat(null),
+    offs: [31]usize = undefined,
+
+    fn pipe(b: *Binder, cmds: metal.Commands, p: metal.Pipeline) void {
+        if (b.pipeline == p.id) return;
+        b.pipeline = p.id;
+        cmds.setPipeline(p);
+    }
+
+    fn set(b: *Binder, cmds: metal.Commands, buf: Buf, off: usize, index: usize) void {
+        if (b.bufs[index] == buf.id) {
+            if (b.offs[index] == off) return;
+            cmds.setOffset(off, index);
+        } else cmds.setBuffer(buf, off, index);
+        b.bufs[index] = buf.id;
+        b.offs[index] = off;
+    }
+};
+
+/// A row-family forward encoded before its tokens are known (`Model.prepare`): its two command buffers, not committed.
+const Ready = struct { st: *const State, pos: usize, n: usize, first: metal.Commands, rest: metal.Commands, dispatched: u64, barriers: u64 };
+
+/// Rows `from` to `n` of a forward, whose n-gram rows another thread copies (`Model.startNgrams`).
+const StageJob = struct { md: *Model, from: usize, n: usize };
+/// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
+const Links = struct {
+    /// The passes' control blocks.
+    ctl: [slots - 1]Buf,
+    picks: Buf,
+    /// `Drawn` of the run's start (a chance of 1), then each pass's.
+    drawn: Buf,
+    /// The grids each pass would have, set by the host, and those it runs with, set by the pass before it.
+    plan: Buf,
+    grids: Buf,
+    /// The token embedding's rows of the shortlist's own ids: those below `Model.draft_below`, then the specials.
+    embd: Buf,
+    pick: metal.Pipeline,
+};
+
 /// Activations of one forward, `Model.chunk_rows` rows each (the logits: `max_rows`).
 const Scratch = struct {
     h: Buf,
@@ -1048,7 +1135,13 @@ pub const Model = struct {
     /// steps run (`run` waits for them before it commits the step that reads them, `ngram_step`), and how many rows.
     /// OPENMX_STAGE_SERIAL (bench): copied before the forward is encoded, as before.
     staging: os.Group = .{},
-    staging_rows: usize = 0,
+    stage_jobs: [2 * slots]StageJob = undefined,
+    stage_count: usize = 0,
+    /// The tokens after `ahead_of`'s own whose n-gram rows are staged, or being, before the forward that takes them:
+    /// the step's token and its drafts, each once it is known (`draftChain`).
+    ahead_of: ?*const State = null,
+    ahead: [slots]u32 = undefined,
+    ahead_n: usize = 0,
     stage_serial: bool = false,
     /// By program: the first of its steps that reads the n-gram rows (none: the step count).
     ngram_step: [Program.count]usize = @splat(0),
@@ -1076,6 +1169,14 @@ pub const Model = struct {
     /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
     /// it waited (0: off).
     stall_ms: u64 = 0,
+    /// OPENMX_GPU_CHAIN (bench): a step's drawn drafts are drawn on the GPU, its head passes behind each other with no
+    /// wait of the host between them (`draftChain`); null: off, or no shortlist.
+    links: ?Links = null,
+    links_kept: ?Links = null,
+    /// OPENMX_PREPARE (bench), with OPENMX_GPU_CHAIN: while a pass of the head runs, the trunk's forward that follows if
+    /// it is the last is encoded (`prepare`); a run that goes on drops it.
+    prepares: bool = false,
+    ready: ?Ready = null,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
@@ -1226,6 +1327,7 @@ pub const Model = struct {
         md.spin = knob("OPENMX_SPIN") != null;
         if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
+        md.prepares = knob("OPENMX_PREPARE") != null;
         md.stage_serial = knob("OPENMX_STAGE_SERIAL") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -1651,6 +1753,18 @@ pub const Model = struct {
                 return;
             }
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
+            // OPENMX_PER_ONCE (bench): the rows of all the tokens, which lie behind one another, go through the weight as
+            // many at a time as a matvec takes: it is read once for them, not once for each of a token's rows.
+            if (o.per > 1 and b.m <= slots and knob("OPENMX_PER_ONCE") != null) {
+                const all = b.m * o.per;
+                var at: usize = 0;
+                while (at < all) : (at += max_rows) try b.add(wt.leaf, try b.md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = n, .m = @min(max_rows, all - at) }), &.{
+                    .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off },
+                    .{ .index = 1, .src = .{ .fixed = x }, .off = at * wt.k * 4 },
+                    .{ .index = 2, .src = .{ .fixed = out }, .off = at * n * 4 },
+                });
+                return;
+            }
             // A matvec takes a token's rows one at a time: `max_rows` is all it has.
             for (1..o.per) |i| try b.add(wt.leaf, try b.md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = n, .m = b.m, .xs = o.per * wt.k, .os = o.per * n }), &.{
                 .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off },
@@ -2220,6 +2334,11 @@ pub const Model = struct {
             ms(t.top_ns, t.tops), t.drafts, ms(t.draft_ns, t.drafts), t.blits,
         });
         if (t.made > 0) {
+            if (t.links[0] != 0) {
+                std.debug.print("timing links: gpu ms by a pass's place in the run:", .{});
+                for (t.links, t.link_ns) |n, ns| if (n != 0) std.debug.print(" {d:.3} ({d})", .{ ms(ns, n), n });
+                std.debug.print("\n", .{});
+            }
             std.debug.print("timing shortlists: head drafts {d} made, {d} came, {d} over the shortlist; missed made/came:", .{ t.made, t.came, t.short_drafts });
             for (shortlists, t.short_made, t.short_came) |l, m, c| std.debug.print(" <{d}{s} {d}/{d}", .{ l.below / 1024, if (l.seen) "K+seen" else "K", m, c });
             std.debug.print("\n", .{});
@@ -2247,6 +2366,200 @@ pub const Model = struct {
         if (md.dense_half) md.halfs_mode = .collect;
         try md.buildAll();
         if (md.halfs_mode == .collect) try md.keepDenseHalfs();
+        if (knob("OPENMX_GPU_CHAIN") != null) try md.makeLinks();
+    }
+
+    /// OPENMX_TURNS (bench): the settings a reply runs under, by turns, a letter each: `s` rows staged before the
+    /// forward is encoded, `a` beside it, `g` drafts drawn on the GPU too, `p` with the forward prepared too, `w` with
+    /// the trunk waited for by polling too. Replies of one load compare better than two loads.
+    pub fn takeTurn(md: *Model, reply: usize) void {
+        const list = std.mem.span(knob("OPENMX_TURNS") orelse return);
+        if (list.len == 0) return;
+        const c = list[reply % list.len];
+        const level = std.mem.indexOfScalar(u8, "sagpw", c) orelse return;
+        md.dropReady();
+        md.staging.wait();
+        md.ahead_of = null;
+        if (md.links != null) md.links_kept = md.links;
+        md.links = if (level >= 2) md.links_kept else null;
+        md.stage_serial = level == 0;
+        md.prepares = level >= 3;
+        md.spin = level >= 4;
+        std.debug.print("turn {c}\n", .{c});
+    }
+
+    /// OPENMX_GPU_CHAIN: what `draftChain` works in.
+    pub fn makeLinks(md: *Model) !void {
+        if (!md.hp.mtp or md.draft_below == 0) return;
+        const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
+        const specials = md.hp.vocab - special_from;
+        var l: Links = undefined;
+        for (&l.ctl) |*c| c.* = try md.dev.hostBuffer(@sizeOf(Ctl));
+        l.picks = try md.dev.hostBuffer(l.ctl.len * @sizeOf(Pick));
+        l.drawn = try md.dev.hostBuffer((l.ctl.len + 1) * @sizeOf(Drawn));
+        l.plan = try md.dev.hostBuffer(l.ctl.len * link_steps * 12);
+        l.grids = try md.dev.hostBuffer(l.ctl.len * link_steps * 12);
+        l.embd = try md.dev.hostBuffer((md.draft_below + specials) * row);
+        @memcpy(l.embd.bytes()[0 .. md.draft_below * row], md.embd.data[0 .. md.draft_below * row]);
+        @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
+        l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands) });
+        std.debug.assert(l.pick.maxThreads() >= wide);
+        md.links = l;
+    }
+
+    /// Whether `draftChain` can make the drafts behind the state in `st`.
+    pub fn canChain(md: *const Model, st: *State) bool {
+        if (md.links == null or md.short_check or md.profile != null) return false;
+        st.seen(md);
+        return md.shortFits(st);
+    }
+
+    /// The threadgroups of a head pass's step over one row, with `blocks` whole QSA blocks before its end.
+    fn headGrid(step: Step, blocks: usize, sparse: bool) [3]usize {
+        if (step.when != .always and !sparse) return @splat(0);
+        var groups = step.launch.groups;
+        if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
+        if (step.rows) |r| groups[r.axis] = (r.mul + r.per - 1) / r.per + r.plus;
+        return groups;
+    }
+
+    /// Up to `picks.len` drafts behind `token`, drawn on the GPU by `picks` (its sampler fields, `chain` and `u` set;
+    /// the rest is set here): how many were made, each in `out`. As as many `draftCands`, each with its draw.
+    pub fn draftChain(md: *Model, st: *State, token: u32, picks: []Pick, out: []*const Drawn) !usize {
+        const t_draft = os.nowNs();
+        const l = &md.links.?;
+        const hp = md.hp;
+        const c = hp.compress;
+        const n = st.ids.items.len;
+        st.seen(md);
+        const specials = hp.vocab - special_from;
+        const next = (try md.place(null, st.where.items[n - 1], token))[0];
+        const drawn = l.drawn.as(Drawn);
+        drawn[0].run = 1;
+        const plan = l.plan.as([3]u32);
+        const grids = l.grids.as([3]u32);
+        @memset(grids, @splat(0));
+        const row = kernels.rowBytes(md.embd.ty, hp.dim);
+        const row_at = md.chunk_rows * row;
+        const pool = metal.Pool.open();
+        defer pool.close();
+        var passes: [slots - 1]metal.Commands = undefined;
+        var committed: f64 = 0;
+        for (picks, 0..) |*p, k| {
+            const at = n - 1 + k;
+            const ctl = &l.ctl[k].as(Ctl)[0];
+            ctl.pos = @intCast(at);
+            ctl.n = 1;
+            ctl.cur = if (k == 0) st.cur else 0;
+            ctl.ids[0] = if (k == 0) token else 0;
+            if (k == 0) {
+                md.head_ctl.as(Ctl)[0].ids[0] = token;
+                md.stageEmbd(ctl.ids[0..1], true);
+            }
+            md.angles(&ctl.cos[0], &ctl.sin[0], @splat(@intCast(next + k)));
+            if (at % c == c - 1) {
+                const first = at + 2 - c;
+                md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
+            }
+            p.places = @intCast(md.draft_below + specials + @min(st.far_n, md.draft_seen));
+            p.below = @intCast(md.draft_below);
+            p.special_from = special_from;
+            p.specials = @intCast(specials);
+            // Where the chain has a top-k, no more are looked for: a top-p ahead of it takes its share of those.
+            p.keep = if (p.cutsTo()) |most| @min(most, sample_cands) else sample_cands;
+            p.last = @intFromBool(k + 1 == picks.len);
+            l.picks.as(Pick)[k] = p.*;
+
+        }
+        // The grids of every pass before the first is committed: it writes the second's.
+        const chain_steps = try md.program(.chain_short);
+        std.debug.assert(chain_steps.len < link_steps);
+        for (1..picks.len) |k| {
+            const blocks = (n + k) / c;
+            for (chain_steps, 0..) |step, i| {
+                for (&plan[(k - 1) * link_steps + i], headGrid(step, blocks, blocks > hp.budget / c)) |*to, g| to.* = @intCast(g);
+            }
+            plan[k * link_steps - 1] = .{ 1, 1, 1 };
+        }
+        for (0..picks.len) |k| {
+            const steps = if (k == 0) try md.program(.draft_short) else chain_steps;
+            const blocks = (n + k) / c;
+            const sparse = blocks > hp.budget / c;
+            var cmds = md.dev.concurrent();
+            var wait = false;
+            for (steps, 0..) |step, i| {
+                wait = wait or step.wait;
+                if (step.when != .always and !sparse) continue;
+                cmds.setPipeline(step.launch.pipeline);
+                for (step.binds) |bind| cmds.setBuffer(switch (bind.src) {
+                    .fixed => |buf| if (buf.key() == md.head_ctl.key()) l.ctl[k] else buf,
+                    .slot => |field| st.buf(field),
+                }, bind.off, bind.index);
+                if (wait) cmds.barrier();
+                wait = false;
+                if (k == 0) cmds.dispatch(headGrid(step, blocks, sparse), step.launch.group) else cmds.dispatchFrom(l.grids, ((k - 1) * link_steps + i) * 12, step.launch.group);
+            }
+            cmds.setPipeline(l.pick);
+            cmds.setBuffer(md.scratch.logits, 0, 0);
+            cmds.setBuffer(st.far, 0, 1);
+            cmds.setBuffer(l.picks, k * @sizeOf(Pick), 2);
+            cmds.setBuffer(l.drawn, (k + 1) * @sizeOf(Drawn), 3);
+            cmds.setBuffer(l.drawn, k * @sizeOf(Drawn), 4);
+            cmds.setBuffer(l.embd, 0, 5);
+            cmds.setBuffer(st.far_embd orelse l.embd, 0, 6);
+            cmds.setBuffer(md.scratch.embd_rows, row_at, 7);
+            const to = k * link_steps * 12;
+            cmds.setBuffer(l.plan, to, 8);
+            cmds.setBuffer(l.grids, k * link_steps * 12, 9);
+            cmds.barrier();
+            if (k == 0) cmds.dispatch(.{ 1, 1, 1 }, .{ wide, 1, 1 }) else cmds.dispatchFrom(l.grids, (k * link_steps - 1) * 12, .{ wide, 1, 1 });
+            if (k == 0) committed = metal.hostSeconds();
+            cmds.commit();
+            passes[k] = cmds;
+        }
+        const t_commit = os.nowNs();
+        md.ahead_of = null;
+        md.stageAhead(st, token);
+        var made: usize = 0;
+        for (passes[0..picks.len], 1..) |p, k| {
+            if (md.prepares and p.running()) try md.prepare(st, k + 1);
+            try p.spin();
+            out[k - 1] = &drawn[k];
+            made = k;
+            md.stageAhead(st, drawn[k].id);
+            if (drawn[k].more == 0) break;
+        }
+        if (clock.on) {
+            const t_end = os.nowNs();
+            const woke = metal.hostSeconds();
+            const kind = Clock.kind(.chain_short);
+            clock.forwards[kind] += made;
+            clock.rows[kind] += made;
+            clock.encode_ns[kind] += t_commit - t_draft;
+            clock.wait_ns[kind] += t_end - t_commit;
+            clock.run_ns[kind] += t_end - t_draft;
+            clock.cmdbufs[kind] += picks.len;
+            var gpu: f64 = 0;
+            for (passes[0..made]) |p| gpu += p.gpuSeconds();
+            clock.gpu_ns[kind] += @intFromFloat(gpu * 1e9);
+            for (passes[0..made], clock.link_ns[0..made], clock.links[0..made]) |p, *ns, *count| {
+                ns.* += @intFromFloat(p.gpuSeconds() * 1e9);
+                count.* += 1;
+            }
+            const first = passes[0].times();
+            clock.sched_ns[kind] += @intFromFloat(@max(0, first.gpu_start - committed) * 1e9);
+            clock.driver_ns[kind] += @intFromFloat(@max(0, first.gpu_start - first.kernel_start) * 1e9);
+            clock.wake_ns[kind] += @intFromFloat(@max(0, woke - passes[made - 1].times().gpu_end) * 1e9);
+            for (1..made) |k| clock.between_ns[kind] += @intFromFloat(@max(0, passes[k].times().gpu_start - passes[k - 1].times().gpu_end) * 1e9);
+            const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
+            if (extra > 1_000_000) clock.slow[kind] += 1;
+            clock.worst_ns[kind] = @max(clock.worst_ns[kind], extra);
+            if (md.stall_ms != 0 and extra >= md.stall_ms * 1_000_000) std.debug.print("stall at {d:.3} {s}: a run of {d}, waited {d:.1} ms past its {d:.3} ms of GPU\n", .{ committed, Clock.names[kind], made, @as(f64, @floatFromInt(extra)) / 1e6, gpu * 1e3 });
+            clock.draft_ns += t_end - t_draft;
+            clock.drafts += made;
+            clock.short_drafts += made;
+        }
+        return made;
     }
 
     fn buildAll(md: *Model) !void {
@@ -2479,8 +2792,12 @@ pub const Model = struct {
             }
         }
         const t_ng = os.nowNs();
-        md.ngramRows(st.ids.items, ids);
-        if (md.stage_serial) md.copyNgrams(ids.len) else md.startNgrams(ids.len);
+        const ready = if (md.ahead_of == st and md.ahead_n <= ids.len and std.mem.eql(u32, md.ahead[0..md.ahead_n], ids[0..md.ahead_n])) md.ahead_n else 0;
+        md.ahead_of = null;
+        // Copies of rows this forward does not have must not land on top of its own.
+        if (ready == 0) md.staging.wait();
+        md.ngramRows(st.ids.items, ids, ready);
+        if (md.stage_serial) md.copyNgrams(ready, ids.len) else if (ready < ids.len) md.startNgrams(ready, ids.len);
         const t_em = os.nowNs();
         md.stageEmbd(ids, false);
         if (clock.on) {
@@ -2687,6 +3004,72 @@ pub const Model = struct {
         return if (isImage(id)) md.image_pad else id;
     }
 
+    /// Encodes the trunk's forward of `n` rows on top of `st` as `run` would, its steps ahead of the n-gram rows' in a
+    /// command buffer of their own, and keeps both for the `run` of that forward: what depends on the tokens is all in
+    /// buffers the host fills before it commits.
+    fn prepare(md: *Model, st: *const State, n: usize) !void {
+        md.dropReady();
+        const pos = st.ids.items.len;
+        if (md.profile != null or n > md.slots or pos + n > md.ctx) return;
+        const which = Program.of(n, md.slots);
+        const steps = try md.program(which);
+        const hp = md.hp;
+        const blocks = (pos + n) / hp.compress;
+        const sparse = blocks > hp.budget / hp.compress;
+        const split = @min(md.early_steps, md.ngram_step[@intFromEnum(which)]);
+        if (split == 0) return;
+        var r = Ready{ .st = st, .pos = pos, .n = n, .first = undefined, .rest = undefined, .dispatched = 0, .barriers = 0 };
+        var bound: Binder = .{};
+        var cmds = md.dev.concurrent();
+        var wait = false;
+        for (steps, 0..) |step, i| {
+            if (i == split) {
+                cmds.keep();
+                r.first = cmds;
+                cmds = md.dev.concurrent();
+                bound = .{};
+            }
+            wait = wait or step.wait;
+            if (step.when != .always and !sparse) continue;
+            var groups = step.launch.groups;
+            if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
+            if (step.rows) |w| groups[w.axis] = (n * w.mul + w.per - 1) / w.per + w.plus;
+            bound.pipe(cmds, step.launch.pipeline);
+            for (step.binds) |bind| bound.set(cmds, switch (bind.src) {
+                .fixed => |buf| buf,
+                .slot => |field| st.buf(field),
+            }, bind.off, bind.index);
+            if (wait) {
+                cmds.barrier();
+                r.barriers += 1;
+            }
+            wait = false;
+            cmds.dispatch(groups, step.launch.group);
+            r.dispatched += 1;
+        }
+        cmds.keep();
+        r.rest = cmds;
+        md.ready = r;
+    }
+
+    /// The forward `prepare` encoded, if it is this one; another is dropped.
+    fn takeReady(md: *Model, which: Program, st: *const State, pos: usize, n: usize) ?Ready {
+        const r = md.ready orelse return null;
+        if (r.st == st and r.pos == pos and r.n == n and which == Program.of(n, md.slots)) {
+            md.ready = null;
+            return r;
+        }
+        if (!which.drafting()) md.dropReady();
+        return null;
+    }
+
+    fn dropReady(md: *Model) void {
+        const r = md.ready orelse return;
+        r.first.drop();
+        r.rest.drop();
+        md.ready = null;
+    }
+
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
     /// readout too if `logits`; `Program.wide`'s readout over `out` rows.
     fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool, out: usize) !void {
@@ -2705,20 +3088,35 @@ pub const Model = struct {
         var commit_first: f64 = 0;
         var dispatched: u64 = 0;
         var barriers: u64 = 0;
-        var cmds = md.dev.concurrent();
+        var cmds: metal.Commands = undefined;
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
         var first: ?metal.Commands = null;
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
+        var bound: Binder = .{};
         // The steps ahead of the first that reads the n-gram rows go first, while the rows are still being copied.
         const early = if (md.staging.pending) @min(md.early_steps, md.ngram_step[@intFromEnum(which)]) else md.early_steps;
-        for (steps, 0..) |step, i| {
+        const ready = md.takeReady(which, st, pos, n);
+        if (ready == null) cmds = md.dev.concurrent();
+        defer if (ready) |r| {
+            r.first.drop();
+            r.rest.drop();
+        };
+        if (ready) |r| {
+            commit_first = metal.hostSeconds();
+            r.first.commitKept();
+            first = r.first;
+            cmds = r.rest;
+            dispatched = r.dispatched;
+            barriers = r.barriers;
+        } else for (steps, 0..) |step, i| {
             if (which == .wide and clock.on and md.profile == null and i == md.wide_readout_at) {
                 md.waitNgrams(which);
                 cmds.commit();
                 trunk = cmds;
                 cmds = md.dev.concurrent();
+                bound = .{};
             }
             // A draft's few dispatches go in one command buffer: a second one only adds its commit and wait.
             if (early != 0 and i == early and md.profile == null and !which.drafting()) {
@@ -2726,6 +3124,7 @@ pub const Model = struct {
                 cmds.commit();
                 first = cmds;
                 cmds = md.dev.concurrent();
+                bound = .{};
             }
             wait = wait or step.wait;
             var groups = step.launch.groups;
@@ -2736,8 +3135,8 @@ pub const Model = struct {
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
             const rows = if (step.out_rows) out else n;
             if (step.rows) |r| groups[r.axis] = (rows * r.mul + r.per - 1) / r.per + r.plus;
-            cmds.setPipeline(step.launch.pipeline);
-            for (step.binds) |bind| cmds.setBuffer(switch (bind.src) {
+            bound.pipe(cmds, step.launch.pipeline);
+            for (step.binds) |bind| bound.set(cmds, switch (bind.src) {
                 .fixed => |buf| buf,
                 .slot => |field| st.buf(field),
             }, bind.off, bind.index);
@@ -2756,6 +3155,7 @@ pub const Model = struct {
                 timing.value_ptr.seconds += cmds.gpuSeconds();
                 timing.value_ptr.calls += 1;
                 cmds = md.dev.concurrent();
+                bound = .{};
             }
         }
         // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
@@ -2764,7 +3164,7 @@ pub const Model = struct {
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         md.waitNgrams(which);
         const commit_last = metal.hostSeconds();
-        cmds.commit();
+        if (ready != null) cmds.commitKept() else cmds.commit();
         const t_commit = os.nowNs();
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
@@ -2901,13 +3301,13 @@ pub const Model = struct {
         st.cur = 0;
     }
 
-    /// The n-gram table rows of `ids` (which follow `past`), a row per hash head, into `ngram_rows`: head h of order n
+    /// The n-gram table rows of `ids` (which follow `past`) from its `from`-th on, a row per hash head, into `ngram_rows`: head h of order n
     /// hashes the token with its n - 1 predecessors. Predecessors stop at the sequence start and behind an
     /// end-of-text, reading as end-of-text from there back. `copyNgrams` or `startNgrams` then stages them.
-    fn ngramRows(md: *Model, past: []const u32, ids: []const u32) void {
+    fn ngramRows(md: *Model, past: []const u32, ids: []const u32, from: usize) void {
         const hp = md.hp;
         const per_order = hp.ple_heads / (hp.ngram - 1);
-        for (ids, 0..) |id, m| {
+        for (ids[from..], from..) |id, m| {
             var mixed: u64 = @as(u64, md.plain(id)) *% @as(u64, @intCast(hp.mults.int(0).?));
             var cut = false;
             for (1..hp.ngram) |back| {
@@ -2923,10 +3323,10 @@ pub const Model = struct {
         }
     }
 
-    /// The table rows `ngramRows` chose for `n` tokens, copied from the table into the staging buffer, in parallel:
+    /// The table rows `ngramRows` chose for tokens `from` to `n`, copied from the table into the staging buffer, in parallel:
     /// each is a random page of the table's mapping, and one `warmTable` has not reached yet is a fault, or a disk
     /// round trip.
-    fn copyNgrams(md: *Model, n: usize) void {
+    fn copyNgrams(md: *const Model, from: usize, n: usize) void {
         const hp = md.hp;
         const Ctx = struct {
             dst: [*]u8,
@@ -2936,13 +3336,14 @@ pub const Model = struct {
             heads: usize,
         };
         var ctx = Ctx{
-            .dst = md.scratch.ngrams.bytes().ptr,
+            .dst = md.scratch.ngrams.bytes()[from * hp.ple_heads * kernels.rowBytes(md.table.ty, hp.ple_row) ..].ptr,
             .src = md.table.data.ptr,
-            .rows = md.ngram_rows,
+            .rows = md.ngram_rows[from * hp.ple_heads ..],
             .row = kernels.rowBytes(md.table.ty, hp.ple_row),
             .heads = hp.ple_heads,
         };
-        if (n <= 8) {
+        const count = n - from;
+        if (count <= 8) {
             const row = struct {
                 fn work(p: ?*anyopaque, i: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
@@ -2952,10 +3353,10 @@ pub const Model = struct {
             // In parallel even for a decode step's 16 rows: a row is a random page of a table far larger than the
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
             // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
-            os.parallelFor(n * hp.ple_heads, &ctx, row);
+            os.parallelFor(count * hp.ple_heads, &ctx, row);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
-            os.parallelFor(n, &ctx, struct {
+            os.parallelFor(count, &ctx, struct {
                 fn work(p: ?*anyopaque, m: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
                     const base = m * c.heads;
@@ -2966,20 +3367,37 @@ pub const Model = struct {
                 }
             }.work);
         }
-        md.dev.publish(md.scratch.ngrams, 0, n * hp.ple_heads * ctx.row);
+        md.dev.publish(md.scratch.ngrams, from * hp.ple_heads * ctx.row, count * hp.ple_heads * ctx.row);
     }
 
     /// `copyNgrams` on other threads: `run` waits for it (`waitNgrams`) before it commits the first step that reads
     /// the rows. The forward's first steps are encoded, and run, meanwhile.
-    fn startNgrams(md: *Model, n: usize) void {
-        md.staging.wait();
-        md.staging_rows = n;
-        md.staging.start(md, struct {
+    fn startNgrams(md: *Model, from: usize, n: usize) void {
+        if (!md.staging.pending) md.stage_count = 0;
+        const job = &md.stage_jobs[md.stage_count];
+        md.stage_count += 1;
+        job.* = .{ .md = md, .from = from, .n = n };
+        md.staging.start(job, struct {
             fn work(p: ?*anyopaque) callconv(.c) void {
-                const m: *Model = @ptrCast(@alignCast(p));
-                m.copyNgrams(m.staging_rows);
+                const j: *const StageJob = @ptrCast(@alignCast(p));
+                j.md.copyNgrams(j.from, j.n);
             }
         }.work);
+    }
+
+    /// `token`, the next of the forward to come on `st`: its n-gram rows are copied from now on.
+    fn stageAhead(md: *Model, st: *const State, token: u32) void {
+        if (md.stage_serial) return;
+        if (md.ahead_of != st) {
+            md.staging.wait();
+            md.ahead_of = st;
+            md.ahead_n = 0;
+        }
+        const m = md.ahead_n;
+        md.ahead[m] = token;
+        md.ahead_n += 1;
+        md.ngramRows(st.ids.items, md.ahead[0..md.ahead_n], m);
+        md.startNgrams(m, md.ahead_n);
     }
 
     /// Waits for `startNgrams`'s copies, the time on the clock's n-gram line of program `which`.

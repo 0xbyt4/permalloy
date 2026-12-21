@@ -324,6 +324,8 @@ pub const Slot = struct {
             for (1..n) |i| self.proposals[i - 1] = .one(ids[i]);
         } else if (stepwise) {
             n = try self.draftStepwise(md, &ids, room, drawn);
+        } else if (if (drawn and n > 1) try self.draftOnGpu(md, &ids, n) else null) |made| {
+            n = 1 + made;
         } else for (1..n) |i| {
             const t0 = @TypeOf(md.*).nowMs();
             if (drawn) {
@@ -727,6 +729,38 @@ pub const Slot = struct {
             if (rate > out.rate) out = .{ .n = n, .rate = rate };
         }
         return out;
+    }
+
+    /// OPENMX_GPU_CHAIN: up to `n - 1` drafts behind `ids[0]` drawn on the GPU, one pass of the head behind another
+    /// (`model.Model.draftChain`), into `ids[1..]`: how many. Null where it cannot: the request changes logits (a
+    /// bias, a penalty), or the head drafts over every id here.
+    fn draftOnGpu(self: *Slot, md: anytype, ids: *[model.slots]u32, n: usize) !?usize {
+        if (comptime @TypeOf(md) != *model.Model) return null;
+        if (md.links == null) return null;
+        const sp = self.sampler.?;
+        const like = sp.forGpu() orelse return null;
+        if (!md.canChain(&self.st)) return null;
+        const t0 = model.Model.nowMs();
+        var picks: [model.slots - 1]model.Pick = undefined;
+        for (picks[0 .. n - 1]) |*p| {
+            p.* = like;
+            p.chain = md.chain;
+            p.u = sp.rng.random().float(f32);
+        }
+        var out: [model.slots - 1]*const model.Drawn = undefined;
+        const made = try md.draftChain(&self.st, ids[0], picks[0 .. n - 1], &out);
+        for (out[0..made], 1..) |d, i| {
+            ids[i] = d.id;
+            const q = &self.proposals[i - 1];
+            q.n = d.n;
+            @memcpy(q.ids[0..d.n], d.ids[0..d.n]);
+            @memcpy(q.p[0..d.n], d.p[0..d.n]);
+            self.chance[i - 1] = q.of(d.id);
+            self.top_chance[i - 1] = q.p[0];
+            if (model.clock.on) model.clock.made += 1;
+        }
+        average(&self.draft_ms, @floatCast((model.Model.nowMs() - t0) / @as(f64, @floatFromInt(made))));
+        return made;
     }
 
     /// The head's drafts behind `ids[0]`, one at a time, into `ids[1..]`: the run's rows. A draft's chance under the

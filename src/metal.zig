@@ -340,6 +340,26 @@ pub const Commands = struct {
         msg(void, self.enc, "setBuffer:offset:atIndex:", .{ b.id, offset, index });
     }
 
+    /// The buffer already at `index`, from another offset.
+    pub fn setOffset(self: Commands, offset: usize, index: usize) void {
+        msg(void, self.enc, "setBufferOffset:atIndex:", .{ offset, index });
+    }
+
+    /// Ends the encoding and holds the buffer past the pool it was made in, for a `commitKept` later or a `drop`.
+    pub fn keep(self: Commands) void {
+        msg(void, self.enc, "endEncoding", .{});
+        _ = retain(self.cb);
+    }
+
+    pub fn commitKept(self: Commands) void {
+        msg(void, self.cb, "commit", .{});
+    }
+
+    /// Lets go of a buffer `keep` held (never committed, or done with).
+    pub fn drop(self: Commands) void {
+        release(self.cb);
+    }
+
     pub fn setBytes(self: Commands, bytes: []const u8, index: usize) void {
         msg(void, self.enc, "setBytes:length:atIndex:", .{ bytes.ptr, bytes.len, index });
     }
@@ -350,6 +370,11 @@ pub const Commands = struct {
             Size{ .w = groups[0], .h = groups[1], .d = groups[2] },
             Size{ .w = group[0], .h = group[1], .d = group[2] },
         });
+    }
+
+    /// `dispatch` with the threadgroups the GPU finds in `b` at `offset` (three u32) once it gets there.
+    pub fn dispatchFrom(self: Commands, b: Buffer, offset: usize, group: [3]usize) void {
+        msg(void, self.enc, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", .{ b.id, offset, Size{ .w = group[0], .h = group[1], .d = group[2] } });
     }
 
     /// In a `concurrent` encoder: the dispatches after this one wait for those before it and see their writes.
@@ -373,6 +398,11 @@ pub const Commands = struct {
             std.debug.print("command buffer: {s}\n", .{utf8(msg(Id, msg(Id, self.cb, "error", .{}), "localizedDescription", .{}))});
             return error.GpuCommandFailed;
         }
+    }
+
+    /// Whether the GPU is not done with it yet.
+    pub fn running(self: Commands) bool {
+        return msg(usize, self.cb, "status", .{}) < 4;
     }
 
     /// OPENMX_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
