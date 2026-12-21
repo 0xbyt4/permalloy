@@ -247,6 +247,11 @@ pub const Server = struct {
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
             null;
+        // `samplers` (llama-server's, not OpenAI's): /completion's sampler rules instead of openmx's own.
+        const chain = switch (try chainOf(a, root)) {
+            .ok => |named| named,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         var stops: std.ArrayList([]const u8) = .empty;
         if (field(root, "stop")) |s| switch (s) {
             .string => |one| try stops.append(a, one),
@@ -291,8 +296,15 @@ pub const Server = struct {
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
             .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
+            .min_p = if (chain != null) @floatCast(number(field(root, "min_p")) orelse 0) else 0,
+            .order = if (chain) |named| named.order else &sample.mote_order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
+        if (chain) |named| {
+            run.whole = true;
+            run.penalty = penaltyOf(root, named.penalties, self.md.ctx);
+            run.a = a;
+        }
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
         while (run.made < limit) {
             const token = try run.next() orelse break;
@@ -348,22 +360,10 @@ pub const Server = struct {
         const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else whole(n_predict, std.math.maxInt(usize));
 
         // The sampler chain. Without `samplers`, llama-server's default one less what openmx has not.
-        var order: std.ArrayList(sample.Stage) = .empty;
-        var penalties = field(root, "samplers") == null;
-        if (field(root, "samplers")) |names| {
-            if (names != .array) return fail(conn, a, 400, null, "`samplers` must be a list of names");
-            for (names.array.items, 0..) |name_v, i| {
-                const name = string(name_v) orelse return fail(conn, a, 400, null, "`samplers` must be a list of names");
-                // Penalties change logits before any cut and any temperature only when they come first.
-                if (std.mem.eql(u8, name, "penalties") and i == 0) {
-                    penalties = true;
-                    continue;
-                }
-                const stage = std.meta.stringToEnum(sample.Stage, name) orelse
-                    return fail(conn, a, 400, null, try std.fmt.allocPrint(a, "sampler `{s}` is not supported here (supported: penalties first, then top_k, top_p, min_p, temperature)", .{name}));
-                try order.append(a, stage);
-            }
-        } else try order.appendSlice(a, &.{ .top_k, .top_p, .min_p, .temperature });
+        const chain = switch (try chainOf(a, root)) {
+            .ok => |named| named orelse Chain{ .order = &.{ .top_k, .top_p, .min_p, .temperature }, .penalties = true },
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         var bias: std.ArrayList(Bias) = .empty;
         if (field(root, "logit_bias")) |list| {
             const bad = "`logit_bias` must be a list of [token id, bias or false]";
@@ -381,13 +381,7 @@ pub const Server = struct {
                 try bias.append(a, .{ .id = @intCast(id_v.integer), .by = by });
             }
         }
-        const last_n = number(field(root, "repeat_last_n")) orelse 64;
-        const penalty = Penalty{
-            .last_n = if (!penalties) 0 else if (last_n < 0) self.md.ctx else whole(last_n, self.md.ctx),
-            .repeat = @floatCast(number(field(root, "repeat_penalty")) orelse 1),
-            .frequency = @floatCast(number(field(root, "frequency_penalty")) orelse 0),
-            .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
-        };
+        const penalty = penaltyOf(root, chain.penalties, self.md.ctx);
 
         // The DRY rule (llama.cpp's `dry_multiplier`, `dry_base`, `dry_allowed_length`), read over a thought's own
         // text when `dry_open` and `dry_close` name the tokens that start and end one (`sample.Dry`).
@@ -432,7 +426,7 @@ pub const Server = struct {
             .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
-            .order = order.items,
+            .order = chain.order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
         run.whole = true;
@@ -819,6 +813,41 @@ fn timingsOf(a: std.mem.Allocator, out: *std.ArrayList(u8), run: *const Run, pre
     });
     if (run.verified > 0) try out.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
     try out.append(a, '}');
+}
+
+/// A sampler chain that a request names in `samplers`: its stages in order, and whether `penalties` came first.
+const Chain = struct { order: []const sample.Stage, penalties: bool };
+
+/// The request's `samplers` as llama-server reads them: null when it sends none. Penalties change logits before
+/// any cut and any temperature only when they come first, so `penalties` is taken only there.
+fn chainOf(a: std.mem.Allocator, root: Value) !union(enum) { ok: ?Chain, bad: []const u8 } {
+    const names = field(root, "samplers") orelse return .{ .ok = null };
+    const bad = "`samplers` must be a list of names";
+    if (names != .array) return .{ .bad = bad };
+    var order: std.ArrayList(sample.Stage) = .empty;
+    var penalties = false;
+    for (names.array.items, 0..) |name_v, i| {
+        const name = string(name_v) orelse return .{ .bad = bad };
+        if (std.mem.eql(u8, name, "penalties") and i == 0) {
+            penalties = true;
+            continue;
+        }
+        const stage = std.meta.stringToEnum(sample.Stage, name) orelse
+            return .{ .bad = try std.fmt.allocPrint(a, "sampler `{s}` is not supported here (supported: penalties first, then top_k, top_p, min_p, temperature)", .{name}) };
+        try order.append(a, stage);
+    }
+    return .{ .ok = .{ .order = order.items, .penalties = penalties } };
+}
+
+/// llama-server's repetition penalties from the request, none unless `on` (`penalties` in the chain).
+fn penaltyOf(root: Value, on: bool, ctx: usize) Penalty {
+    const last_n = number(field(root, "repeat_last_n")) orelse 64;
+    return .{
+        .last_n = if (!on) 0 else if (last_n < 0) ctx else whole(last_n, ctx),
+        .repeat = @floatCast(number(field(root, "repeat_penalty")) orelse 1),
+        .frequency = @floatCast(number(field(root, "frequency_penalty")) orelse 0),
+        .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
+    };
 }
 
 /// A JSON value that asks for something: not absent, not an empty string or list.
@@ -1384,4 +1413,30 @@ test "a stream's last chunk carries the timings after its choices, and every chu
     const last = try std.json.parseFromSliceLeaky(Value, a, events.next().?["data: ".len..], .{});
     try std.testing.expectEqualStrings("stop", string(field(field(last, "choices").?.array.items[0], "finish_reason")).?);
     try std.testing.expectEqual(@as(f64, 3), number(field(field(last, "timings").?, "predicted_n")).?);
+}
+
+test "samplers: none is null, penalties count only first, an unknown stage is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, body: []const u8) !@typeInfo(@typeInfo(@TypeOf(chainOf)).@"fn".return_type.?).error_union.payload {
+            return chainOf(al, try std.json.parseFromSliceLeaky(Value, al, body, .{}));
+        }
+    }.f;
+    try std.testing.expect((try parse(a, "{}")).ok == null);
+    const app = (try parse(a, "{\"samplers\":[\"top_p\",\"top_k\",\"temperature\"]}")).ok.?;
+    try std.testing.expectEqualSlices(sample.Stage, &.{ .top_p, .top_k, .temperature }, app.order);
+    try std.testing.expect(!app.penalties);
+    const first = (try parse(a, "{\"samplers\":[\"penalties\",\"top_k\"]}")).ok.?;
+    try std.testing.expect(first.penalties);
+    try std.testing.expectEqualSlices(sample.Stage, &.{.top_k}, first.order);
+    try std.testing.expect((try parse(a, "{\"samplers\":[\"top_k\",\"penalties\"]}")) == .bad);
+    try std.testing.expect((try parse(a, "{\"samplers\":\"top_k\"}")) == .bad);
+    try std.testing.expect((try parse(a, "{\"samplers\":[\"xtc\"]}")) == .bad);
+    const off = penaltyOf(try std.json.parseFromSliceLeaky(Value, a, "{\"presence_penalty\":1.5}", .{}), false, 4096);
+    try std.testing.expectEqual(@as(usize, 0), off.last_n);
+    const on = penaltyOf(try std.json.parseFromSliceLeaky(Value, a, "{\"presence_penalty\":1.5,\"repeat_last_n\":-1}", .{}), true, 4096);
+    try std.testing.expectEqual(@as(usize, 4096), on.last_n);
+    try std.testing.expectEqual(@as(f32, 1.5), on.presence);
 }
