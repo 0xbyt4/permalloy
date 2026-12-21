@@ -24,7 +24,7 @@ const reply_interval = 1024;
 /// The shortest run of tokens that must repeat for the tokens after its earlier occurrence to be drafted, and how far
 /// back the search looks.
 const copy_match = 3;
-const copy_window = 8192;
+const copy_window = model.default_copy_window;
 /// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
 const copy_far = 32;
 const copy_buckets = 4;
@@ -249,7 +249,7 @@ pub const Slot = struct {
         // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
         var copy: [model.max_wide - 1]u32 = undefined;
         const most_copied = if (md.wide != 0) md.wide - 1 else model.slots - 1;
-        var match = copied(st.ids.items, token, copy[0..most_copied], if (md.copy_rows) md.copy_window else copy_window);
+        var match = copied(st.ids.items, token, copy[0..most_copied], md.copy_window);
         if (md.copy_resume) self.resumeCopy(st.ids.items, token, copy[0..most_copied], &match);
         const found = match.n;
         self.bucket = match.bucket;
