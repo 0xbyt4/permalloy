@@ -2475,7 +2475,8 @@ pub const Model = struct {
             // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
             // output does: none is waiting there.
             try b.streams(true, null);
-            if (!hp.mtp) b.last().when = .logits;
+            // Nothing but the readout needs them without the MTP head (or OPENMX_STREAMDUMP, which writes them out).
+            if (!hp.mtp and md.stream_dump < 0) b.last().when = .logits;
             const from = b.steps.items.len;
             try b.kernel("last_row", &.{mac("XS", hp.hc * hp.dim)}, .{ (hp.hc * hp.dim + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.h), fx(1, s.y), fx(2, b.ctl) });
             b.m = 1;
@@ -2591,8 +2592,10 @@ pub const Model = struct {
             md.wide_ctl.as(u32)[1] = @intCast(out);
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
-        try md.run(which, st, pos, ids.len, logits, out);
-        if (bench and md.stream_dump >= 0 and which.chunked() and out == 0) try md.dumpStreams(pos, ids);
+        // A dumped chunk is read out too: its last row's candidates go with it, so a reader can check the streams.
+        const dumped = bench and md.stream_dump >= 0 and which.chunked() and out == 0;
+        try md.run(which, st, pos, ids.len, logits or dumped, out);
+        if (dumped) try md.dumpStreams(pos, ids);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
@@ -2621,7 +2624,9 @@ pub const Model = struct {
     }
 
     /// OPENMX_STREAMDUMP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("SDP1"), u32 n,
-    /// u32 pos, u32 ids[n], then the streams the last block left, f16 [n][hc * dim], before the output's own read.
+    /// u32 pos, u32 ids[n], then the streams the last block left, f16 [n][hc * dim], before the output's own read, then
+    /// the last row as the engine read it out: f32 log-sum-exp and `sample_cands` pairs (u32 id, f32 logit), best first.
+    /// The readout of the last dumped streams must give these logits.
     fn dumpStreams(md: *Model, pos: usize, ids: []const u32) !void {
         const width = md.hp.hc * md.hp.dim;
         os.writeAll(md.stream_dump, std.mem.asBytes(&[3]u32{ 0x31504453, @intCast(ids.len), @intCast(pos) }));
@@ -2635,6 +2640,10 @@ pub const Model = struct {
             for (half[0..part.len], part) |*d, v| d.* = @floatCast(v);
             os.writeAll(md.stream_dump, std.mem.sliceAsBytes(half[0..part.len]));
         }
+        var row: Row = undefined;
+        row.lse = md.top(0, &row.cands);
+        os.writeAll(md.stream_dump, std.mem.asBytes(&row.lse));
+        os.writeAll(md.stream_dump, std.mem.sliceAsBytes(&row.cands));
     }
 
     /// OPENMX_HEADDUMP (bench): keeps the readout input and the candidates of the head's pass just run, the draft at
