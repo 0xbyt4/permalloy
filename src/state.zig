@@ -1292,10 +1292,10 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: bool = false, copy_max: usize = 0 };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: bool = false };
 
     fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
-        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt, .copy_max = cfg.copy_max };
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
         // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
@@ -1366,8 +1366,6 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
         // Set rows as the most a forward takes (OPENMX_ROWS_ADAPT).
         .{ .name = "rows 5 adapt T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .forced = 5, .rows_adapt = true },
-        // Copied drafts past the head's draft rows (OPENMX_COPY_MAX).
-        .{ .name = "fixed copy_max6 T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .copy_max = 6 },
     };
     const trials = 400_000;
     var failed = false;
@@ -1376,7 +1374,7 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         std.debug.print("review harness [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; drafts made {d} came {d}; tokens read at row 0..5: {any}\n", .{ cfg.name, r.chi, r.df, r.crit, r.made, r.stood, r.deep });
         if (r.chi > r.crit) failed = true;
         // The fixed policy runs exactly one draft a step (none with one row): a forward is always 2 rows here.
-        if (cfg.policy == .fixed and cfg.forced == 0 and cfg.copy_max == 0) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
+        if (cfg.policy == .fixed and cfg.forced == 0) try std.testing.expectEqual(if (cfg.draft_rows == 1) 0 else r.runs, r.made);
     }
     try std.testing.expect(!failed);
 }
