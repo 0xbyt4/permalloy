@@ -300,7 +300,13 @@ def tag_for(base, workload, run, phase):
     return hashlib.sha256(f"{base}/{workload}/{run}/{phase}".encode()).hexdigest()[:16]
 
 
-def request_body(w, tag, model, seed, max_tokens, temperature, thinking):
+def sampling(args):
+    """The sampling fields to send: each option that is not None. A field not sent leaves the server's default."""
+    fields = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k}
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def request_body(w, tag, model, seed, max_tokens, sample, thinking):
     messages = [{"role": "system", "content": f"Request {tag}. You are a helpful assistant."}] + w["messages"]
     body = {
         "messages": messages,
@@ -308,10 +314,8 @@ def request_body(w, tag, model, seed, max_tokens, temperature, thinking):
         "stream_options": {"include_usage": True},
         "max_tokens": max_tokens,
         "seed": seed,
+        **sample,
     }
-    # None: no temperature is sent, and the server's own sampling default applies.
-    if temperature is not None:
-        body["temperature"] = temperature
     if model:
         body["model"] = model
     if thinking is None:
@@ -338,10 +342,10 @@ def draft_counters(reply):
 def measure(endpoint, w, run, args, log):
     """One run of one workload: a prompt-only request, then the full request. See bench/README.md."""
     probe = endpoint.stream_chat(
-        request_body(w, tag_for(args.tag, w["name"], run, "probe"), args.model, args.seed, 1, args.temperature, args.thinking)
+        request_body(w, tag_for(args.tag, w["name"], run, "probe"), args.model, args.seed, 1, sampling(args), args.thinking)
     )
     full = endpoint.stream_chat(
-        request_body(w, tag_for(args.tag, w["name"], run, "full"), args.model, args.seed, w["max_tokens"], args.temperature, args.thinking)
+        request_body(w, tag_for(args.tag, w["name"], run, "full"), args.model, args.seed, w["max_tokens"], sampling(args), args.thinking)
     )
     pu = probe["usage"] or {}
     fu = full["usage"] or {}
@@ -418,6 +422,26 @@ def temperature_arg(text):
     return value
 
 
+def top_p_arg(text):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text}") from None
+    if not 0 < value <= 1:
+        raise argparse.ArgumentTypeError("top_p must be above 0 and at most 1")
+    return value
+
+
+def top_k_arg(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("top_k cannot be negative")
+    return value
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description="Measure an OpenAI-compatible chat server's prompt and generation speed.")
     p.add_argument("--url", default="http://127.0.0.1:8080", help="server base URL (default %(default)s)")
@@ -432,6 +456,8 @@ def parse_args(argv):
         default=0.0,
         help="sampling temperature, or 'server' to send none and use the server's default (default %(default)s)",
     )
+    p.add_argument("--top-p", type=top_p_arg, default=None, help="top_p to send (default: none, the server's own)")
+    p.add_argument("--top-k", type=top_k_arg, default=None, help="top_k to send (default: none, the server's own)")
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
     p.add_argument(
         "--thinking",
@@ -471,8 +497,9 @@ def compare(path_a, path_b, out):
     a, b = results
     for name, r, path in (("A", a, path_a), ("B", b, path_b)):
         out(f"{name}: {path}: model {r.get('model')}, {r.get('runs')} runs, started {r.get('started')}, tag {r.get('tag')}")
-    if (a.get("seed"), a.get("temperature"), a.get("thinking")) != (b.get("seed"), b.get("temperature"), b.get("thinking")):
-        out("note: the two results were made with different --seed, --temperature or --thinking")
+    settings = ("seed", "temperature", "top_p", "top_k", "thinking")
+    if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
+        out("note: the two results were made with different --seed, --temperature, --top-p, --top-k or --thinking")
     out("")
     out(f"{'workload':9} {'rate':18} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
 
@@ -534,7 +561,7 @@ def main(argv=None):
         warm = {"name": "warmup", "messages": [{"role": "user", "content": "Say hello."}], "extra": {}, "max_tokens": 8}
         for i in range(args.warmup):
             endpoint.stream_chat(
-                request_body(warm, tag_for(args.tag, "warmup", i, "full"), args.model, args.seed, 8, args.temperature, args.thinking)
+                request_body(warm, tag_for(args.tag, "warmup", i, "full"), args.model, args.seed, 8, sampling(args), args.thinking)
             )
         results = {}
         for name in chosen:
@@ -558,6 +585,8 @@ def main(argv=None):
         "model": args.model,
         "seed": args.seed,
         "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
         "thinking": args.thinking,
         "tag": args.tag,
         "runs": args.runs,

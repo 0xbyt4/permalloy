@@ -28,6 +28,8 @@ Useful options (run `--help` for all of them):
 | `--workloads` | `prose,code,copy,long,mixed` | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
+| `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
+| `--top-k` | none | `top_k` to send. Without it, the server's own default applies. |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
 | `--long-records` | 400 | Ledger entries in the long workload. More entries make a longer prompt. |
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
@@ -153,7 +155,8 @@ For each workload in both files, the command prints the median and the range (mi
 `prompt_tok_s`, `generate_tok_s` and, when present, `draft_accept_rate`, then B / A of the medians. The last
 column says `overlap` when the two ranges overlap: the difference is then within the run-to-run spread, and
 more runs are needed before you call it a gain or a loss. `apart` means the ranges do not overlap. The command
-prints a note when the two results used a different `--seed`, `--temperature` or `--thinking`.
+prints a note when the two results used a different `--seed`, `--temperature`, `--top-p`, `--top-k` or
+`--thinking`.
 
 When you publish a result, also state the machine, its memory, the operating system, the model file and
 the server's options. A number without these conditions cannot be compared.
