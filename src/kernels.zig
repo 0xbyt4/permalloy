@@ -20,6 +20,8 @@ const MIN_SIMDGROUPS = 512;
 
 /// Simdgroups a packed weight's matvec should make (`mxSplit`), or OPENMX_MX_SGS (bench).
 const MX_SIMDGROUPS = 256;
+/// `mxGroup`'s weight of few rows, at most.
+const MX_FEW_ROWS = 300;
 
 /// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather), the
 /// latter 2 without matrix units (M4: 2.5% more tokens a second decoding than 8).
@@ -265,13 +267,25 @@ pub const Kernels = struct {
             .iq4_xs => 128 + 8 + 2,
             else => return 0,
         };
-        return (n + 31) / 32 * 32 * k / 32 * per / 8;
+        const nt = mxGroup(ty, n);
+        return (n + nt - 1) / nt * nt * k / 32 * per / 8;
+    }
+
+    /// Rows of a packed weight that a simdgroup takes (kernels/mx_walk.h NT). A threadgroup runs on one core: a weight
+    /// of few rows goes 16 at a time where the kernel can, for twice the threadgroups (hc down: 0.12 to
+    /// 0.14 ms a forward at 3 to 5 rows; weights of 512 rows and more gained nothing).
+    pub fn mxGroup(ty: GgmlType, n: usize) usize {
+        return switch (ty) {
+            .q8_0, .q4_1, .q4_k => if (n <= MX_FEW_ROWS) 16 else 32,
+            else => 32,
+        };
     }
 
     /// The file's weight packed: buffers w, out.
     pub fn mxPack(self: *Kernels, ty: GgmlType, k: usize, n: usize) !Launch {
-        const p = try self.get("mx_pack", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
-        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+        const nt = mxGroup(ty, n);
+        const p = try self.get("mx_pack", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) }, .{ .name = "NT", .value = @intCast(nt) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 4 * nt - 1) / (4 * nt), 1, 1 }, .group = .{ 128, 1, 1 } };
     }
 
     /// Simdgroups that split the K of a packed weight: enough that the weight makes MX_SIMDGROUPS in all, while each
@@ -292,7 +306,8 @@ pub const Kernels = struct {
     /// `matvec` of a packed weight (kernels/mx_matvec.metal): the same buffers, acts none, `.hc` and `.conv`, or a pair.
     pub fn mxMatvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 0 and !o.list and (o.act == .none or o.act == .hc or o.act == .conv));
-        const groups = (o.n + 31) / 32;
+        const nt = mxGroup(o.ty, o.n);
+        const groups = (o.n + nt - 1) / nt;
         const halves = @as(usize, 1) + @intFromBool(o.pair);
         const split = mxSplit(o.ty, o.k, groups, halves);
         var macros: std.ArrayList(Macro) = .empty;
@@ -303,7 +318,7 @@ pub const Kernels = struct {
             .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "OS", .value = @intCast(if (o.os == 0) o.n else o.os) },
             .{ .name = "ACT", .value = @intFromEnum(o.act) },                   .{ .name = "PAIR", .value = @intFromBool(o.pair) },
             .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
-            .{ .name = "SPLIT", .value = @intCast(split) },
+            .{ .name = "SPLIT", .value = @intCast(split) },                     .{ .name = "NT", .value = @intCast(nt) },
         });
         if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
             .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
@@ -315,7 +330,9 @@ pub const Kernels = struct {
     /// `hcMix` of a packed up projection (kernels/mx_hc.metal): the same buffers.
     pub fn mxHc(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
         std.debug.assert(dim % 32 == 0);
+        std.debug.assert(mxGroup(ty, dim * hc) == 32);
         const p = try self.get("mx_hc", &.{
+            .{ .name = "NT", .value = 32 },
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) }, .{ .name = "M", .value = @intCast(m) },
             .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "HC", .value = @intCast(hc) }, .{ .name = "DIM", .value = @intCast(dim) },
         });

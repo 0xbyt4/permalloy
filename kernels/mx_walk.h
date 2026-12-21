@@ -1,5 +1,5 @@
 // The matrix units' matvec over a few rows of activations, for weights packed at load (mx_pack.metal) or stored as
-// bf16: one simdgroup takes 32 weight rows (a group), and each step multiplies MX_KS weights of each by up to 8 rows of
+// bf16: one simdgroup takes NT weight rows (a group), and each step multiplies MX_KS weights of each by up to 8 rows of
 // activations. The weight's own integers are the right operand, as the matrix units read them from memory (MX_NATIVE)
 // or in registers that the lanes fill from packed words; a row's scale (and minimum) is applied to the step's sums. So
 // a weight costs the lanes nothing (MX_NATIVE) or about one integer operation, whatever the number of rows is.
@@ -12,7 +12,7 @@
 // The integers and scales are the file's own, so the values are too.
 //   MX_NATIVE (q8_0, q4_1, q4_k): row after row, low nibble first.
 //   The others: lane after lane, a lane's weights in the order its registers hold the right operand (`mx_at`).
-// Macros: TY, K.
+// Macros: TY, K, and NT, the rows of a group: 32, or 16 for the types of MX_NATIVE.
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -87,23 +87,26 @@ typedef bfloat MX_T;
 #define MX_RAW 0
 #endif
 
+#if NT != 32 && !(NT == 16 && MX_NATIVE)
+#error "mx_walk.h: no group of NT rows for this TY"
+#endif
 #if MX_RAW
 #define MX_HEAD 0
 #define MX_FLOATS 0
 #define MX_PAY 64
-#define MX_GROUP (size_t(K) * 64)
+#define MX_GROUP (size_t(K) * 2 * NT)
 #else
-#define MX_HEAD (32 * sizeof(MX_S4) / 4 * (1 + MX_MIN))
-#define MX_FLOATS (MX_BLOCK > 1 ? 64 * (1 + MX_MIN) : 0)
-#define MX_PAY (4 * MX_BITS * MX_KS)
+#define MX_HEAD (NT * sizeof(MX_S4) / 4 * (1 + MX_MIN))
+#define MX_FLOATS (MX_BLOCK > 1 ? 2 * NT * (1 + MX_MIN) : 0)
+#define MX_PAY (NT * MX_BITS * MX_KS / 8)
 // Bytes of a group.
 #define MX_GROUP (size_t(K / MX_KS / MX_BLOCK) * (MX_FLOATS + MX_BLOCK * (MX_HEAD + MX_PAY)))
 #endif
 
-constexpr constant auto mx_desc = matmul2d_descriptor(16, 32, MX_KS, false, true, false);
+constexpr constant auto mx_desc = matmul2d_descriptor(16, NT, MX_KS, false, true, false);
 typedef matmul2d<mx_desc, execution_simdgroup> MxOp;
 typedef tensor<device half, extents<int, MX_KS, 16>, tensor_inline> MxLeft;
-typedef tensor<device MX_T, extents<int, MX_KS, 32>, tensor_inline> MxRight;
+typedef tensor<device MX_T, extents<int, MX_KS, NT>, tensor_inline> MxRight;
 typedef tensor<device MX_T, dextents<int, 2>, tensor_inline> MxRows;
 
 // Where the elements of the lane's registers are: (weight, row).
@@ -180,7 +183,7 @@ inline void mx_fill(thread B &b, const device uchar *q, uint lane, threadgroup c
 #endif
 
 // The lane's 8 sums over `steps` steps from `first` of a group at `w`: those of activation row `m` (its result; 8 and
-// up: none) by the group's rows n + 0..3 (v[0]) and n + 16..19 (v[1]). x: rows XS floats apart, `rows` of them.
+// up: none) by the group's rows n + 0..3 (v[0]) and, of 32, n + 16..19 (v[1]). x: rows XS floats apart, `rows` of them.
 struct MxSums {
     float4 v[2];
     uint m, n;
@@ -213,10 +216,10 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
         if (s % MX_BLOCK == 0) {
             const device half4 *f = (const device half4 *)p + n4;
             bd[0] = float4(f[0]);
-            bd[1] = float4(f[4]);
+            if (NT == 32) bd[1] = float4(f[4]);
 #if MX_MIN
-            bm[0] = float4(f[8]);
-            bm[1] = float4(f[12]);
+            bm[0] = float4(f[NT / 4]);
+            if (NT == 32) bm[1] = float4(f[12]);
 #endif
             p += MX_FLOATS;
         }
@@ -240,11 +243,11 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
         const device uchar *q = p + MX_HEAD;
 #if MX_NATIVE
 #if MX_RAW
-        MxRows t((typename MxRows::data_handle_type)(device uchar *)q, dextents<int, 2>(MX_KS, 32), array<int, 2>{1, K});
+        MxRows t((typename MxRows::data_handle_type)(device uchar *)q, dextents<int, 2>(MX_KS, NT), array<int, 2>{1, K});
 #else
-        MxRows t((typename MxRows::data_handle_type)(device uchar *)q, dextents<int, 2>(MX_KS, 32));
+        MxRows t((typename MxRows::data_handle_type)(device uchar *)q, dextents<int, 2>(MX_KS, NT));
 #endif
-        auto b = t.slice<MX_KS, 32>(0, 0);
+        auto b = t.slice<MX_KS, NT>(0, 0);
 #else
         mx_fill(b, q, lane
 #if MX_LUT
@@ -260,7 +263,7 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
         sx += simd_shuffle_xor(sx, 8);
 #endif
 #pragma unroll
-        for (uint j = 0; j < 2; j++) {
+        for (uint j = 0; j < NT / 16; j++) {
             const uint e = 8 * j;
             const float4 v = float4(r[e], r[e + 1], r[e + 2], r[e + 3]) + float4(r[e + 4], r[e + 5], r[e + 6], r[e + 7]);
 #if MX_RAW
@@ -272,7 +275,7 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
 #endif
             o.v[j] += d * v;
 #if MX_MIN
-            float4 mn = float4(((const device MX_S4 *)p)[n4 + 4 * j + 8]);
+            float4 mn = float4(((const device MX_S4 *)p)[n4 + 4 * j + NT / 4]);
 #if MX_BLOCK > 1
             mn *= -bm[j];
 #endif

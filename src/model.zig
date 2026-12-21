@@ -1143,7 +1143,7 @@ pub const Model = struct {
     mx: ?[]const u8 = null,
     /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
     /// and the time it took, the kernels' compiling included.
-    mx_packed: std.AutoHashMapUnmanaged(HalfKey, Buf) = .empty,
+    mx_packed: std.AutoHashMapUnmanaged(struct { buf: usize, off: usize, group: usize }, Buf) = .empty,
     mx_bytes: usize = 0,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
@@ -1691,7 +1691,7 @@ pub const Model = struct {
     /// The fewest rows of a forward in which a packed weight took less time than the file's (OPENMX_AB in the running
     /// model, on 20 cores with matrix units), by parts of leaves; the others stay as they are.
     const mx_from = [_]struct { part: []const u8, rows: usize }{
-        .{ .part = "attn_qkv_gate", .rows = 1 }, .{ .part = "shexp", .rows = 2 },
+        .{ .part = "attn_qkv_gate", .rows = 2 }, .{ .part = "shexp", .rows = 2 },
         .{ .part = "ssm_out", .rows = 2 },       .{ .part = "attn_q.", .rows = 2 },
         .{ .part = "attn_output", .rows = 2 },   .{ .part = "output.weight", .rows = 2 },
         .{ .part = "hc_", .rows = 3 },
@@ -1738,7 +1738,7 @@ pub const Model = struct {
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
-        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off });
+        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) });
         if (!gop.found_existing) {
             const start = metal.hostSeconds();
             const buf = try md.dev.buffer(size);
@@ -1772,8 +1772,14 @@ pub const Model = struct {
         return false;
     }
 
+    /// OPENMX_PACK_OWN: whether `leaf` is the file's own tensor though the load repacked it: "1" for all, else parts of
+    /// leaves by commas.
+    fn ownWeight(list: ?[*:0]const u8, leaf: []const u8) bool {
+        const text = std.mem.span(list orelse return false);
+        return std.mem.eql(u8, text, "1") or mxTakes(text, leaf, 1);
+    }
+
     fn weight(md: *const Model, name: []const u8) !Weight {
-        // OPENMX_PACK_OWN: the pack's own tensors, not the repacked ones.
         const e = md.file.tensors.getEntry(name) orelse {
             std.debug.print("missing tensor {s}\n", .{name});
             return error.MissingTensor;
@@ -1781,7 +1787,7 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
-        if (md.repacked.get(key)) |r| if (knob("OPENMX_PACK_OWN") == null) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
+        if (md.repacked.get(key)) |r| if (!ownWeight(knob("OPENMX_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         const win = for (md.windows) |w| {
             if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
         } else return error.MissingTensor;
@@ -3015,9 +3021,9 @@ pub const Model = struct {
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
         // Bench ablations, which break the output: OPENMX_DIAG_SKIP leaves out trunk steps by name (`skipped`),
-        // OPENMX_DIAG_NOWAIT the trunk's barriers.
+        // OPENMX_DIAG_NOWAIT the trunk's barriers ("1"), or those ahead of the steps so named.
         const skip: ?[]const u8 = if (knob("OPENMX_DIAG_SKIP")) |v| std.mem.span(v) else null;
-        const nowait = knob("OPENMX_DIAG_NOWAIT") != null;
+        const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
@@ -3036,7 +3042,9 @@ pub const Model = struct {
             }
             wait = wait or step.wait;
             if (skip) |list| if (!which.drafting() and skipped(list, step.name)) continue;
-            if (nowait and !which.drafting()) wait = false;
+            if (nowait) |list| if (!which.drafting() and (std.mem.eql(u8, list, "1") or skipped(list, step.name))) {
+                wait = false;
+            };
             var groups = step.launch.groups;
             if (step.when == .logits) {
                 if (!logits) continue;
@@ -3445,13 +3453,20 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
 }
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {
-    try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 1));
+    try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 2));
     try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 2));
     try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 3));
     try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
     try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
     try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));
     try std.testing.expect(!Model.mxTakes("hc_,shexp", "ssm_out.weight", 1));
+}
+
+test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
+    try std.testing.expect(!Model.ownWeight(null, "output.weight"));
+    try std.testing.expect(Model.ownWeight("1", "output.weight"));
+    try std.testing.expect(Model.ownWeight("hc_,shexp", "hc_ffn_up.weight"));
+    try std.testing.expect(!Model.ownWeight("hc_,shexp", "output.weight"));
 }
 
 test "OPENMX_AB's divergence: none for a shifted row, the closed form for two tokens" {
