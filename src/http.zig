@@ -251,6 +251,15 @@ pub fn jsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8
     try out.append(gpa, '"');
 }
 
+test "listen binds to the loopback address only" {
+    const fd = try listen(0);
+    defer _ = c.close(fd);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fd, @ptrCast(&addr), &len));
+    try std.testing.expectEqual(@as(u32, 0x7F000001), std.mem.bigToNative(u32, addr.addr));
+}
+
 test "Host must name a loopback address with the server's port" {
     const ok = [_][]const u8{ "127.0.0.1:8080", "localhost:8080", "LocalHost:8080", "[::1]:8080" };
     for (ok) |h| try admit("GET", h, null, null, 8080);
