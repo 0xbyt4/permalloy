@@ -2502,8 +2502,9 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.linear(try b.w("ffn_gate_inp.weight"), s.x, s.route, .{});
-            // Issue the shared expert's gate/up right beside the router projection (both read s.x into disjoint
-            // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
+            // The shared expert waits for nothing but x, and only the next `streams` waits for it: its first half runs
+            // beside the router, its second beside the banks' gate and up (0.03 to 0.04 ms less a forward of 1 to 4 rows
+            // than beside the picks; none of the other places did better at 2 rows and more).
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
             const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
@@ -2512,8 +2513,9 @@ pub const Model = struct {
             if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
                 try b.kernel("moe_share", &.{mac("PICKS", hp.picks)}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{ fx(0, s.pick), fx(1, counts), fx(2, b.ctl) });
             };
-            try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
+            const down_shexp = try b.w("ffn_down_shexp.weight");
             if (b.m > max_rows) {
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 const gate = try b.w("ffn_gate_exps.weight");
@@ -2530,6 +2532,7 @@ pub const Model = struct {
                 try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
             }
             // The row family's sum is the next `streams`'s, as it adds it into the streams: a dispatch less.
