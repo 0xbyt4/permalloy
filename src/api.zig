@@ -297,7 +297,7 @@ pub const Server = struct {
             .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = if (chain != null) @floatCast(number(field(root, "min_p")) orelse 0) else 0,
-            .order = if (chain) |named| named.order else &sample.mote_order,
+            .order = if (chain) |named| named.order else &sample.default_order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
         if (chain) |named| {
@@ -434,7 +434,7 @@ pub const Server = struct {
         run.penalty = penalty;
         run.dry = dry;
         run.a = a;
-        if (model.bench) if (field(root, "mote_force")) |list| if (list == .array) {
+        if (model.bench) if (field(root, "force_tokens")) |list| if (list == .array) {
             const forced = try a.alloc(u32, list.array.items.len);
             for (list.array.items, forced) |v, *id| id.* = if (v == .integer and v.integer >= 0 and v.integer < vocab) @intCast(v.integer) else 0;
             run.forced = forced;
@@ -594,7 +594,7 @@ pub const Run = struct {
     dry: sample.Dry = .{},
     whole: bool = false,
     a: ?std.mem.Allocator = null,
-    /// Bench (`mote_force` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
+    /// Bench (`force_tokens` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
     /// two builds can be compared on the same text. Past its end the sampler picks again.
     forced: ?[]const u32 = null,
 

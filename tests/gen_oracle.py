@@ -76,7 +76,7 @@ cases = []
 fixture = json.load(open(cases_path))["cases"]
 extra_cases = [
     {
-        "id": "mote/tool_reorder",
+        "id": "openmx/tool_reorder",
         "messages": [
             {"role": "user", "content": "weather in Paris and Rome?"},
             {
@@ -100,7 +100,7 @@ extra_cases = [
         "extra": {"reasoning_effort": "low"},
     },
     {
-        "id": "mote/image_parts",
+        "id": "openmx/image_parts",
         "messages": [
             {"role": "developer", "content": "Be brief."},
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text", "text": "What is this?"}]},

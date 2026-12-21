@@ -1,8 +1,6 @@
 # Tuning variables
 
 This page lists every `OPENMX_*` environment variable that the engine reads in `src/`.
-MOTE_* names are still accepted: for each variable the engine reads `OPENMX_<name>` first, then the upstream
-name `MOTE_<name>`.
 Most of them are for measurement work. A normal user needs none of them: use `--profile` and the command-line
 options in the [README](../README.md) instead.
 
@@ -108,12 +106,13 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 | Variable | Default | What it prints or does | Output |
 |---|---|---|---|
-| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance and whether it came. | no output effect |
+| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
+| `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
 | `OPENMX_SHARE` | unset | Counts on the GPU how many distinct experts the rows of a decode forward pick in each layer. | no output effect |
 
 ### Sampling

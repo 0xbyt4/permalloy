@@ -33,6 +33,7 @@ Useful options (run `--help` for all of them):
 | `--samplers` | none | Comma-separated sampler chain to send as llama-server's `samplers` field, for example `top_p,top_k,temperature`. A server that supports it then applies the samplers in that order. Without it, the server's own chain applies. |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
 | `--long-records` | 400 | Ledger entries in the long workload. More entries make a longer prompt. |
+| `--context-records` | 0 | Ledger entries put before the prose, code, copy and mixed tasks. The reply is then generated at a longer context. 0 adds nothing. |
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
