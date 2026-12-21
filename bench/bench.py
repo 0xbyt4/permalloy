@@ -307,9 +307,11 @@ def request_body(w, tag, model, seed, max_tokens, temperature, thinking):
         "stream": True,
         "stream_options": {"include_usage": True},
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "seed": seed,
     }
+    # None: no temperature is sent, and the server's own sampling default applies.
+    if temperature is not None:
+        body["temperature"] = temperature
     if model:
         body["model"] = model
     if thinking is None:
@@ -403,6 +405,19 @@ def summary(runs):
     return out
 
 
+def temperature_arg(text):
+    """A temperature, or None for 'server'."""
+    if text == "server":
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number or 'server': {text}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("a temperature cannot be negative")
+    return value
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description="Measure an OpenAI-compatible chat server's prompt and generation speed.")
     p.add_argument("--url", default="http://127.0.0.1:8080", help="server base URL (default %(default)s)")
@@ -411,7 +426,12 @@ def parse_args(argv):
     p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
     p.add_argument("--workloads", default="prose,code,copy,long,mixed", help="comma-separated subset (default %(default)s)")
     p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
-    p.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (default %(default)s)")
+    p.add_argument(
+        "--temperature",
+        type=temperature_arg,
+        default=0.0,
+        help="sampling temperature, or 'server' to send none and use the server's default (default %(default)s)",
+    )
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
     p.add_argument(
         "--thinking",
