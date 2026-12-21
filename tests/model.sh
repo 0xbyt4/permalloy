@@ -12,10 +12,10 @@ model=$1
 oracle=${2:-$HOME/code/mlx-serve/zig-out/bin/mlx-serve}
 port=8793
 
-./build.sh
+./build.sh bench
 MLX_SERVE_DIAG=qwen4-stream-f32 "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/mote-model-oracle.log 2>&1 &
 trap 'kill $!' EXIT
 curl -s --retry 300 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
-python3 -I tests/model.py ./mote "$model" $port src/model.zig
+python3 -I tests/model.py ./out/mote-bench "$model" $port src/model.zig
 mmproj=$(ls "$(dirname "$model")"/mmproj*.gguf "$(dirname "$model")"/../mmproj*.gguf 2>/dev/null | head -1)
-[ -z "$mmproj" ] || "$(dirname "$oracle")/../../venv/bin/python" -I tests/vision.py ./mote "$mmproj"
+[ -z "$mmproj" ] || "$(dirname "$oracle")/../../venv/bin/python" -I tests/vision.py ./out/mote-bench "$mmproj"
