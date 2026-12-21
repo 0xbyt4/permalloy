@@ -1185,6 +1185,101 @@ test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU'
     }
 }
 
+test "attn_tile and attn_walk equal the CPU's gated softmax attention over a chunk: dense and QSA-picked keys, rows across a block's edge" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(59);
+    const rng = prng.random();
+    // The kernels' fixed layout (8 query heads of 256 dims a key-value head, blocks of 4); a small BUDGET.
+    const heads = 16;
+    const kv = 2;
+    const hd = 256;
+    const ratio = 4;
+    const budget = 64;
+    const picks = budget / ratio;
+    const kvs = kv * hd;
+    const most_keys = 320;
+    const rows = 9;
+    const kc = try g.dev.buffer(most_keys * kvs * 2);
+    defer kc.deinit();
+    const vc = try g.dev.buffer(most_keys * kvs * 2);
+    defer vc.deinit();
+    for (kc.as(f16)[0 .. most_keys * kvs], vc.as(f16)[0 .. most_keys * kvs]) |*k, *v| {
+        k.* = @floatCast(rng.float(f32) * 2 - 1);
+        v.* = @floatCast(rng.float(f32) * 2 - 1);
+    }
+    const q = try g.dev.buffer(rows * heads * hd * 2);
+    defer q.deinit();
+    for (q.as(f16)[0 .. rows * heads * hd]) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 4);
+    const qg = try g.dev.buffer(rows * heads * 2 * hd * 4);
+    defer qg.deinit();
+    for (qg.as(f32)[0 .. rows * heads * 2 * hd]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const sel = try g.dev.buffer(rows * picks * 4);
+    defer sel.deinit();
+    const out = try g.dev.buffer(rows * heads * hd * 2);
+    defer out.deinit();
+    const weights = try gpa.alloc(f64, most_keys);
+    defer gpa.free(weights);
+    const macros = [_]kernels.Macro{
+        .{ .name = "HEADS", .value = heads }, .{ .name = "KV", .value = kv },         .{ .name = "HD", .value = hd },
+        .{ .name = "KVS", .value = kvs },     .{ .name = "BUDGET", .value = budget }, .{ .name = "RATIO", .value = ratio },
+    };
+    for ([_][]const u8{ "tile", "walk" }) |which| {
+        if (which[0] == 't' and !g.dev.matrixUnits()) continue;
+        const pipeline = if (which[0] == 't') try g.ks.get("attn_tile", &macros) else try g.ks.get("attn_walk", &macros);
+        for ([_]u32{ 0, 3, 55, 60, 200, 300 }) |pos| {
+            const ctl = try control(g, pos, rows);
+            defer ctl.deinit();
+            for (0..rows) |m| {
+                const blocks = (pos + m + 1) / ratio;
+                var ids: [most_keys / ratio]u32 = undefined;
+                for (ids[0..blocks], 0..) |*b, i| b.* = @intCast(i);
+                rng.shuffle(u32, ids[0..blocks]);
+                for (0..picks) |i| sel.as(u32)[m * picks + i] = if (i < blocks) ids[i] else 0;
+            }
+            @memset(out.bytes()[0 .. rows * heads * hd * 2], 0xff);
+            try g.run(.{ .pipeline = pipeline, .groups = .{ rows, kv, 1 }, .group = .{ 32, 2, 1 } }, &.{ q, kc, vc, qg, out, ctl, sel }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+            for (0..rows) |m| for (0..heads) |h| {
+                const seen: usize = pos + m + 1;
+                const blocks = seen / ratio;
+                const picked: usize = @min(blocks, picks);
+                const count = picked * ratio + seen - blocks * ratio;
+                const kvh = h / (heads / kv);
+                var top: f64 = -std.math.inf(f64);
+                for (0..count) |i| {
+                    const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                    var d: f64 = 0;
+                    for (0..hd) |j| d += @as(f64, q.as(f16)[(m * heads + h) * hd + j]) * @as(f64, kc.as(f16)[t * kvs + kvh * hd + j]);
+                    weights[i] = d / @sqrt(@as(f64, hd));
+                    top = @max(top, weights[i]);
+                }
+                var total: f64 = 0;
+                for (weights[0..count]) |*w| {
+                    w.* = @exp(w.* - top);
+                    total += w.*;
+                }
+                for (0..hd) |j| {
+                    var v: f64 = 0;
+                    for (0..count) |i| {
+                        const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                        v += weights[i] / total * @as(f64, vc.as(f16)[t * kvs + kvh * hd + j]);
+                    }
+                    const gate: f64 = qg.as(f32)[((m * heads + h) * 2 + 1) * hd + j];
+                    const want = v / (1 + @exp(-gate));
+                    const got: f64 = out.as(f16)[(m * heads + h) * hd + j];
+                    // The weights meet the values as halfs, and the output is one.
+                    if (!(@abs(want - got) <= 2e-3)) {
+                        std.debug.print("attn_{s} pos={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ which, pos, m, h, j, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            };
+        }
+    }
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
