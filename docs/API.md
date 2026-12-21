@@ -251,6 +251,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `completion_tokens` does not count the token that ended the reply.
 - `cached_tokens` is the number of prompt tokens that the server did not run again (see
   [Conversation slots](#conversation-slots)).
+- `draft_n`, `draft_n_accepted`, `draft_repeat_n` and `draft_repeat_n_accepted` are not OpenAI fields. They
+  are in `usage` only when the reply checked at least one draft. They mean the same as in the `timings` of
+  [`/completion`](#post-completion). `draft_n_accepted / draft_n` is the share of drafts that the model kept.
 
 `finish_reason`:
 
