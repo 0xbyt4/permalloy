@@ -25,25 +25,31 @@ pub const Array = struct {
     /// Raw payload. Strings are (u64 len, bytes) back to back, walk them with `strings()`.
     bytes: []const u8,
 
-    pub fn strings(self: Array) StringIterator {
-        std.debug.assert(self.elem_type == .string);
+    /// The strings, or null if the array holds another type: a file's array may hold anything.
+    pub fn strings(self: Array) ?StringIterator {
+        if (self.elem_type != .string) return null;
         return .{ .r = .{ .buf = self.bytes }, .left = self.len };
     }
 
-    pub fn float(self: Array, i: usize) f64 {
-        const sz = scalarSize(self.elem_type).?;
-        var r = Reader{ .buf = self.bytes[i * sz ..] };
-        return switch (r.scalar(self.elem_type) catch unreachable) {
+    /// Element `i` of an array of floats; null past the end or for another type.
+    pub fn float(self: Array, i: usize) ?f64 {
+        return switch (self.at(i) orelse return null) {
             .float => |v| v,
-            else => unreachable,
+            else => null,
         };
     }
 
-    /// Scalar element as i64 (token types, eos id lists, ...).
-    pub fn int(self: Array, i: usize) i64 {
-        const sz = scalarSize(self.elem_type).?;
+    /// Element `i` of an array of integers (token types, eos id lists, ...); null past the end, for another type,
+    /// or for a u64 past the i64 range.
+    pub fn int(self: Array, i: usize) ?i64 {
+        return (self.at(i) orelse return null).asInt();
+    }
+
+    fn at(self: Array, i: usize) ?Value {
+        const sz = scalarSize(self.elem_type) orelse return null;
+        if (i >= self.len) return null;
         var r = Reader{ .buf = self.bytes[i * sz ..] };
-        return (r.scalar(self.elem_type) catch unreachable).asInt().?;
+        return r.scalar(self.elem_type) catch unreachable; // the parse checked len * sz bytes
     }
 };
 
@@ -454,4 +460,119 @@ test "data past the end, a bad alignment, a repeated name and an impossible tens
     const many = try testFile(&.{}, &.{}, 1 << 60, 0);
     defer std.testing.allocator.free(many);
     try std.testing.expectError(error.Truncated, testParse(many));
+}
+
+test "mutated and cut files parse or fail with an error, and their arrays read or give null" {
+    const gpa = std.testing.allocator;
+    // A seed with every kind of value: a string, arrays of integers, floats and strings, a u64 past i64, tensors.
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(gpa);
+    const W = struct {
+        fn int(list: *std.ArrayList(u8), comptime T: type, v: T) !void {
+            var x: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &x, v, .little);
+            try list.appendSlice(std.testing.allocator, &x);
+        }
+        fn str(list: *std.ArrayList(u8), s: []const u8) !void {
+            try int(list, u64, s.len);
+            try list.appendSlice(std.testing.allocator, s);
+        }
+        fn key(list: *std.ArrayList(u8), k: []const u8, t: ValueType) !void {
+            try str(list, k);
+            try int(list, u32, @intFromEnum(t));
+        }
+    };
+    try seed.appendSlice(gpa, "GGUF");
+    try W.int(&seed, u32, 3);
+    try W.int(&seed, u64, 2);
+    try W.int(&seed, u64, 6);
+    try W.key(&seed, "name", .string);
+    try W.str(&seed, "seed");
+    try W.key(&seed, "big", .u64);
+    try W.int(&seed, u64, std.math.maxInt(u64));
+    try W.key(&seed, "ints", .array);
+    try W.int(&seed, u32, @intFromEnum(ValueType.i32));
+    try W.int(&seed, u64, 3);
+    for ([_]i32{ 4, -1, 7 }) |v| try W.int(&seed, i32, v);
+    try W.key(&seed, "floats", .array);
+    try W.int(&seed, u32, @intFromEnum(ValueType.f32));
+    try W.int(&seed, u64, 2);
+    for ([_]f32{ 0.5, 2 }) |v| try W.int(&seed, u32, @bitCast(v));
+    try W.key(&seed, "words", .array);
+    try W.int(&seed, u32, @intFromEnum(ValueType.string));
+    try W.int(&seed, u64, 2);
+    try W.str(&seed, "<a>");
+    try W.str(&seed, "b");
+    try W.key(&seed, "general.alignment", .u32);
+    try W.int(&seed, u32, 32);
+    for ([_][]const u8{ "t0", "t1" }, 0..) |name, i| {
+        try W.str(&seed, name);
+        try W.int(&seed, u32, 2);
+        try W.int(&seed, u64, 32);
+        try W.int(&seed, u64, 2);
+        try W.int(&seed, u32, @intFromEnum(GgmlType.q8_0));
+        try W.int(&seed, u64, i * 68);
+    }
+    while (seed.items.len % 32 != 0) try seed.append(gpa, 0);
+    try seed.appendNTimes(gpa, 0, 2 * 68);
+    {
+        var f = try testParse(seed.items);
+        defer f.arena.deinit();
+        const ints = f.getArray("ints").?;
+        try std.testing.expectEqual(@as(?i64, -1), ints.int(1));
+        try std.testing.expectEqual(@as(?i64, null), ints.int(3));
+        try std.testing.expectEqual(@as(?f64, null), ints.float(0));
+        try std.testing.expectEqual(@as(?f64, 0.5), f.getArray("floats").?.float(0));
+        try std.testing.expectEqual(@as(?i64, null), f.getArray("floats").?.int(0));
+        try std.testing.expect(f.getArray("words").?.int(0) == null and f.getArray("ints").?.strings() == null);
+        try std.testing.expectEqual(@as(?i64, null), f.getInt("big"));
+        try std.testing.expectEqual(@as(usize, 68), f.tensors.get("t1").?.data.len);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x6767);
+    const rng = prng.random();
+    const buf = try gpa.alloc(u8, seed.items.len);
+    defer gpa.free(buf);
+    var parsed: usize = 0;
+    for (0..20000) |round| {
+        @memcpy(buf, seed.items);
+        // Flip a few bytes (often in the header and directory, where the lengths and counts are), or write a large
+        // length; then cut the file at a random point or keep it whole.
+        for (0..rng.intRangeAtMost(usize, 1, 4)) |_| {
+            const at = if (rng.boolean()) rng.uintLessThan(usize, 200) else rng.uintLessThan(usize, buf.len);
+            buf[at] = switch (rng.uintLessThan(u8, 4)) {
+                0 => rng.int(u8),
+                1 => 0xff,
+                2 => 0,
+                else => buf[at] ^ (@as(u8, 1) << rng.int(u3)),
+            };
+        }
+        const len = if (round % 3 == 0) rng.uintAtMost(usize, buf.len) else buf.len;
+        var f = File{ .arena = std.heap.ArenaAllocator.init(gpa) };
+        defer f.arena.deinit();
+        f.parse(buf[0..len], 0) catch continue;
+        parsed += 1;
+        // What a reader of the file may then do: walk every array as each type, and every tensor's bytes.
+        var it = f.kv.iterator();
+        while (it.next()) |e| switch (e.value_ptr.*) {
+            .array => |arr| {
+                for (0..@min(arr.len + 1, 8)) |i| {
+                    _ = arr.int(i);
+                    _ = arr.float(i);
+                }
+                if (arr.strings()) |s| {
+                    var words = s;
+                    while (words.next()) |w| std.mem.doNotOptimizeAway(w.len);
+                }
+            },
+            else => {},
+        };
+        var t = f.tensors.iterator();
+        while (t.next()) |e| {
+            const data = e.value_ptr.data;
+            if (data.len > 0) std.mem.doNotOptimizeAway(data[0] +% data[data.len - 1]);
+        }
+    }
+    // The mutations leave many files whole: the test reads arrays, not only refusals.
+    try std.testing.expect(parsed > 1000);
 }
