@@ -2,7 +2,7 @@
 //! file's size, where an MoE bank weighs 256 experts and a dense tensor one; a token's time is the bytes it reads,
 //! 8 experts of a bank and every dense tensor whole. So the dense tensors a pack keeps at 8 bits or as floats
 //! (hyper-connections, the shared expert, the router) are a third of a token's bytes for a few percent of the file.
-//! Lossy: `scratch/quality.py` measures what a choice costs.
+//! Lossy: a repacked weight is not the file's weight, so measure what a choice costs before you use it.
 const std = @import("std");
 const quants = @import("quants.zig");
 const GgmlType = quants.GgmlType;

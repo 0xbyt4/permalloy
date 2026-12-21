@@ -52,7 +52,7 @@
                                          (subpath (string-append (param "USER_CACHE") "/com.apple.metalfe"))))
 
 ; No other program: only the binary itself may be exec'd (sandbox-exec execs it). No rule allows a fork, so the
-; agent mode (shell commands) and the model downloader (curl) cannot run.
+; model downloader (curl) cannot run.
 (allow process-exec (literal (param "BINARY")))
 
 ; The API: accept connections on this Mac's addresses. A listener's replies on the connections it accepted need no

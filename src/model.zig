@@ -39,7 +39,7 @@ pub fn fast() bool {
     return profile == .fast;
 }
 
-/// The `fast` profile's settings, the bench knobs of the fastest configuration measured (results/speed2-table.md):
+/// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
 /// OPENMX_ROWS=5 OPENMX_CHAIN=0.65.
 pub const speed_profile = struct {
@@ -52,7 +52,7 @@ pub const speed_profile = struct {
     /// Lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
     /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
-    /// the next copy about twice as often (the thinking-loop task, results/loop/).
+    /// the next copy about twice as often (measured on a prompt whose thoughts tend to repeat).
     pub const repeat_run: usize = 16;
     /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
     pub const copy_rows = true;
@@ -64,17 +64,18 @@ pub const speed_profile = struct {
     pub const draft_seen: usize = 2048;
     /// The head drafts over every id after more than this many ids new to the conversation in 64 tokens
     /// (`Model.seen_far`). With 2, the bar of the shortlist without the conversation's ids, 8-14% of the head's
-    /// passes in three agent chats and 30-52% in short new ones ran over every id, at 3 to 4 times the time of a
-    /// pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses 1-3% of the head's
-    /// drafts there and under 0.5% in the agent chats (OPENMX_TIMING shortlists).
+    /// passes in three long tool-calling conversations and 30-52% in short new ones ran over every id, at 3 to 4
+    /// times the time of a pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses
+    /// 1-3% of the head's drafts there and under 0.5% in the long conversations (OPENMX_TIMING shortlists).
     pub const seen_far: usize = 8;
     /// The most rows of a wide copy round (`Model.wide`): 0, none. A write_file call that saves a file again ran at
-    /// 506-520 tokens a second with 64 against 197 without, 352 with 32 and 556-581 with 104; forced turns of an
-    /// agent chat that quotes its files ran at 144-150 against 133-138, and at 142 with 104 (a break loses more rows).
+    /// 506-520 tokens a second with 64 against 197 without, 352 with 32 and 556-581 with 104; replayed turns of a
+    /// tool-calling conversation that quotes its files ran at 144-150 against 133-138, and at 142 with 104 (a break
+    /// loses more rows).
     pub const wide: usize = 64;
 };
 
-/// An OPENMX_* knob of the bench build (or its older OPENMX_* name, `os.setting`); null in the product build.
+/// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);
@@ -271,7 +272,8 @@ extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, 
 /// The first special token's id (<|endoftext|>): the specials and the padding rows after it are few.
 const special_from = 248044;
 /// The MTP head's shortlist by default: ids below this, which hold nearly every draft that comes in English prose,
-/// code and tool calls (OPENMX_TIMING shortlists, N01: 2 of 430 that came fell outside), plus the specials.
+/// code and tool calls (OPENMX_TIMING shortlists: in one measured run, 2 of 430 drafts that came fell outside), plus
+/// the specials.
 const draft_below_default = 98304;
 /// A conversation whose last `short_window` tokens hold more than `short_far` ids between the shortlist and the
 /// specials drafts over every id: words of some languages, for one, sit all over the vocabulary's last block (a non-English reply:
@@ -1093,7 +1095,7 @@ pub const Model = struct {
     }
 
     /// Every shard a kernel reads from as no-copy buffers over its mapping, its pages touched once here so the
-    /// first forward does not pay for them (PLAN.md, stage 0). A window ends between two tensors, so none is split.
+    /// first forward does not pay for them. A window ends between two tensors, so none is split.
     /// The n-gram table's rows and the token embedding's are copied from the mapping (the embedding stays if it is
     /// the output head too), and an MTP head left off is not wrapped: the GPU holds what it reads, and no more.
     fn wrapShards(md: *Model) !void {
