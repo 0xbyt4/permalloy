@@ -31,7 +31,7 @@ The script builds three test binaries:
 
 | Root | Tests that run |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers. `gguf.zig`: the model file reader refuses malformed tensor tables. `http.zig`: the Host, Origin and Content-Type checks. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `gguf.zig`: the model file reader refuses malformed tensor tables. `http.zig`: the Host, Origin and Content-Type checks. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
 | `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 

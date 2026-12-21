@@ -116,12 +116,14 @@ curl -s http://127.0.0.1:8080/v1/models
 ```
 
 ```json
-{"object":"list","data":[{"id":"<model name>","object":"model","owned_by":"openmx"}]}
+{"object":"list","data":[{"id":"<model name>","object":"model","created":1766000000,"owned_by":"openmx"}]}
 ```
 
 - `id` is the `general.name` key of the GGUF file. If the file has no such key, `id` is the file name
   without the shard suffix and without `.gguf`.
 - `owned_by` is a fixed string in `src/api.zig`.
+- `created` is the time of the request in Unix seconds, as llama-server gives it. OpenAI's model object has
+  this field, and some clients expect it.
 
 ## POST /v1/chat/completions
 
