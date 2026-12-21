@@ -14,8 +14,7 @@ Items marked **Not confirmed** are what the code suggests, but nobody checked th
 | `POST` | `/completion` (also `/completions`) | llama-server-style completion over token ids. |
 | `POST` | `/tokenize` | Text to token ids. |
 
-Any other path returns `404`. A wrong method on a `POST` path returns `405`.
-A `POST` to `/health` or `/v1/models` returns `404`, not `405`.
+Any other path returns `404`. A wrong method on any of these paths returns `405`.
 `/v1/completions` and `/v1/embeddings` do not exist.
 
 The examples use port 8080, the default. Change it with `--port N`.
@@ -37,7 +36,7 @@ The examples use port 8080, the default. Change it with `--port N`.
   - A `Host`, `Origin` or `Content-Type` header sent twice is refused (`400`, `403` or `415`).
 - Each connection carries one request. Every response has `Connection: close`.
 - A request body needs a `Content-Length` header. A `Transfer-Encoding` header (chunked upload) gives `411`.
-- The request head may be 64 KiB at most. Past that limit the server returns `400`.
+- The request head may be 64 KiB at most. Past that limit the server returns `431`.
 - The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
 - The arrays and objects of a request body may nest 512 levels deep at most. A deeper body gives `400`
   with the message `request body nests deeper than 512 levels`.

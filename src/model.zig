@@ -30,9 +30,11 @@ pub const Profile = enum {
 /// The profile of the product build when `--profile` is not given.
 pub const default_profile: Profile = .fast;
 
-/// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
-/// OPENMX_* knobs alone decide how it runs; with `--profile fast` there a knob that is set still wins (`Tuning`).
-pub var profile: Profile = if (bench) .exact else default_profile;
+/// The run profile, set once before `Model.load` and read only after: `main` sets it in both builds (the product
+/// build to `default_profile`, the bench build to `exact`, so that its OPENMX_* knobs alone decide how it runs; with
+/// `--profile fast` there a knob that is set still wins, `Tuning`). Until then, and in the unit tests of both builds,
+/// it is `exact`.
+pub var profile: Profile = .exact;
 
 /// Whether the `fast` profile runs.
 pub fn fast() bool {
@@ -57,7 +59,7 @@ pub const speed_profile = struct {
     /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
     pub const copy_rows = true;
     /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
-    /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
+    /// long before). Outside `fast`: `default_copy_window`.
     pub const copy_window: usize = 1 << 20;
     /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
     pub const draft_below: usize = 32768;
@@ -74,6 +76,9 @@ pub const speed_profile = struct {
     /// loses more rows).
     pub const wide: usize = 64;
 };
+
+/// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
+pub const default_copy_window: usize = 8192;
 
 /// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
 pub const exact_profile = struct {
@@ -103,7 +108,7 @@ pub const Tuning = struct {
     seen_far: usize = short_far,
     chain: f32 = 0,
     copy_rows: bool = false,
-    copy_window: usize = 8192,
+    copy_window: usize = default_copy_window,
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     tile: ?[]const u8 = null,
@@ -1087,8 +1092,8 @@ pub const Model = struct {
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
-    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
-    copy_window: usize = 8192,
+    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a copied draft's source may lie, in tokens.
+    copy_window: usize = default_copy_window,
     /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
     /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
     chain: f32 = 0,
@@ -1153,6 +1158,7 @@ pub const Model = struct {
     /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
     pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
         const md = try gpa.create(Model);
+        var phase = os.nowNs();
         var file = try gguf.File.openWithPle(gpa, path, ple);
         const arch = file.getString("general.architecture") orelse "";
         if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
@@ -1259,9 +1265,13 @@ pub const Model = struct {
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
+        loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
+        loadPhase("map and touch the weights", &phase);
         if (tuning.repack) |spec| try md.repackWeights(spec);
+        loadPhase("repack", &phase);
         try md.loadParams();
+        loadPhase("params", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
@@ -1269,6 +1279,7 @@ pub const Model = struct {
         md.fitChunkRows(fitted);
         md.fit = fit;
         try md.allocScratch();
+        loadPhase("scratch", &phase);
         if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
@@ -2213,6 +2224,13 @@ pub const Model = struct {
         return @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(@max(n, 1)));
     }
 
+    /// OPENMX_TIMING: one line a phase of the load, its wall time since `at` (then moved to now).
+    pub fn loadPhase(comptime what: []const u8, at: *u64) void {
+        if (os.setting("OPENMX_TIMING") == null) return;
+        std.debug.print("timing load: " ++ what ++ " {d:.0} ms\n", .{os.msSince(at.*)});
+        at.* = os.nowNs();
+    }
+
     /// Builds the forwards now rather than in the first request.
     pub fn warm(md: *Model) !void {
         if (md.dense_half) md.halfs_mode = .collect;
@@ -3011,14 +3029,13 @@ test "a run profile is named exactly: exact or fast, nothing else" {
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("fast "));
 }
 
-test "the bench build starts exact, so its knobs alone decide how it runs; the product build's default is fast" {
-    try std.testing.expect(bench);
+test "the profile is exact until main sets it, in both builds; the product build's default is fast" {
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
 }
 
-test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows" {
+test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -3049,6 +3066,12 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
     _ = c.setenv("OPENMX_WIDE", "0", 1);
     const set = Tuning.resolve();
+    if (!bench) {
+        // The product build: the same settings as with no knob set.
+        try std.testing.expectEqualDeep(plain, set);
+        try std.testing.expect(knob("OPENMX_ROWS") == null);
+        return;
+    }
     try std.testing.expectEqual(@as(usize, 2), set.force_count);
     try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0 }, set.force_rows[0..3]);
     try std.testing.expectEqualStrings("ffn_down", set.tile.?);
