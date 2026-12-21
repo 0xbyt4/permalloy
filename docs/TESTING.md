@@ -67,3 +67,17 @@ It needs `tiktoken`. You need it only when the tokenizer or the chat template ch
 
 The servers that these scripts start listen on 127.0.0.1 only.
 They write their logs to `/tmp/openmx-*.log`.
+
+## Quality cost of the fast profile
+
+`tests/quality.py` measures what the lossy parts of `--profile fast` change, against the exact model.
+It uses the bench build (`./build.sh bench`, `out/openmx-bench`).
+`python3 -I tests/test_quality.py` tests its arithmetic without a model.
+
+| Command | What it measures |
+|---|---|
+| `tests/quality.py logits out/openmx-bench <model.gguf> <ids file> [rows]` | The output head in q4_1 and the dense tiles, alone and together, against the exact model on the same tokens: how often the top token changes, how far its log-probability moves, and a lower bound of the KL divergence over the top 5. It loads the model four times, one after the other. |
+| `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `OPENMX_PQLOG=1` and `--profile fast` sampling at a temperature above 0. |
+| `tests/quality.py widetwin <server log>` | Wide copy rounds against the row family: top-token changes and KL divergence per row. The log comes from the bench build run with `OPENMX_WIDE_TWIN=1`. |
+
+The ids file holds token ids separated by spaces, for example from the server's `POST /tokenize`.
