@@ -510,6 +510,307 @@ class Endpoint:
             },
         }
 
+    def post_json(self, path, body):
+        conn = self._connect()
+        try:
+            conn.request("POST", self.prefix + path, json.dumps(body), self._headers())
+            r = conn.getresponse()
+            data = r.read()
+            if r.status != 200:
+                raise ServerError(f"POST {path}: HTTP {r.status}: {data[:300]!r}")
+            return json.loads(data)
+        finally:
+            conn.close()
+
+    def stream_completion(self, body):
+        """Send one streamed llama-server `/completion` request over token ids. Return the times and the reply's ids."""
+        conn = self._connect()
+        try:
+            start = time.perf_counter()
+            conn.request("POST", self.prefix + "/completion", json.dumps(body), self._headers())
+            r = conn.getresponse()
+            if r.status != 200:
+                raise ServerError(f"POST /completion: HTTP {r.status}: {r.read()[:300]!r}")
+            first = None
+            last = None
+            ids, times = [], []
+            for raw in r:
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                chunk = json.loads(line[5:].strip())
+                if "error" in chunk:
+                    raise ServerError(f"error in the stream: {chunk['error']}")
+                got = chunk.get("tokens") or []
+                if got:
+                    at = time.perf_counter() - start
+                    if first is None:
+                        first = at
+                    ids += got
+                    times += [at] * len(got)
+                if chunk.get("stop"):
+                    last = chunk
+                    break
+            end = time.perf_counter() - start
+        finally:
+            conn.close()
+        if last is None:
+            raise ServerError("POST /completion: the stream ended without its last chunk")
+        # `times`: when each id came, in seconds after the send.
+        return {"first_output_s": first, "total_s": end, "ids": ids, "times": times, "last": last}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A client that keeps token ids: `/completion`. The client renders the Qwen4 chat protocol itself, as the
+# engine's own renderer (src/chat.zig) does: scaffolding with control tokens recognized, message data without,
+# each segment tokenized on its own by the server's `/tokenize`.
+
+
+def _strip(text):
+    return text.strip()
+
+
+def _arguments(value):
+    """A tool call's arguments as ordered (key, value) pairs: a JSON string, an object or a list of objects."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return []
+        value = json.loads(value)
+    if isinstance(value, dict):
+        return list(value.items())
+    if isinstance(value, list) and all(isinstance(x, dict) for x in value):
+        return [pair for item in value for pair in item.items()]
+    raise ValueError("tool call arguments must be a JSON object")
+
+
+def _dumps(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _content(value):
+    """A message's text parts. Images are not supported here."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    out = []
+    for part in value:
+        if isinstance(part, str):
+            out.append(part)
+        elif isinstance(part, dict) and part.get("type") == "text":
+            out.append(part.get("text") or "")
+        else:
+            raise ValueError("only text content can be rendered for --endpoint completion")
+    return out
+
+
+def _reorder_tool_results(messages):
+    """Each run of tool messages in the order of the preceding assistant's tool_calls, as src/chat.zig orders them."""
+    out = list(messages)
+    calls = []
+    i = 0
+    while i < len(out):
+        if out[i].get("role") == "assistant":
+            calls = [c.get("id") for c in out[i].get("tool_calls") or []]
+        if out[i].get("role") != "tool":
+            i += 1
+            continue
+        end = i
+        while end < len(out) and out[end].get("role") == "tool":
+            end += 1
+        ids = [m.get("tool_call_id") or m.get("id") for m in out[i:end]]
+        if all(x is not None and x in calls for x in ids):
+            out[i:end] = sorted(out[i:end], key=lambda m: calls.index(m.get("tool_call_id") or m.get("id")))
+        i = end
+    return out
+
+
+def render_segments(messages, tools, effort, opening=True):
+    """The prompt as (text, control tokens recognized) segments: the effort and tools turn (with `opening`), the
+    messages, then the generation prompt. A port of `Renderer.render` in src/chat.zig."""
+    segs = []
+
+    def sp(text):
+        if text:
+            segs.append((text, True))
+
+    def dt(text):
+        if text:
+            segs.append((text, False))
+
+    if opening:
+        sp("<|im_start|>system\n")
+        dt(f"Reasoning effort is set to {effort}.")
+        if tools:
+            sp("\n\n")
+            sp(
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+            )
+            for t in tools:
+                wrapped = isinstance(t, dict) and "function" in t
+                if wrapped and t.get("type") == "function":
+                    dt(_dumps(t))
+                else:
+                    dt('{"type": "function", "function": ' + _dumps(t["function"] if wrapped else t) + "}")
+                sp("\n")
+            sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+            sp("<tool_call>\n")
+            dt("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")
+            sp("</tool_call>")
+        sp("<|im_end|>\n")
+    for m in _reorder_tool_results(messages):
+        role = "system" if m.get("role") == "developer" else m.get("role")
+        if role in ("system", "user"):
+            sp(f"<|im_start|>{role}\n")
+            for text in _content(m.get("content")):
+                dt(text)
+            sp("<|im_end|>\n")
+        elif role == "tool":
+            sp("<|im_start|>tool\n")
+            for text in _content(m.get("content")):
+                dt(text)
+            sp("\n<|im_end|>\n")
+        elif role == "assistant":
+            sp("<|im_start|>assistant\n")
+            block = _content(m.get("content"))
+            for k in range(len(block)):
+                block[k] = block[k].lstrip()
+                if block[k]:
+                    break
+            for k in reversed(range(len(block))):
+                block[k] = block[k].rstrip()
+                if block[k]:
+                    break
+            reasoning = m.get("reasoning_content")
+            if reasoning is None:
+                reasoning = m.get("reasoning")
+            sp("<think>")
+            dt(_strip(reasoning if isinstance(reasoning, str) else "".join(_content(reasoning))))
+            sp("</think>")
+            for text in block:
+                dt(text)
+            for call in m.get("tool_calls") or []:
+                f = call.get("function") if isinstance(call.get("function"), dict) else call
+                body = f"<function={f.get('name') or ''}>\n"
+                for key, value in _arguments(f.get("arguments")):
+                    body += f"<parameter={key}>\n{value if isinstance(value, str) else _dumps(value)}\n</parameter>\n"
+                body += "</function>\n"
+                sp("<tool_call>\n")
+                dt(body)
+                sp("</tool_call>")
+            sp("<|im_end|>")
+            sp("\n")
+        else:
+            raise ValueError(f"a message with role {m.get('role')!r} cannot be rendered")
+    sp("<|im_start|>assistant\n")
+    sp("<think>")
+    if effort == "off":
+        sp("</think>")
+    return segs
+
+
+CALL = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
+PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def reply_message(text, thinking):
+    """A reply's text (from `/detokenize`) as the message a chat client sends back: the thought, the content and the
+    tool calls in the Qwen4 format, each parameter's value as text."""
+    reasoning = None
+    if thinking:
+        reasoning, _, text = text.partition("</think>") if "</think>" in text else (text, "", "")
+    calls = []
+    for body in CALL.findall(text):
+        name = re.search(r"<function=([^>\n]+)>", body)
+        arguments = {k: v for k, v in PARAMETER.findall(body)}
+        calls.append({"id": None, "type": "function", "function": {"name": name.group(1) if name else "", "arguments": json.dumps(arguments)}})
+    content = CALL.sub("", text).replace("<|im_end|>", "").strip()
+    return {
+        "role": "assistant",
+        "content": content or None,
+        "reasoning_content": reasoning.strip() if reasoning else None,
+        "tool_calls": calls or None,
+    }
+
+
+def effort_of(body):
+    """The effort level the server would read from a chat request's `enable_thinking` (src/api.zig `effortOf`)."""
+    kwargs = body.get("chat_template_kwargs") or {}
+    thinking = body.get("enable_thinking", kwargs.get("enable_thinking", True))
+    return "high" if thinking else "off"
+
+
+class CompletionClient:
+    """Sends chat request bodies the way a client that keeps token ids does: rendered to ids here, then `/completion`. Its replies have
+    the facts `Endpoint.stream_chat` gives, plus the prompt's and the reply's ids."""
+
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.cache = {}
+
+    def tokens(self, text, special):
+        key = (text, special)
+        if key not in self.cache:
+            self.cache[key] = self.endpoint.post_json("/tokenize", {"content": text, "parse_special": special})["tokens"]
+        return self.cache[key]
+
+    def ids(self, segments):
+        out = []
+        for text, special in segments:
+            out += self.tokens(text, special)
+        return out
+
+    def stream_chat(self, body, prompt_ids=None):
+        if prompt_ids is None:
+            prompt_ids = self.ids(render_segments(body["messages"], body.get("tools") or [], effort_of(body)))
+        request = {"prompt": prompt_ids, "n_predict": body["max_tokens"], "stream": True}
+        for key in ("seed", "temperature", "top_p", "top_k", "samplers"):
+            if key in body:
+                request[key] = body[key]
+        r = self.endpoint.stream_completion(request)
+        last = r["last"]
+        timings = last.get("timings") if isinstance(last.get("timings"), dict) else None
+        ended = last.get("stop_type") == "eos"
+        reply, times = r["ids"], r["times"]
+        made = len(reply) - (1 if ended and reply else 0)
+        cached = (timings or {}).get("cache_n", 0)
+        # The thought: the ids before `</think>` when the prompt left one open, all of them if the reply ended in it.
+        end_think = self.tokens("</think>", True)
+        thought = 0
+        if effort_of(body) != "off":
+            thought = next((i for i in range(made) if reply[i : i + len(end_think)] == end_think), made)
+        message = reply_message(self.endpoint.post_json("/detokenize", {"tokens": reply[:made]})["content"], effort_of(body) != "off")
+        calls = len(message["tool_calls"] or [])
+        return {
+            "first_output_s": r["first_output_s"],
+            "last_output_s": times[made - 1] if made else None,
+            "first_thought_s": times[0] if thought else None,
+            "last_thought_s": times[thought - 1] if thought else None,
+            # Counted from the ids, not from the text tokenized again.
+            "thought_tokens": thought,
+            "total_s": r["total_s"],
+            "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": made, "prompt_tokens_details": {"cached_tokens": cached}},
+            "timings": timings,
+            "finish_reason": ("tool_calls" if calls else "stop") if ended else "length",
+            "output_chars": sum(len(message[k] or "") for k in ("content", "reasoning_content")),
+            "tool_calls": calls,
+            "message": message,
+            "prompt_ids": prompt_ids,
+            "reply_ids": reply,
+            "ended": ended,
+        }
+
+    def next_turn(self, first, body, tail):
+        """The next turn as an id client sends it: the last turn's prompt and reply ids as they were, the end of the
+        reply's turn, then `tail` (the tools' answers or the user's next message) and the generation prompt."""
+        segs = ([] if first["ended"] else [("<|im_end|>", True)]) + [("\n", True)]
+        segs += render_segments(tail, [], effort_of(body), opening=False)
+        return self.stream_chat(body, first["prompt_ids"] + first["reply_ids"] + self.ids(segs))
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # The measurement.
@@ -650,7 +951,12 @@ def measure_turns(endpoint, w, run, args, log):
     second_body = dict(first_body)
     second_body["messages"] = next_turn(first_body["messages"], first["message"], not args.drop_reasoning)
     second_body["max_tokens"] = 1
-    second = endpoint.stream_chat(second_body)
+    if isinstance(endpoint, CompletionClient):
+        # The ids go back as they came: the tool's answer (or the user's thanks) is all that is rendered anew.
+        tail = second_body["messages"][len(first_body["messages"]) + 1 :]
+        second = endpoint.next_turn(first, second_body, tail)
+    else:
+        second = endpoint.stream_chat(second_body)
     fu = first["usage"] or {}
     su = second["usage"] or {}
     p1, c1 = fu.get("prompt_tokens"), fu.get("completion_tokens")
@@ -708,7 +1014,10 @@ def agent_turn(n, reply, endpoint):
     prompt, made = u.get("prompt_tokens"), u.get("completion_tokens")
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
     thought_text = reply["message"]["reasoning_content"]
-    thought = endpoint.tokenize(thought_text) if thought_text else 0
+    if "thought_tokens" in reply:
+        thought = reply["thought_tokens"]  # /completion: counted from the ids
+    else:
+        thought = endpoint.tokenize(thought_text) if thought_text else 0
     text = None if made is None or thought is None else max(0, made - thought)
     first, last = reply["first_output_s"], reply["last_output_s"]
     t0, t1 = reply["first_thought_s"], reply["last_thought_s"]
@@ -792,9 +1101,17 @@ def measure_agent(endpoint, w, run, args, log):
     project = AgentProject(w["ledger"])
     turns, reply = [], None
     for n in range(1, w["agent"] + 1):
-        if reply is not None:
+        if reply is None:
+            reply = endpoint.stream_chat(body)
+        elif isinstance(endpoint, CompletionClient):
+            # The ids go back as they came; only the tools' answers (or the follow-up) are rendered anew.
+            messages = agent_next(body["messages"], reply["message"], project, True)
+            tail = messages[len(body["messages"]) + 1 :]
+            body = dict(body, messages=messages)
+            reply = endpoint.next_turn(reply, body, tail)
+        else:
             body = dict(body, messages=agent_next(body["messages"], reply["message"], project, not args.drop_reasoning))
-        reply = endpoint.stream_chat(body)
+            reply = endpoint.stream_chat(body)
         t = agent_turn(n, reply, endpoint)
         turns.append(t)
         if t["thought_tokens"] is None:
@@ -917,6 +1234,13 @@ def parse_args(argv):
         action="store_true",
         help="in the turns and agent workloads, send each reply back without its reasoning_content, as some clients do",
     )
+    p.add_argument(
+        "--endpoint",
+        choices=["chat", "completion"],
+        default="chat",
+        help="chat: /v1/chat/completions; completion: render the Qwen4 chat protocol here, tokenize it with the "
+        "server's /tokenize and send the ids to /completion (default %(default)s)",
+    )
     p.add_argument("--tag", default=None, help="base of the per-request prompt tags (default: the current time)")
     p.add_argument("--api-key-env", default=None, help="name of an environment variable that holds a bearer token")
     p.add_argument("--timeout", type=float, default=1800, help="seconds to wait for one request (default %(default)s)")
@@ -934,6 +1258,8 @@ def parse_args(argv):
         p.error("--runs must be at least 1")
     if args.context_records < 0:
         p.error("--context-records must be 0 or more")
+    if args.endpoint == "completion" and args.drop_reasoning:
+        p.error("--drop-reasoning needs --endpoint chat: /completion sends turn 1's ids back as they came")
     if args.tag is None:
         args.tag = str(time.time_ns())
     return args
@@ -957,6 +1283,8 @@ def compare(path_a, path_b, out):
     settings = ("seed", "temperature", "top_p", "top_k", "samplers", "thinking")
     if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
         out("note: the two results were made with different --seed, --temperature, --top-p, --top-k, --samplers or --thinking")
+    if a.get("endpoint", "chat") != b.get("endpoint", "chat"):
+        out(f"note: A used the {a.get('endpoint', 'chat')} endpoint, B the {b.get('endpoint', 'chat')} one; their sampling paths differ")
     # The prompt's length changes the rates themselves: a longer context makes every step slower.
     size = {"context_records": 0, "long_records": None}
     differ = [k for k, missing in size.items() if a.get(k, missing) != b.get(k, missing)]
@@ -1010,6 +1338,8 @@ def main(argv=None):
             log(f"error: the environment variable {args.api_key_env} is empty")
             return 2
     endpoint = Endpoint(args.url, api_key, args.timeout)
+    # Every request goes through `client`; `endpoint` alone lists the models.
+    client = CompletionClient(endpoint) if args.endpoint == "completion" else endpoint
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         if args.model is None:
@@ -1023,7 +1353,7 @@ def main(argv=None):
             return 2
         warm = {"name": "warmup", "messages": [{"role": "user", "content": "Say hello."}], "extra": {}, "max_tokens": 8}
         for i in range(args.warmup):
-            endpoint.stream_chat(
+            client.stream_chat(
                 request_body(warm, tag_for(args.tag, "warmup", i, "full"), args.model, args.seed, 8, sampling(args), args.thinking)
             )
         results = {}
@@ -1032,19 +1362,19 @@ def main(argv=None):
             for run in range(args.runs):
                 w = all_workloads[name]
                 if w.get("agent"):
-                    r = measure_agent(endpoint, w, run, args, log)
+                    r = measure_agent(client, w, run, args, log)
                     log(
                         f"{name:6} run {run}: thinking {r['thinking_tok_s']} tok/s, text {r['text_tok_s']} tok/s, "
                         f"{r['reread_tokens_per_turn']} tokens read a later turn"
                     )
                 elif w.get("turns"):
-                    r = measure_turns(endpoint, w, run, args, log)
+                    r = measure_turns(client, w, run, args, log)
                     log(
                         f"{name:6} run {run}: turn 2 read {r['turn2_cached_tokens']} of {r['reusable_tokens']} reusable "
                         f"tokens from the cache (share {r['reuse_share']}), prompt time {r['turn2_prompt_s']} s"
                     )
                 else:
-                    r = measure(endpoint, w, run, args, log)
+                    r = measure(client, w, run, args, log)
                     log(
                         f"{name:6} run {run}: prompt {r['prompt_tokens']} tok at {r['prompt_tok_s']} tok/s, "
                         f"reply {r['completion_tokens']} tok at {r['generate_tok_s']} tok/s ({r['finish_reason']})"
@@ -1067,6 +1397,7 @@ def main(argv=None):
         "samplers": args.samplers,
         "thinking": args.thinking,
         "drop_reasoning": args.drop_reasoning,
+        "endpoint": args.endpoint,
         "tag": args.tag,
         "runs": args.runs,
         "long_records": args.long_records,

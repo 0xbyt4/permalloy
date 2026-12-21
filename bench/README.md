@@ -37,6 +37,7 @@ Useful options (run `--help` for all of them):
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
+| `--endpoint` | `chat` | `completion` sends token ids to `/completion` (see below). |
 | `--drop-reasoning` | off | In the `turns` and `agent` workloads, send each reply back without its `reasoning_content`, as some clients do. |
 | `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
@@ -226,6 +227,32 @@ Limits:
 - openmx sends a tool call whole when it is complete. Thus `text_tok_s` counts the time from the end of the
   thought to the end of the call, not the time of each token.
 - The draft counters cover the whole reply, thought and text together.
+
+## The completion endpoint
+
+With `--endpoint completion` the tool does not use `/v1/chat/completions`. It does what an app that keeps token
+ids does:
+
+1. Render each request's messages in the Qwen4 chat protocol, as the engine's renderer (`src/chat.zig`) does.
+   Scaffolding is tokenized with control tokens recognized, message data without.
+2. Tokenize each segment with the server's `/tokenize`.
+3. Send the ids to `/completion`, streamed, with the same seed and sampling fields.
+
+The two endpoints can sample differently, so their rates can differ. The token counts come from the ids: the
+prompt is the ids sent, the reply is the ids received less the stop token. `cached_tokens` is the server's
+`cache_n`. `server_generate_tok_s` is `predicted_n / predicted_ms`, as on the chat endpoint. The tool reads
+the reply's text with the server's `/detokenize` and parses its thought, content and tool calls in the Qwen4
+format. `output_chars` counts that text.
+
+In the `turns` and `agent` workloads, each later turn sends the last turn's prompt and reply ids back as they
+came. Only the end of the reply's turn, the tools' answers (or the user's follow-up) and the generation prompt
+are rendered anew. In the `agent` workload, the thought's tokens are counted from the ids (the ids before
+`</think>`), not estimated by tokenizing the text again, and the thinking and text rates use the time each id
+came. `--drop-reasoning` needs the chat endpoint.
+
+The renderer supports text content only. Its tests check the order of the control tokens against the
+reference encoder's ids in `tests/fixtures/oracle.json`. To check the full ids with a model, run both endpoints
+with the same `--tag` and compare the `prompt_tokens` of each workload: they must be equal.
 
 ## Compare two results
 
