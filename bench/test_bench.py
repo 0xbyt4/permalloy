@@ -108,6 +108,24 @@ class BenchTest(unittest.TestCase):
         run(["--url", self.url, "--runs", "1", "--workloads", "long", "--warmup", "0", "--tag", "same"])
         self.assertEqual(first, self.server.requests)
 
+    def test_context_records_go_before_the_task(self):
+        code, _, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose,long", "--warmup", "0"])
+        self.assertEqual(code, 0, err)
+        plain = [b["messages"][1]["content"] for b in self.server.requests]
+        self.server.requests.clear()
+        code, _, err = run(
+            ["--url", self.url, "--runs", "1", "--workloads", "prose,long", "--warmup", "0", "--context-records", "50"]
+        )
+        self.assertEqual(code, 0, err)
+        padded = [b["messages"][1]["content"] for b in self.server.requests]
+        self.assertTrue(padded[0].endswith(plain[0]))
+        self.assertIn("Entry 50:", padded[0])
+        self.assertNotIn("Entry 51:", padded[0])
+        self.assertEqual(padded[1], padded[0])
+        self.assertEqual(padded[2:], plain[2:])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.parse_args(["--context-records", "-1"])
+
     def test_thinking_switch(self):
         code, _, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose", "--thinking", "off"])
         self.assertEqual(code, 0, err)
