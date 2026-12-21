@@ -111,8 +111,6 @@ same command again (`--continue-at -`).
        "$BASE/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
    ```
 
-   Path of the BF16 table in the repository: TO VERIFY.
-
 4. Check the files as described in [How to check the files](#how-to-check-the-files). Use
    `~/models/qwen4-gsq-rco` as `<model dir>`.
 
