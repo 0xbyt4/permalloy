@@ -398,13 +398,13 @@ pub const Kernels = struct {
     }
 
     /// The threadgroup memory a kernel's `GG_STAGE` takes for `ty`'s codebook grid (kernels/quant_types.h, quant.h):
-    /// the IQ2 grids staged as two half4 an entry (`GG_DEQ_H`), the others as their own entries; none for a type
+    /// the IQ2 grids staged as two half4 an entry (`GG_DEQ_H`), the IQ3 grids as their own entries; none for a type
     /// without a staged grid.
     fn stagedGridBytes(ty: GgmlType) usize {
         return switch (ty) {
             .iq2_xxs => 256 * 2 * 8,
             .iq2_xs => 512 * 2 * 8,
-            .iq2_s => 1024 * 8,
+            .iq2_s => 1024 * 2 * 8,
             .iq3_xxs => 256 * 4,
             .iq3_s => 512 * 4,
             else => 0,
