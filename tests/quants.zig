@@ -290,6 +290,8 @@ test "the expert gather equals a CPU dot product: every type, ragged runs, each 
     try expertGather(kernels.MOE_TILE_ROWS);
     try expertGather(kernels.MOE_SIMD_TILE_ROWS);
     try expertGather(kernels.MOE_SMALL_TILE_ROWS);
+    // OPENMX_MOE_SMALL_TILE's other value.
+    try expertGather(16);
 }
 
 fn expertGather(comptime tr: usize) !void {
