@@ -1659,7 +1659,6 @@ pub const Model = struct {
     }
 
     fn weight(md: *const Model, name: []const u8) !Weight {
-        // OPENMX_PACK_OWN: the pack's own tensors, not the repacked ones.
         const e = md.file.tensors.getEntry(name) orelse {
             std.debug.print("missing tensor {s}\n", .{name});
             return error.MissingTensor;
@@ -1667,7 +1666,7 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
-        if (md.repacked.get(key)) |r| if (knob("OPENMX_PACK_OWN") == null) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
+        if (md.repacked.get(key)) |r| return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         const win = for (md.windows) |w| {
             if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
         } else return error.MissingTensor;
@@ -1773,7 +1772,6 @@ pub const Model = struct {
                 .low = hp.low,
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
-                .share = o.picks and knob("OPENMX_BANK_SHARE") != null and b.md.ker.shares(b.m, hp.picks),
                 .pair = o.pair != null,
                 .list = o.list,
             };

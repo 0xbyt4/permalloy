@@ -121,6 +121,9 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
 | `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
+| `OPENMX_AB` | unset | Variants separated by `;`, each a list of `NAME=value` settings separated by spaces. Each decode forward also runs under every variant from the same state, in an order that turns. At exit of a request it prints the GPU time difference by rows with its standard error, and how many logit rows are not the same bits. Only variables that are read while a program is built or run have an effect. | no output effect (slower) |
+| `OPENMX_DIAG_SKIP` | unset | Leaves out the trunk steps whose names have one of these parts, separated by commas. `=name` is the whole name; `+` before the list keeps only those steps. For `OPENMX_AB`: what a step costs in the running forward. | breaks the output |
+| `OPENMX_DIAG_NOWAIT` | unset | Leaves out the barriers of the trunk. For `OPENMX_AB`: an upper bound of what they cost. | breaks the output |
 
 ### Sampling
 
