@@ -149,8 +149,13 @@ We did not measure:
 - any other model or quant
 - the `exact` profile
 
-These numbers are true only under the conditions above. To measure your own machine, use the tool in
-[bench/](bench/).
+These numbers are true only under the conditions above.
+
+To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
+speed for four public workloads: prose, code, a tool call that copies a file, and a long context. The table
+above was not made with this tool. It came from other prompts and another timing method. Thus a result of
+`bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
+run `bench/bench.py` on each with the same options.
 
 mote's own README reports measurements on other Macs and other quants. Those are mote's numbers, not
 ours. See the [mote repository](https://github.com/ddalcu/mote).
