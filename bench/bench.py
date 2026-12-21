@@ -203,8 +203,19 @@ def workloads(long_records, seed, context_records=0):
             "extra": {"tools": [WRITE_FILE_TOOL]},
             "max_tokens": 3072,
             "thinking": True,
-            "turns": True,
+            "turns": "plain",
         },
+        *[
+            {
+                "name": f"turns_{scenario}",
+                "messages": ask(MIXED),
+                "extra": {"tools": [WRITE_FILE_TOOL]},
+                "max_tokens": 3072,
+                "thinking": True,
+                "turns": scenario,
+            }
+            for scenario in TURN_SCENARIOS
+        ],
         {
             "name": "mixed",
             "messages": ask(MIXED),
@@ -449,6 +460,29 @@ def measure(endpoint, w, run, args, log):
 
 TOOL_RESULT = "The file was written. The test passes now."
 
+# What happens between turn 1 and turn 2 in the turns_* workloads (bench/README.md, "Turn scenarios").
+TURN_SCENARIOS = ("side", "edit", "sysline")
+SIDE_REQUEST = "Give this conversation a title of at most five words."
+EDIT_NOTE = "Note: keep the names of the functions as they are."
+SYSTEM_LINE = "Current time: day 2, 09:00."
+
+
+def edited(messages, scenario):
+    """Turn 2's copy of turn 1's messages for `scenario`: `edit` puts a sentence in the middle of the first user
+    message (at the line break nearest its middle), `sysline` puts a line before the system message; else as they are."""
+    out = [dict(m) for m in messages]
+    if scenario == "edit":
+        m = next(m for m in out if m["role"] == "user")
+        text = m["content"]
+        mid = len(text) // 2
+        at = text.rfind("\n", 0, mid)
+        at = mid if at < 0 else at
+        m["content"] = text[:at] + "\n" + EDIT_NOTE + text[at:]
+    elif scenario == "sysline":
+        m = next(m for m in out if m["role"] == "system")
+        m["content"] = SYSTEM_LINE + "\n" + m["content"]
+    return out
+
 
 def next_turn(messages, reply, keep_reasoning):
     """The messages of the next turn: these, the reply as a client sends it back, and the tool's answer to it."""
@@ -465,11 +499,18 @@ def next_turn(messages, reply, keep_reasoning):
 
 
 def measure_turns(endpoint, w, run, args, log):
-    """One run of the two-turn workload: turn 1 in full, then turn 2's prompt (1 token asked). See bench/README.md."""
+    """One run of a two-turn workload: turn 1 in full, then turn 2's prompt (1 token asked). See bench/README.md."""
+    scenario = w["turns"]
     first_body = request_body(w, tag_for(args.tag, w["name"], run, "turn1"), args.model, args.seed, w["max_tokens"], sampling(args), args.thinking)
     first = endpoint.stream_chat(first_body)
+    if scenario == "side":
+        # A side request under the same system prompt and tools: a title for the conversation.
+        side_body = dict(first_body)
+        side_body["messages"] = [m for m in first_body["messages"] if m["role"] == "system"] + [{"role": "user", "content": SIDE_REQUEST}]
+        side_body["max_tokens"] = 16
+        endpoint.stream_chat(side_body)
     second_body = dict(first_body)
-    second_body["messages"] = next_turn(first_body["messages"], first["message"], not args.drop_reasoning)
+    second_body["messages"] = next_turn(edited(first_body["messages"], scenario), first["message"], not args.drop_reasoning)
     second_body["max_tokens"] = 1
     second = endpoint.stream_chat(second_body)
     fu = first["usage"] or {}
@@ -485,6 +526,8 @@ def measure_turns(endpoint, w, run, args, log):
         "turn1_tool_calls": first["tool_calls"],
         "turn2_prompt_tokens": p2,
         "turn2_cached_tokens": k2,
+        # Turn 2's prompt tokens that the server read rather than took from its cache.
+        "turn2_read_tokens": p2 - k2 if None not in (p2, k2) else None,
         "turn2_prompt_s": round(second["total_s"], 4),
         "reusable_tokens": None,
         "reuse_share": None,
@@ -504,7 +547,7 @@ def measure_turns(endpoint, w, run, args, log):
 def summary(runs):
     out = {}
     if runs and "reuse_share" in runs[0]:
-        keys = ["reuse_share", "turn2_reread_tokens", "turn2_prompt_s"]
+        keys = ["reuse_share", "turn2_cached_tokens", "turn2_read_tokens", "turn2_reread_tokens", "turn2_prompt_s"]
     else:
         keys = ["prompt_tok_s", "generate_tok_s", "server_prompt_tok_s", "server_generate_tok_s", "first_output_s", "completion_tokens"]
     if any("draft_accept_rate" in r for r in runs):
@@ -711,8 +754,9 @@ def main(argv=None):
                 if w.get("turns"):
                     r = measure_turns(endpoint, w, run, args, log)
                     log(
-                        f"{name:6} run {run}: turn 2 read {r['turn2_cached_tokens']} of {r['reusable_tokens']} reusable "
-                        f"tokens from the cache (share {r['reuse_share']}), prompt time {r['turn2_prompt_s']} s"
+                        f"{name:6} run {run}: turn 2 took {r['turn2_cached_tokens']} of {r['reusable_tokens']} reusable "
+                        f"tokens from the cache (share {r['reuse_share']}, {r['turn2_reread_tokens']} of turn 1's read again), "
+                        f"read {r['turn2_read_tokens']} of its {r['turn2_prompt_tokens']} prompt tokens, prompt time {r['turn2_prompt_s']} s"
                     )
                 else:
                     r = measure(endpoint, w, run, args, log)

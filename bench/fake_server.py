@@ -8,7 +8,8 @@ as openmx sends tool calls. Its prefix cache works as openmx's: a prompt's token
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
 the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
-there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
+there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply;
+with `slots` it keeps only the last that many requests' tokens for its cache.
 """
 
 import argparse
@@ -126,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
         # last token already).
         with self.server.lock:
             self.server.kept.append(ids + message_tokens(reply)[1:])
+            # With `slots`, it keeps the last few only: a request evicts the oldest.
+            if cfg.get("slots"):
+                del self.server.kept[: -cfg["slots"]]
         made += thought
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
         last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
@@ -154,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(
-    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0, timings=False
+    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0, timings=False, slots=None
 ):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -168,6 +172,7 @@ def serve(
         "drafts": drafts,
         "reasoning_tokens": reasoning_tokens,
         "timings": timings,
+        "slots": slots,
     }
     server.lock = threading.Lock()
     server.kept = []
