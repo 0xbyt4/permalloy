@@ -4,8 +4,10 @@
 
 It counts one token per word, sleeps as long as a server with the given speeds would take, and streams
 made-up words. With `tools` in the request it answers with one `write_file` call, sent whole at the end
-as openmx sends tool calls. A request whose messages it has seen before is reported as fully cached and
-costs no prompt time. With `drafts` it adds llama-server's `timings` draft counters to the last chunk.
+as openmx sends tool calls. Its prefix cache works as openmx's: a prompt's tokens that equal the start of an
+earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
+no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
+the last chunk; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
 """
 
 import argparse
@@ -15,8 +17,34 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def count_tokens(messages):
-    return sum(len(str(m.get("content", "")).split()) for m in messages)
+def words(text):
+    return str(text or "").split()
+
+
+def message_tokens(m):
+    """A message as tokens: its role, then the words of its reasoning, its content and its tool calls."""
+    out = [f"<{m.get('role')}>"] + words(m.get("reasoning_content")) + words(m.get("content"))
+    for call in m.get("tool_calls") or []:
+        f = call.get("function") or {}
+        out += [f"<call:{f.get('name')}>"] + words(f.get("arguments"))
+    return out
+
+
+def prompt_tokens(messages):
+    """The prompt: every message, then the assistant's opening (as a chat template's generation prompt)."""
+    out = []
+    for m in messages:
+        out += message_tokens(m)
+    return out + ["<assistant>"]
+
+
+def shared(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -52,14 +80,14 @@ class Handler(BaseHTTPRequestHandler):
         if cfg.get("key") and self.headers.get("Authorization") != f"Bearer {cfg['key']}":
             return self._json(401, {"error": {"message": "bad key"}})
         messages = body["messages"]
-        prompt = count_tokens(messages)
-        seen_key = json.dumps(messages, sort_keys=True)
+        ids = prompt_tokens(messages)
+        prompt = len(ids)
         with self.server.lock:
-            cached = prompt if seen_key in self.server.seen else 0
-            self.server.seen.add(seen_key)
+            cached = min(prompt - 1, max((shared(ids, k) for k in self.server.kept), default=0))
             self.server.requests.append(body)
         limit = int(body.get("max_tokens", 16))
-        made = min(limit, cfg["reply_tokens"])
+        thought = min(limit, cfg["reasoning_tokens"])
+        made = min(limit - thought, cfg["reply_tokens"])
         tools = bool(body.get("tools"))
         include_usage = (body.get("stream_options") or {}).get("include_usage", False)
 
@@ -74,16 +102,28 @@ class Handler(BaseHTTPRequestHandler):
 
         chunk({"role": "assistant", "content": ""})
         time.sleep((prompt - cached) / cfg["prompt_tok_s"])
-        words = []
+        reply = {"role": "assistant", "reasoning_content": "", "content": ""}
+        for i in range(thought):
+            time.sleep(1 / cfg["generate_tok_s"])
+            reply["reasoning_content"] += f"r{i} "
+            chunk({"reasoning_content": f"r{i} "})
+        made_words = []
         for i in range(made):
             time.sleep(1 / cfg["generate_tok_s"])
-            words.append(f"w{i}")
+            made_words.append(f"w{i}")
             if not tools:
+                reply["content"] += f"w{i} "
                 chunk({"content": f"w{i} "})
         if tools:
-            args = json.dumps({"path": "shop/inventory.py", "content": " ".join(words)})
+            args = json.dumps({"path": "shop/inventory.py", "content": " ".join(made_words)})
             call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": "write_file", "arguments": args}}
+            reply["tool_calls"] = [call]
             chunk({"tool_calls": [call]})
+        # What the cache keeps: the prompt, then the reply as a client sends it back (its role is the prompt's
+        # last token already).
+        with self.server.lock:
+            self.server.kept.append(ids + message_tokens(reply)[1:])
+        made += thought
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
         last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         if cfg.get("drafts"):
@@ -101,7 +141,9 @@ class Handler(BaseHTTPRequestHandler):
         self._event("[DONE]")
 
 
-def serve(port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False):
+def serve(
+    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0
+):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
@@ -112,9 +154,10 @@ def serve(port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, ke
         "key": key,
         "no_usage": no_usage,
         "drafts": drafts,
+        "reasoning_tokens": reasoning_tokens,
     }
     server.lock = threading.Lock()
-    server.seen = set()
+    server.kept = []
     server.requests = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
