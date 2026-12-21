@@ -1486,3 +1486,66 @@ test "samplers: none is null, penalties count only first, an unknown stage is re
     try std.testing.expectEqual(@as(usize, 4096), on.last_n);
     try std.testing.expectEqual(@as(f32, 1.5), on.presence);
 }
+
+test "requests the server refuses get their status and message, before any model work" {
+    const c = std.c;
+    // Only the refusals below run: none reaches the tokenizer or a forward, and /completion reads the vocabulary
+    // size alone.
+    var md: model.Model = undefined;
+    md.hp.vocab = 1000;
+    var server: Server = undefined;
+    server.md = &md;
+    server.tower = null;
+    const Case = struct { method: []const u8 = "POST", path: []const u8, body: []const u8 = "", status: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = "no such endpoint" },
+        .{ .method = "GET", .path = "/v1/chat/completions", .status = "405", .message = "use POST" },
+        .{ .method = "GET", .path = "/completion", .status = "405", .message = "use POST" },
+        .{ .method = "GET", .path = "/tokenize", .status = "405", .message = "use POST" },
+        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON" },
+        .{ .path = "/v1/chat/completions", .body = "[]", .status = "400", .message = "request body must be a JSON object" },
+        .{ .path = "/v1/chat/completions", .body = "{}", .status = "400", .message = "`messages` is required" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":{}}", .status = "400", .message = "`messages` must be an array" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"n\":2}", .status = "400", .message = "`n` must be 1" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"response_format\":{\"type\":\"json_object\"}}", .status = "400", .message = "`response_format` is not supported" },
+        .{ .path = "/completion", .body = "{\"n_predict\":1}", .status = "400", .message = "`prompt` is required" },
+        .{ .path = "/completion", .body = "{\"prompt\":[]}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
+        .{ .path = "/completion", .body = "{\"prompt\":\"text\"}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1,1000]}", .status = "400", .message = "`prompt[1]` is not a token id below 1000" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"grammar\":\"root ::= x\"}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"json_schema\":{}}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"stop\":[\"x\"]}", .status = "400", .message = "`stop` words are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"n_probs\":3}", .status = "400", .message = "`n_probs` is not supported" },
+        .{ .path = "/tokenize", .body = "{\"content\":7}", .status = "400", .message = "`content` must be a string" },
+    };
+    for (cases) |case| {
+        var p = try http.testPair();
+        defer _ = c.close(p.client);
+        var head: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&head, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{
+            case.method, case.path, p.port, case.body.len, case.body,
+        });
+        _ = c.send(p.client, text.ptr, text.len, 0);
+        server.handle(&p.conn);
+        p.conn.release();
+        _ = c.close(p.conn.fd);
+        var reply: [2048]u8 = undefined;
+        var got: usize = 0;
+        while (got < reply.len) {
+            const n = c.recv(p.client, reply[got..].ptr, reply.len - got, 0);
+            if (n <= 0) break;
+            got += @intCast(n);
+        }
+        const all = reply[0..got];
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ case.method, case.path, all });
+        try std.testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 "));
+        try std.testing.expectEqualStrings(case.status, all[9..12]);
+        const body = all[(std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const parsed = try std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{});
+        const err = field(parsed, "error").?;
+        try std.testing.expectEqualStrings(case.message, string(field(err, "message")).?);
+        try std.testing.expectEqualStrings("invalid_request_error", string(field(err, "type")).?);
+    }
+}
