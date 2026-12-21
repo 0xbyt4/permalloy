@@ -1800,6 +1800,103 @@ test "mx_matvec off a packed weight equals a CPU dot product and gives a row the
     }
 }
 
+test "mx_matvec's own outputs equal the CPU's: GatedDeltaNet's conv with its state, fewer tokens than rows, and the hyper-connection's low rank and injection" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(78);
+    const rng = prng.random();
+    // Channels of the conv end inside a group of 32 rows; outputs past them are plain.
+    const k = 2048;
+    const n = 300;
+    const ch = 200;
+    const taps = 4;
+    const state_slots = 3;
+    const slot = ch * (taps - 1) + 8;
+    const cur = 1;
+    const cw = try g.dev.buffer(ch * taps * 4);
+    defer cw.deinit();
+    for (cw.as(f32)[0 .. ch * taps]) |*v| v.* = rng.float(f32) - 0.5;
+    const cs = try g.dev.buffer(state_slots * slot * 4);
+    defer cs.deinit();
+    const x = try g.dev.buffer(5 * k * 4);
+    defer x.deinit();
+    for (x.as(f32)[0 .. 5 * k]) |*v| v.* = (rng.float(f32) - 0.5) * 0.1;
+    const o = try g.dev.buffer(5 * n * 4);
+    defer o.deinit();
+    inline for (packed_types) |ty| if (ty != .bf16) {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        const pw = try mxPacked(g, ty, k, n, w);
+        defer pw.deinit();
+        for ([_][2]usize{ .{ 1, 1 }, .{ 2, 2 }, .{ 5, 5 }, .{ 5, 2 } }) |rows| {
+            const m = rows[0];
+            const ctl = try control(g, 0, @intCast(rows[1]));
+            defer ctl.deinit();
+            ctl.as(openmx.model.Ctl)[0].cur = cur;
+            const before = try gpa.alloc(f32, state_slots * slot);
+            defer gpa.free(before);
+            for (before) |*v| v.* = rng.float(f32) - 0.5;
+            @memcpy(cs.as(f32)[0..before.len], before);
+            try g.run(try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = m, .act = .conv, .conv = .{ .ch = ch, .taps = taps, .slots = state_slots, .slot = slot } }), &.{ pw, x, o, cw, cs, ctl }, &.{ 0, 0, 0, 0, 0, 0 });
+            for (0..n) |r| {
+                // The taps' window: the state's inputs, then the tokens'; an input's error follows its sum's magnitudes.
+                var window: [taps - 1 + 5]f64 = undefined;
+                var err: [taps - 1 + 5]f64 = @splat(0);
+                if (r < ch) for (0..taps - 1) |t| {
+                    window[t] = before[cur * slot + r * (taps - 1) + t];
+                };
+                for (0..rows[1]) |mi| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (x.as(f32)[mi * k ..][0..k], ref[r * k ..][0..k]) |a, b| {
+                        sum += @as(f64, a) * b;
+                        scale += @abs(@as(f64, a) * b);
+                    }
+                    window[taps - 1 + mi] = sum;
+                    err[taps - 1 + mi] = 1e-5 * scale + 1e-30;
+                    var want = sum;
+                    var tol = err[taps - 1 + mi];
+                    if (r < ch) {
+                        want = 0;
+                        tol = 1e-6;
+                        for (0..taps) |t| {
+                            const c: f64 = cw.as(f32)[r * taps + t];
+                            want += c * window[mi + t];
+                            tol += 1.1 * @abs(c) * (err[mi + t] + 1e-6 * @abs(window[mi + t]));
+                        }
+                        want = silu(want);
+                    }
+                    try std.testing.expectApproxEqAbs(want, @as(f64, o.as(f32)[mi * n + r]), tol);
+                    // A token leaves its window in its slot, the last slot taking every later one.
+                    if (r < ch and (mi < state_slots - 1 or mi + 1 == rows[1])) for (0..taps - 1) |t| {
+                        const kept: f64 = cs.as(f32)[@as(usize, @min(mi, state_slots - 1)) * slot + r * (taps - 1) + t];
+                        try std.testing.expectApproxEqAbs(window[mi + 1 + t], kept, err[mi + 1 + t] + 1e-6 * @abs(kept));
+                    };
+                }
+            }
+        }
+        const low = 260;
+        const hc = 4;
+        try g.run(try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = 3, .act = .hc, .hc = hc, .low = low }), &.{ pw, x, o }, &.{ 0, 0, 0 });
+        for (0..3) |mi| for (0..n) |r| {
+            var sum: f64 = 0;
+            var scale: f64 = 0;
+            for (x.as(f32)[mi * k ..][0..k], ref[r * k ..][0..k]) |a, b| {
+                sum += @as(f64, a) * b;
+                scale += @abs(@as(f64, a) * b);
+            }
+            const want = if (r < low) silu(sum / hc) else 2 / (1 + @exp(-sum / hc));
+            try std.testing.expectApproxEqAbs(want, @as(f64, o.as(f32)[mi * n + r]), 1e-5 * scale + 1e-6 * @abs(want) + 1e-6);
+        };
+    };
+}
+
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
     const path = std.mem.span(openmx.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
