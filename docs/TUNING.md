@@ -51,8 +51,10 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_MX` | unset | Weights that run on `mx_matvec` and `mx_hc` in forwards of 1 to 8 rows, where the matrix units multiply the weight's own 4-bit to 8-bit integers. `auto`: the weights, by row count, that ran faster so on an M5 Pro. `all`: every weight outside the expert banks that has a packed layout. Else: parts of weight names, separated by commas (`none`: no weight has this name, so none). The load packs a copy of each weight with the same values, beside the original: 1.7 GB for the 35B model. Needs matrix units and Metal 4.1 (macOS 27); without them the engine uses `OPENMX_TILE` and the plain matvec, without a message. | not bit-identical to `exact`: the numbers add up in another order, and an activation keeps about 22 bits. Mean KL 7e-8 from the plain matvec with `all` (592 rows of logits, no best token changed). A row's result does not depend on the number of rows as long as the same weights are packed (tests/quants.zig) | `auto` |
 | `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel, which rounds the activations to halfs. Only on GPUs with matrix units (M5). | lossy (half activations; mean KL 1.3e-3 from the plain matvec over 643 rows of logits, 2 best tokens changed) | `attn_qkv_gate,attn_q.,output.weight` |
 | `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | lossy with `OPENMX_TILE` (it decides which forwards use `dense_tile`) | 3 |
-| `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 5 |
+| `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 6 |
 | `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
+| `OPENMX_LEAST` | 0 | A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best chance for it, is under this value. The head's distribution decides, not the draft. 0: off. | exact | 0.3 |
+| `OPENMX_GPU_CHAIN` | 0 | Any other value: draws a step's drafts on the GPU, one pass of the MTP head behind another, with no wait of the CPU between them. Needs the head's shortlist and a temperature above 0. Requests with a logit bias or penalties keep the CPU's draws. Takes about 135 MB, and 8 MB a conversation. | exact (the distribution; a seed gives other tokens) | on |
 | `OPENMX_COPY` | unset | When set, a forward with a set row count takes its drafts from the text where the text repeats. | exact | on |
 | `OPENMX_COPY_WINDOW` | 8192 | How far back, in tokens, the source of a copied draft may lie, for every copied draft (the fixed policy's one-row copies too, not only `OPENMX_COPY` rows). | exact | 1048576 |
 | `OPENMX_DRAFT_SHORT` | 98304 | The MTP head drafts only over token ids below this value (and the special tokens). 0: over every id. | exact | 32768 |
@@ -83,9 +85,16 @@ The product build does not read these variables.
 | `OPENMX_MOE_SMALL_TILE` | 0 | The rows of an expert's tile in a short chunk (a prompt part of at most 768 rows with matrix units, else 256) and in a wide round: 8, 16, 32 or 64. Any other value: 0, the default (64 with matrix units, else 8). Tiles of 32 rows or fewer use simdgroup matrices instead of the matrix units. Not measured on a model yet. | not shown to be exact: the sums of a row may add up in another order |
 | `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
 | `OPENMX_ATTN_SPLITS` | 0 | The threadgroups that share the keys of one (KV head, row) in the decode attention, 2 to 64. 0: the count chosen from the GPU's core count (the largest power of two at or below cores / KV heads). | not shown bit-identical: the partial softmaxes add up in another order |
+| `OPENMX_GDN_LAZY` | 1 | A decode forward keeps each row's update of the GatedDeltaNet state in a log, instead of the whole state after each row. The next forward applies the updates that stand. Copies of the state (marks, slots, wide rounds, prefill) apply them first. 0: each row writes the whole state. | bit-identical (tests/quants.zig) |
+| `OPENMX_ROUTER_BF16` | 1 | The load stores the router weights as `bf16` where the pack has them as f32 and each value stays the same bits. Other routers, and those that `OPENMX_REPACK` names, do not change. 0: the pack's own. | bit-identical (src/repack.zig checks each value) |
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
 | `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
+| `OPENMX_SET_ON_QUEUE` | unset | Attaches the set of resident buffers to the command queue, as before. The next command buffer then waits 5 to 370 ms about once a reply longer than four seconds. | no output effect |
+| `OPENMX_ASK_ONCE` | unset | Asks for the set of resident buffers once, at the start, not every second. | no output effect |
 | `OPENMX_EARLY` | 32 | The steps of a forward that go to the GPU in a command buffer of their own, first, so the GPU runs them while the CPU encodes the rest. `0`: the whole forward in one command buffer. Drafts of the MTP head always use one. The default was chosen on an M5 Ultra. | no output effect |
+| `OPENMX_STAGE_SERIAL` | unset | Copies a forward's n-gram rows before the forward is encoded, as before. Unset: other threads copy them while the forward is encoded and its first layer runs. | no output effect |
+| `OPENMX_PER_ONCE` | 1 | The MTP head's input projection reads its weight once for up to eight rows. `0`: once for each of a token's four rows, as before. | exact |
+| `OPENMX_TURNS` | unset | Letters: the settings that replies run under by turns, to compare them within one load. `s`: `OPENMX_STAGE_SERIAL`, `a`: the default, `g`: `OPENMX_GPU_CHAIN` (which must be set), `w`: that and `OPENMX_SPIN`, `r`: `g` with `OPENMX_CHAIN=0.65` and `OPENMX_LEAST=0.3`, a digit: `g` with that many tenths of `OPENMX_CHAIN`. | as the settings it takes |
 | `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). The load keeps room for them (every dense weight of a block as halfs) before it fits the context, so the default context can be shorter. If the copies still do not fit, the load prints so and the setting stays off. Not measured yet. | exact |
 
 ### Model changes
@@ -101,7 +110,7 @@ The product build does not read these variables.
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
-| `OPENMX_BANK_RPT` | 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
+| `OPENMX_BANK_RPT` | 8 on GPUs with matrix units and 20 cores in forwards of 2 rows or more, else 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. A value holds for all row counts. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
 | `OPENMX_MX_SGS` | 256 | The simdgroups that a packed weight's matvec has at least, by a split of the K dimension (at most 16 parts). | not bit-identical |
 | `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
 | `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
@@ -116,7 +125,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 | Variable | Default | What it prints or does | Output |
 |---|---|---|---|
-| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
+| `OPENMX_DRAFTLOG` | unset | A line per run of drafts (`draftrun`: how many came, then each draft's chance and the head's best), and one per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
@@ -125,6 +134,10 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
 | `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
+| `OPENMX_AB` | unset | Variants separated by `;`, each a list of `NAME=value` settings separated by spaces. Each decode forward also runs under every variant from the same state, in an order that turns. At exit of a request it prints the GPU time difference by rows with its standard error, and how many logit rows are not the same bits, with their mean KL. Only variables that are read while a program is built or run have an effect. | no output effect (slower) |
+| `OPENMX_PACK_OWN` | unset | `1` for all, or parts of weight names, separated by commas. These weights are the pack's own, not those of `OPENMX_REPACK`. For `OPENMX_AB`: what a repack gives. | as without the repack |
+| `OPENMX_DIAG_SKIP` | unset | Leaves out the trunk steps whose names have one of these parts, separated by commas. `=name` is the whole name; `+` before the list keeps only those steps. For `OPENMX_AB`: what a step costs in the running forward. | breaks the output |
+| `OPENMX_DIAG_NOWAIT` | unset | Leaves out the barriers of the trunk. For `OPENMX_AB`: an upper bound of what they cost. | breaks the output |
 
 ### Sampling
 

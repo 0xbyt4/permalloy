@@ -1087,6 +1087,346 @@ test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 
     };
 }
 
+/// Two conversations of the same tokens over two GatedDeltaNet layers (the model's key dim, fewer heads): `full` writes
+/// the state after every row, `lazy` logs the updates (`State.log`). Every forward's outputs must be the same bits.
+const LazyRig = struct {
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const xs = (2 * nk + 2 * nv) * dk;
+    const layers = 2;
+    const live = 3;
+    const most = 8;
+    const State = openmx.model.State;
+
+    g: *Gpu,
+    md: openmx.model.Model,
+    prng: std.Random.DefaultPrng,
+    full: State,
+    lazy: State,
+    qkvz: metal.Buffer,
+    ba: metal.Buffer,
+    heads: metal.Buffer,
+    w: metal.Buffer,
+    out: [2]metal.Buffer,
+    ctl: metal.Buffer,
+    flushed: usize = 0,
+    wrapped: usize = 0,
+
+    fn init(r: *LazyRig, seed: u64) !void {
+        r.g = try Gpu.init();
+        const g = r.g;
+        r.prng = .init(seed);
+        r.flushed = 0;
+        r.wrapped = 0;
+        const rng = r.prng.random();
+        r.md = undefined;
+        const hp = &r.md.hp;
+        hp.layers = layers;
+        hp.interval = 4;
+        hp.nk = nk;
+        hp.nv = nv;
+        hp.dk = dk;
+        hp.taps = 4;
+        hp.ple_taps = 2;
+        hp.ngram = 1;
+        hp.hc = 1;
+        hp.dim = 2;
+        r.md.dev = g.dev;
+        r.md.ker = g.ks;
+        r.md.slots = live;
+        r.md.gdn_lazy = true;
+        r.md.settle = null;
+        r.md.settle_ctl = null;
+        r.qkvz = try g.dev.buffer(most * xs * 4);
+        r.ba = try g.dev.buffer(most * 2 * nv * 4);
+        r.heads = try g.dev.buffer(nv * 4);
+        r.w = try g.dev.buffer(dk * 4);
+        for (&r.out) |*b| b.* = try g.dev.buffer(most * nv * dk * 4);
+        r.ctl = try control(g, 0, 1);
+        for (r.heads.as(f32)[0..nv]) |*v| v.* = -(rng.float(f32) * 0.1 + 0.01);
+        for (r.w.as(f32)[0..dk]) |*v| v.* = rng.float(f32) + 0.5;
+        r.full = try r.state();
+        r.lazy = try r.state();
+        for (r.full.gdn.as(f32)) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+        for (r.full.hist.as(f32)) |*v| v.* = rng.float(f32);
+        @memcpy(r.lazy.gdn.bytes(), r.full.gdn.bytes());
+        @memcpy(r.lazy.hist.bytes(), r.full.hist.bytes());
+    }
+
+    fn state(r: *LazyRig) !State {
+        const st: State = .{
+            .gdn = try r.md.dev.buffer(live * r.md.hp.gdnState()),
+            .hist = try r.md.dev.buffer(live * r.md.hp.histBytes()),
+            .log = try r.md.dev.buffer(layers * r.md.hp.gdnLogBytes()),
+            .kv_k = undefined,
+            .kv_v = undefined,
+            .idx_k = undefined,
+            .idx_b = undefined,
+            .far = undefined,
+        };
+        @memset(st.log.bytes(), 0xff);
+        return st;
+    }
+
+    fn deinit(r: *LazyRig) void {
+        for ([_]*State{ &r.full, &r.lazy }) |st| freeState(st);
+        for ([_]metal.Buffer{ r.qkvz, r.ba, r.heads, r.w, r.out[0], r.out[1], r.ctl }) |b| b.deinit();
+        if (r.md.settle_ctl) |b| b.deinit();
+        r.g.deinit();
+    }
+
+    fn freeState(st: *State) void {
+        st.gdn.deinit();
+        st.hist.deinit();
+        st.log.deinit();
+        st.ids.deinit(gpa);
+        st.where.deinit(gpa);
+    }
+
+    fn recurrent(r: *LazyRig) !openmx.model.Recurrent {
+        return .{ .gdn = try r.md.dev.buffer(r.md.hp.gdnState()), .hist = try r.md.dev.buffer(r.md.hp.histBytes()) };
+    }
+
+    fn same(a: []const u8, b: []const u8, what: []const u8) !void {
+        if (std.mem.eql(u8, a, b)) return;
+        std.debug.print("lazy gdn: {s} not the same\n", .{what});
+        return error.TestUnexpectedResult;
+    }
+
+    /// `state` holds what the full conversation stands on.
+    fn expect(r: *LazyRig, got: openmx.model.Recurrent, what: []const u8) !void {
+        const want = r.full.recurrent(&r.md, r.full.cur);
+        const s = r.md.hp.gdnState();
+        const h = r.md.hp.histBytes();
+        try same(want.gdn.bytes()[want.gdn_at..][0..s], got.gdn.bytes()[got.gdn_at..][0..s], what);
+        try same(want.hist.bytes()[want.hist_at..][0..h], got.hist.bytes()[got.hist_at..][0..h], what);
+    }
+
+    /// A row-family forward of the tokens `ids` in both; all of its rows stand until `cut`.
+    fn forward(r: *LazyRig, ids: []const u32) !void {
+        const n: u32 = @intCast(ids.len);
+        const g = r.g;
+        const rng = r.prng.random();
+        const md = &r.md;
+        const whole = md.hp.gdnState();
+        const layer = md.hp.gdnBytes();
+        for (r.qkvz.as(f32)[0 .. n * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+        for (r.ba.as(f32)[0 .. n * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
+        const c = &r.ctl.as(openmx.model.Ctl)[0];
+        try std.testing.expectEqual(r.full.cur, r.lazy.cur);
+        c.n = n;
+        c.cur = r.lazy.cur;
+        r.lazy.logCtl(live, c);
+        if (c.log_flush != 0) r.flushed += 1;
+        if (c.log_at + c.log_n + n > openmx.model.gdn_log) r.wrapped += 1;
+        for (0..layers) |i| for ([_]*State{ &r.full, &r.lazy }, 0..) |st, mode| {
+            const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
+                .{ .name = "NK", .value = nk },                     .{ .name = "NV", .value = nv },      .{ .name = "DK", .value = dk },
+                .{ .name = "XS", .value = xs },                     .{ .name = "LANES", .value = 4 },    .{ .name = "LAZY", .value = @intCast(mode) },
+                .{ .name = "LOG", .value = openmx.model.gdn_log },  .{ .name = "SLOTS", .value = live }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
+            }), .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
+            const binds = [_]metal.Buffer{ r.qkvz, r.ba, r.heads, r.heads, r.w, st.gdn, r.out[mode], r.ctl, st.log };
+            const offs = [_]usize{ 0, 0, 0, 0, 0, i * layer, 0, 0, i * md.hp.gdnLogBytes() };
+            try g.run(l, binds[0 .. 8 + mode], offs[0 .. 8 + mode]);
+            if (mode == 1) try same(r.out[0].bytes()[0 .. n * nv * dk * 4], r.out[1].bytes()[0 .. n * nv * dk * 4], "outputs");
+        };
+        r.lazy.logged(c, n);
+        // The matvec's conv and the n-gram history go to every slot in both.
+        for (0..@min(n, live)) |m| {
+            for (0..layers) |i| for (nv * dk * dk..layer / 4) |f| {
+                const v = rng.float(f32);
+                for ([_]*State{ &r.full, &r.lazy }) |st| st.gdn.as(f32)[(m * whole + i * layer) / 4 + f] = v;
+            };
+            for (0..md.hp.histBytes() / 4) |f| {
+                const v = rng.float(f32);
+                for ([_]*State{ &r.full, &r.lazy }) |st| st.hist.as(f32)[m * md.hp.histBytes() / 4 + f] = v;
+            }
+        }
+        for ([_]*State{ &r.full, &r.lazy }) |st| {
+            try st.ids.appendSlice(gpa, ids);
+            st.cur = @min(n, live) - 1;
+        }
+    }
+
+    /// `drafts` rows of the last forward did not come.
+    fn cut(r: *LazyRig, drafts: u32) void {
+        for ([_]*State{ &r.full, &r.lazy }) |st| {
+            st.cur -= drafts;
+            st.ids.shrinkRetainingCapacity(st.ids.items.len - drafts);
+        }
+    }
+};
+
+test "a lazy GatedDeltaNet state: drafts rejected after every row, for longer than the log is, change no output and no state" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(48);
+    defer r.deinit();
+    const kept = try r.recurrent();
+    defer kept.gdn.deinit();
+    defer kept.hist.deinit();
+    for (0..60) |i| {
+        const n = 1 + i % LazyRig.live;
+        try r.forward((&[_]u32{ 1, 2, 3 })[0..n]);
+        r.cut(r.prng.random().uintLessThan(u32, @intCast(n)));
+        try r.md.copyState(kept, &r.lazy);
+        try r.expect(kept, "the state after a cut");
+    }
+    // Forwards of more rows than there are slots, whose rows all stand.
+    for (4..LazyRig.most + 1) |n| {
+        try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
+        try r.md.copyState(kept, &r.lazy);
+        try r.expect(kept, "the state after a long forward");
+    }
+    try std.testing.expect(r.flushed > 5 and r.wrapped > 2);
+}
+
+test "a lazy GatedDeltaNet state: prompt and reply marks hold it whole, and a slot goes on from a mark of its own or of another" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(49);
+    defer r.deinit();
+    var slot: openmx.state.Slot = .{ .st = undefined };
+    defer {
+        for (slot.marks.items) |m| {
+            m.state.gdn.deinit();
+            m.state.hist.deinit();
+        }
+        slot.marks.deinit(std.heap.page_allocator);
+    }
+    const wants = [2]openmx.model.Recurrent{ try r.recurrent(), try r.recurrent() };
+    defer for (wants) |x| {
+        x.gdn.deinit();
+        x.hist.deinit();
+    };
+    for (0..2) |i| {
+        try r.forward(&.{ 1, 2, 3 });
+        r.cut(1);
+        try r.forward(&.{ 4, 5 });
+        r.md.copyRecurrent(wants[i], r.full.recurrent(&r.md, r.full.cur));
+        slot.st = r.lazy;
+        if (i == 0) try slot.mark(&r.md, true, r.lazy.ids.items.len, null) else try slot.markReply(&r.md);
+        try r.expect(slot.marks.items[i].state, "a mark");
+    }
+    try r.forward(&.{ 6, 7 });
+    // The slot's own mark: `rewind` lets the reply's mark go and stands on the prompt's.
+    slot.st = r.lazy;
+    slot.rewind(&r.md, 5);
+    r.lazy = slot.st;
+    r.full.restore(&r.md, wants[0], 4);
+    try std.testing.expectEqual(@as(usize, 4), r.lazy.ids.items.len);
+    try r.forward(&.{ 8, 9, 10 });
+    r.cut(2);
+    // Another slot, with updates of its own waiting, takes that mark: the first keeps its state.
+    var other = try r.state();
+    defer LazyRig.freeState(&other);
+    std.mem.swap(LazyRig.State, &other, &r.lazy);
+    const first = r.full.recurrent(&r.md, r.full.cur);
+    r.md.copyRecurrent(wants[1], first);
+    r.lazy.restore(&r.md, slot.marks.items[0].state, 0);
+    r.full.restore(&r.md, wants[0], 0);
+    try r.forward(&.{ 11, 12 });
+    try r.md.copyState(wants[0], &r.lazy);
+    try r.expect(wants[0], "the other slot's state");
+    try r.md.copyState(wants[0], &other);
+    try LazyRig.same(wants[1].gdn.bytes(), wants[0].gdn.bytes(), "the first slot's state");
+    try LazyRig.same(wants[1].hist.bytes(), wants[0].hist.bytes(), "the first slot's history");
+}
+
+test "a lazy GatedDeltaNet state: a wide copy round starts from it whole, and rows run again from the state the round saved" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(50);
+    defer r.deinit();
+    const saved = try r.recurrent();
+    defer saved.gdn.deinit();
+    defer saved.hist.deinit();
+    for (0..6) |i| {
+        try r.forward(&.{ 1, 2, 3 });
+        r.cut(@intCast(i % 3));
+        // The round's forward, a chunk program, reads and leaves the first slot (`toFirst`, `stands`).
+        for ([_]*LazyRig.State{ &r.full, &r.lazy }) |st| try r.md.toFirst(st);
+        try std.testing.expectEqual(@as(u32, 0), r.lazy.last_n);
+        try r.expect(r.lazy.recurrent(&r.md, 0), "the round's start");
+        r.md.copyRecurrent(saved, r.full.recurrent(&r.md, 0));
+        // What the round left past the saved state is let go; some of its rows run again.
+        for ([_]*LazyRig.State{ &r.full, &r.lazy }) |st| {
+            @memset(st.gdn.bytes()[0..r.md.hp.gdnState()], @intCast(i + 1));
+            r.md.loadWide(st, saved);
+        }
+        try r.expect(r.lazy.recurrent(&r.md, 0), "the state the round saved");
+        try r.forward(&.{ 4, 5 });
+        r.cut(1);
+    }
+}
+
+test "a lazy GatedDeltaNet state: a prompt chunk after decoding runs from it whole, and decoding goes on from the chunk's" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(51);
+    defer r.deinit();
+    for (0..5) |i| {
+        for (0..i + 1) |_| {
+            try r.forward(&.{ 1, 2, 3 });
+            r.cut(@intCast(i % 3));
+        }
+        for ([_]*LazyRig.State{ &r.full, &r.lazy }) |st| try r.md.toFirst(st);
+        try r.expect(r.lazy.recurrent(&r.md, 0), "the chunk's start");
+        // The chunk's kernels write the first slot, the same in both.
+        const rng = r.prng.random();
+        for (0..r.md.hp.gdnState() / 4) |f| {
+            const v = rng.float(f32) * 0.1;
+            for ([_]*LazyRig.State{ &r.full, &r.lazy }) |st| st.gdn.as(f32)[f] = v;
+        }
+        for ([_]*LazyRig.State{ &r.full, &r.lazy }) |st| st.stands(0);
+        try r.forward(&.{ 4, 5 });
+    }
+}
+
+test "a lazy GatedDeltaNet state: rows of a picture run as text's do, and forgetting the picture puts the mark before it back" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(52);
+    defer r.deinit();
+    const x: u32 = 1 << 31 | 77;
+    const kept = try r.recurrent();
+    defer kept.gdn.deinit();
+    defer kept.hist.deinit();
+    var cache: openmx.state.Cache = .{ .md = &r.md, .interval = 8192 };
+    try r.forward(&.{ 1, 2, 3 });
+    r.md.copyRecurrent(kept, r.full.recurrent(&r.md, r.full.cur));
+    cache.slots[0] = .{ .st = r.lazy };
+    const slot = &cache.slots[0].?;
+    defer {
+        for (slot.marks.items) |m| {
+            m.state.gdn.deinit();
+            m.state.hist.deinit();
+        }
+        slot.marks.deinit(std.heap.page_allocator);
+    }
+    try slot.mark(&r.md, false, 3, null);
+    // The picture's rows at the end of the prompt and text behind them, decoded rows after that.
+    try r.forward(&.{ x, x, x, x, 4 });
+    try r.forward(&.{ 5, 6 });
+    r.cut(1);
+    slot.st = r.lazy;
+    try slot.markReply(&r.md);
+    try r.expect(slot.marks.items[1].state, "the mark behind the picture");
+    cache.forget(x);
+    r.lazy = slot.st;
+    try std.testing.expectEqual(@as(usize, 1), slot.marks.items.len);
+    try std.testing.expectEqual(@as(usize, 3), r.lazy.ids.items.len);
+    r.full.restore(&r.md, kept, 3);
+    try r.expect(r.lazy.recurrent(&r.md, r.lazy.cur), "the state before the picture");
+    try r.forward(&.{ 7, 8 });
+}
+
 test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU's token by token: ragged blocks, a keep inside a block, the kept state" {
     const pool = metal.Pool.open();
     defer pool.close();
@@ -1813,4 +2153,126 @@ test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-
     try std.testing.expectEqualSlices(u32, &want, counts.as(u32)[0..want.len]);
     // The pool of 8 made full sharing happen for every row count: 8 distinct experts, 3 times each at least.
     for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
+}
+
+test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, as the CPU does, and hands the next pass its token row and its grids or none" {
+    const model = openmx.model;
+    const sample = openmx.sample;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(71);
+    const rng = prng.random();
+    const below = 3000;
+    const specials = 20;
+    const special_from = 9000;
+    const far_n = 37;
+    const places = below + specials + far_n;
+    const dim = 8;
+    const steps = 5;
+    const pipe = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = sample.max_cands } });
+    const logits = try g.dev.buffer(places * 4);
+    const far = try g.dev.buffer(far_n * 4);
+    const pick = try g.dev.buffer(@sizeOf(model.Pick));
+    const drawn = try g.dev.buffer(2 * @sizeOf(model.Drawn));
+    const embd = try g.dev.buffer((below + specials) * dim * 2);
+    const far_embd = try g.dev.buffer(far_n * dim * 2);
+    const row = try g.dev.buffer(dim * 2);
+    const plan = try g.dev.buffer(steps * 12);
+    const grids = try g.dev.buffer(steps * 12);
+    const bufs = [_]metal.Buffer{ logits, far, pick, drawn, drawn, embd, far_embd, row, plan, grids };
+    defer for (bufs, 0..) |b, i| if (i != 4) b.deinit();
+    for (far.as(u32), 0..) |*id, i| id.* = @intCast(4000 + 7 * i);
+    for (embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 31);
+    for (far_embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 57 + 5);
+    for (plan.as(u32), 0..) |*v, i| v.* = @intCast(i + 1);
+    const orders = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &.{ .top_k, .temperature, .top_p }, &.{ .min_p, .temperature }, &.{ .top_k, .top_p, .min_p, .temperature } };
+    for (0..60) |trial| {
+        // Whole and half steps, so that ties are common.
+        for (logits.as(f32)) |*v| v.* = @round(rng.floatNorm(f32) * 4) / 2;
+        // A clear winner now and then, in each part of the list.
+        if (trial % 4 == 1) logits.as(f32)[rng.uintLessThan(usize, below)] = 30;
+        if (trial % 4 == 2) logits.as(f32)[below + rng.uintLessThan(usize, specials)] = 30;
+        if (trial % 4 == 3) logits.as(f32)[below + specials + rng.uintLessThan(usize, far_n)] = 30;
+        const sp = sample.Sampler{ .temperature = 0.7 + 0.1 * @as(f32, @floatFromInt(trial % 5)), .top_k = if (trial % 3 == 0) 0 else 20, .top_p = 0.9, .min_p = 0.05, .rng = .init(1), .order = orders[trial % orders.len] };
+        const o = &pick.as(model.Pick)[0];
+        o.* = sp.forGpu().?;
+        o.places = places;
+        o.below = below;
+        o.special_from = special_from;
+        o.specials = specials;
+        o.keep = sample.max_cands;
+        o.chain = 0.4;
+        o.least = if (trial % 2 == 0) 0 else 0.35;
+        o.u = rng.float(f32);
+        o.last = @intFromBool(trial % 7 == 6);
+        drawn.as(model.Drawn)[0].run = 0.9;
+        @memset(grids.as(u32), 99);
+        try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &bufs, &.{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0 });
+
+        // The CPU's: the places sorted best first, the lower place on a tie, then the sampler's own `propose`.
+        var order: [places]u32 = undefined;
+        for (&order, 0..) |*p, i| p.* = @intCast(i);
+        std.mem.sort(u32, &order, logits.as(f32), struct {
+            fn better(l: []f32, a: u32, b: u32) bool {
+                return l[a] > l[b] or (l[a] == l[b] and a < b);
+            }
+        }.better);
+        var cands: [sample.max_cands]model.Cand = undefined;
+        for (&cands, order[0..sample.max_cands]) |*c, p| c.* = .{ .id = if (p < below) p else if (p < below + specials) special_from + p - below else far.as(u32)[p - below - specials], .logit = logits.as(f32)[p] };
+        var q: sample.Proposal = .{};
+        sp.propose(&cands, &q);
+        const d = &drawn.as(model.Drawn)[1];
+        try std.testing.expectEqual(q.n, d.n);
+        try std.testing.expectEqualSlices(u32, q.ids[0..q.n], d.ids[0..q.n]);
+        for (q.p[0..q.n], d.p[0..q.n]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+        // The draw: the first candidate the chances up to it exceed `u`.
+        var sum: f64 = 0;
+        const at = for (d.p[0..q.n], 0..) |p, i| {
+            sum += p;
+            if (sum > o.u + 1e-6) break i;
+        } else q.n - 1;
+        if (@abs(sum - o.u) > 1e-5 and @abs(sum - d.p[at] - o.u) > 1e-5) try std.testing.expectEqual(d.ids[at], d.id);
+        const own = std.mem.indexOfScalar(u32, d.ids[0..q.n], d.id).?;
+        try std.testing.expectApproxEqAbs(0.9 * d.p[own], d.run, 1e-5);
+        const worth = 0.9 * d.p[0] >= o.least;
+        try std.testing.expectEqual(@as(u32, @intFromBool(worth)), d.kept);
+        const more = worth and o.last == 0 and d.run >= o.chain;
+        try std.testing.expectEqual(@as(u32, @intFromBool(more)), d.more);
+        for (grids.as(u32), plan.as(u32)) |a, b| try std.testing.expectEqual(if (more) b else 0, a);
+        const p = order[own];
+        const want = if (p < below + specials) embd.as(u16)[p * dim ..][0..dim] else far_embd.as(u16)[(p - below - specials) * dim ..][0..dim];
+        try std.testing.expectEqualSlices(u16, want, row.as(u16)[0..dim]);
+    }
+}
+
+test "a token's rows through one matvec (OPENMX_PER_ONCE) leave the outputs of a matvec a row, bit for bit: every type, 4 and 8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(83);
+    const rng = prng.random();
+    const k = 4096;
+    const n = 64;
+    inline for (all_types) |ty| {
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        for ([_]usize{ 4, 8 }) |m| {
+            const x = try g.dev.buffer(m * k * 4);
+            defer x.deinit();
+            for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+            const together = try g.dev.buffer(m * n * 4);
+            defer together.deinit();
+            const apart = try g.dev.buffer(m * n * 4);
+            defer apart.deinit();
+            try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, together }, &.{ 0, 0, 0 });
+            for (0..m) |i| try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n }), &.{ w, x, apart }, &.{ 0, i * k * 4, i * n * 4 });
+            try std.testing.expectEqualSlices(u32, apart.as(u32), together.as(u32));
+        }
+    }
 }
