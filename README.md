@@ -110,8 +110,8 @@ this:
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) ignores almost all of
-them; only the bench build reads them.
+Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
+them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
 
 ## Options
 
