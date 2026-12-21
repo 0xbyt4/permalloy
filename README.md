@@ -101,11 +101,11 @@ this:
    head agrees with the top-1 token of the file's head 0.976 of the time.
 2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
    the model's own distribution.
-3. Wide copy rounds take the logits of their rows from the chunk path.
-4. In forwards of 3 rows or more, three large weights (`attn_qkv_gate`, `attn_q.` and the output head) run on
-   the `dense_tile` kernel. This kernel rounds the activations to 16-bit halfs. The kernel's own source note
-   gives a KL divergence of 0.004 from the reference for the output head's logits. We did not measure this
-   separately.
+3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
+4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), in forwards of 3 rows or more,
+   three large weights (`attn_qkv_gate`, `attn_q.` and the output head) run on the `dense_tile` kernel. This
+   kernel rounds the activations to 16-bit halfs. The kernel's own source note gives a KL divergence of 0.004
+   from the reference for the output head's logits. We did not measure this separately.
 
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
