@@ -134,6 +134,10 @@
 #include "blocks/iq3_xxs.h"
 #define BB 98
 #define GG_DEQ deq_iq3_xxs
+#ifdef GG_HALF_IQ3
+#define GG_DEQ_H deq_iq3_xxs_h
+#define GG_GRID_HALF4S 1
+#endif
 #define GG_GRID iq3xxs_grid
 #define GG_GRID_T uint32_t
 #define GG_GRID_LEN 256
@@ -143,6 +147,10 @@
 #include "blocks/iq3_s.h"
 #define BB 110
 #define GG_DEQ deq_iq3_s
+#ifdef GG_HALF_IQ3
+#define GG_DEQ_H deq_iq3_s_h
+#define GG_GRID_HALF4S 1
+#endif
 #define GG_GRID iq3s_grid
 #define GG_GRID_T uint32_t
 #define GG_GRID_LEN 512

@@ -1314,7 +1314,7 @@ pub const Model = struct {
     mx: ?[]const u8 = null,
     /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
     /// and the time it took, the kernels' compiling included.
-    mx_packed: std.AutoHashMapUnmanaged(struct { buf: usize, off: usize, group: usize }, Buf) = .empty,
+    mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
@@ -1948,6 +1948,9 @@ pub const Model = struct {
         std.debug.print("packed {d} weights for the matrix units: {d:.0} MB beside the model's, {d:.2} s\n", .{ md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
     }
 
+    /// Where a packed weight comes from, and the rows its layout groups.
+    const PackedKey = struct { buf: usize, off: usize, group: usize };
+
     /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
@@ -1957,7 +1960,10 @@ pub const Model = struct {
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
-        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) });
+        const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) };
+        // A build that only lists its kernels packs nothing.
+        if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
+        const gop = try md.mx_packed.getOrPut(md.gpa, key);
         if (!gop.found_existing) {
             const start = metal.hostSeconds();
             const buf = try md.dev.buffer(size);
@@ -2052,7 +2058,7 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(group[0] * group[1] * group[2] <= p.maxThreads());
+            std.debug.assert(p.id == null or group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -2423,8 +2429,9 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.linear(try b.w("ffn_gate_inp.weight"), s.x, s.route, .{});
-            // Issue the shared expert's gate/up right beside the router projection (both read s.x into disjoint
-            // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
+            // The shared expert waits for nothing but x, and only the next `streams` waits for it: its first half runs
+            // beside the router, its second beside the banks' gate and up (0.03 to 0.04 ms less a forward of 1 to 4 rows
+            // than beside the picks; none of the other places did better at 2 rows and more).
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
             const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
@@ -2433,8 +2440,9 @@ pub const Model = struct {
             if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
                 try b.kernel("moe_share", &.{mac("PICKS", hp.picks)}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{ fx(0, s.pick), fx(1, counts), fx(2, b.ctl) });
             };
-            try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
+            const down_shexp = try b.w("ffn_down_shexp.weight");
             if (b.m > max_rows) {
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 const gate = try b.w("ffn_gate_exps.weight");
@@ -2451,6 +2459,7 @@ pub const Model = struct {
                 try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
             }
             // The row family's sum is the next `streams`'s, as it adds it into the streams: a dispatch less.
@@ -2940,7 +2949,19 @@ pub const Model = struct {
         return made;
     }
 
+    /// Every program, built twice: once to list the kernels, which are then compiled side by side, and once with them.
     fn buildAll(md: *Model) !void {
+        md.ker.list();
+        md.buildEach() catch |e| {
+            md.ker.compileListed() catch {};
+            return e;
+        };
+        try md.ker.compileListed();
+        md.dropPrograms();
+        try md.buildEach();
+    }
+
+    fn buildEach(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if (p.drafting() and !md.hp.mtp) continue;
@@ -2948,6 +2969,14 @@ pub const Model = struct {
             if (p == .wide and md.wide == 0) continue;
             _ = try md.program(p);
         }
+    }
+
+    fn dropPrograms(md: *Model) void {
+        for (&md.programs) |*slot| if (slot.*) |steps| {
+            for (steps) |step| md.gpa.free(step.binds);
+            md.gpa.free(steps);
+            slot.* = null;
+        };
     }
 
     /// OPENMX_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
@@ -2979,11 +3008,7 @@ pub const Model = struct {
         }
         cmds.commit();
         try cmds.wait();
-        for (&md.programs) |*slot| if (slot.*) |steps| {
-            for (steps) |step| md.gpa.free(step.binds);
-            md.gpa.free(steps);
-            slot.* = null;
-        };
+        md.dropPrograms();
         md.halfs_mode = .use;
         try md.buildAll();
         md.halfs_mode = .off;
