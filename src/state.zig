@@ -19,11 +19,6 @@ const tail = 256;
 /// Tokens of a reply between two of its marks, of which a slot keeps the last two: a follow-up that drops or changes
 /// the reply's last tokens picks up from the nearest rather than reading the whole reply again.
 const reply_interval = 1024;
-/// What a draft costs, in forwards of one token: its pass of the MTP head and its row of the forward.
-const draft_cost = 0.4;
-/// What a draft copied from the text costs where there are matrix units: only its row of the forward. The other
-/// machines keep the cost they were measured with for a draft.
-const copy_cost = 0.3;
 /// The shortest run of tokens that must repeat for the tokens after its earlier occurrence to be drafted, and how far
 /// back the search looks.
 const copy_match = 3;
@@ -262,10 +257,8 @@ pub const Slot = struct {
             self.copying = by_copy.n > 1 and by_copy.rate > by_head.rate;
             n = if (self.copying) by_copy.n else if (md.hp.mtp) limit else 1;
         } else {
-            const dyn = md.dev.dynamicCaching();
-            const old = md.policy == .old;
-            const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else if (old) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else self.fastest(&self.comes, self.draftMs(), room);
-            const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else if (old) plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found)) else self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
+            const by_head = if (!md.hp.mtp) Plan{ .n = 1, .rate = 1 } else self.fastest(&self.comes, self.draftMs(), room);
+            const by_copy = if (no_copy) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(room, 1 + found));
             self.copying = by_copy.rate > by_head.rate;
             n = if (self.copying) by_copy.n else by_head.n;
             // Every so often one more is made all the same: its chance is only known from trying.
@@ -814,24 +807,6 @@ pub const Slot = struct {
         avg.* = if (avg.* == 0) value else avg.* + (value - avg.*) / 8;
     }
 
-    /// How many tokens a run has with a source of drafts that come as often as `comes` says (those before one too),
-    /// each costing `cost` forwards of one token, at most `limit` tokens: one more draft is worth its cost while the
-    /// chance that it comes beats the tokens a forward's time the run makes without it. And the tokens a forward's time
-    /// that makes.
-    fn plan(comes: []const f32, cost: f32, limit: usize) Plan {
-        var chance: f32 = 1;
-        var tokens: f32 = 1;
-        var time: f32 = 1;
-        var n: usize = 1;
-        while (n < limit) : (n += 1) {
-            chance *= comes[n - 1];
-            if (chance * time < cost * tokens) break;
-            tokens += chance;
-            time += cost;
-        }
-        return .{ .n = n, .rate = tokens / time };
-    }
-
     /// The tokens that followed the longest earlier run of the text's last tokens (those of `ids` and `token`), the
     /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is (`run`, in tokens,
     /// at most `copy_far`), also as the bucket its chance of coming is kept in: a repeat of a few tokens is a phrase
@@ -1376,7 +1351,6 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         // The bench build's other policies.
         .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
-        .{ .name = "old T0.9 slots4 nocopy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = false, .policy = .old },
     };
     const trials = 400_000;
     var failed = false;
@@ -1403,7 +1377,7 @@ test "a draft's q takes the penalties over the forward's own token, as p does" {
 }
 
 test "the real slot loop at temperature 0 gives the greedy tokens" {
-    for ([_]model.Policy{ .fixed, .stepwise, .old }) |policy| for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
+    for ([_]model.Policy{ .fixed, .stepwise }) |policy| for ([_]usize{ 4, 6 }) |slots| for ([_]bool{ false, true }) |copy| {
         var fm = RH.Fake{ .slots = slots, .copy_drafts = copy, .policy = policy };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };

@@ -8,7 +8,7 @@
 // A half keeps 11 bits of an activation, which the output head's logits show (KL 0.004 from the reference): with LO
 // the rows M .. 2M - 1 of x are what the halfs left out (kernels/to_half.metal), and a row's two sums are added.
 // Macros: TY, K, N, M, LO, TM (the rows a multiply takes, M << LO at least), SGS (simdgroups a threadgroup), SPLIT,
-// UPS (units a step), RP (the multiply at reduced precision), OS. DBG (measurements): 1 no multiply, 2 no decode.
+// UPS (units a step), OS.
 #define UNIT32 1
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "quant.h"
@@ -44,7 +44,7 @@ kernel void dense_tile(const device half *x [[buffer(0)]], const device uint8_t 
     if (n0 >= N) return;
 #endif
     const uint wr = n0 + lane;
-    constexpr auto desc = matmul2d_descriptor(TM, 32, KS, false, true, RP != 0, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(TM, 32, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int, 2>, tensor_inline> A((device half *)x, dextents<int, 2>(K, TM));
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> B(wt, dextents<int, 2>(KS, 32), array<int, 2>{1, WS});
@@ -53,19 +53,15 @@ kernel void dense_tile(const device half *x [[buffer(0)]], const device uint8_t 
     auto sums = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb)>, float>();
     for (uint16_t i = 0; i < sums.get_capacity(); i++) sums[i] = 0.0f;
     for (uint u = u0; u < u1; u += UPS) {
-#if DBG != 2
         if (wr < N) {
             for (uint j = 0; j < UPS; j++) {
                 GgRow<half> o = {wt + lane * WS + j * UNIT};
                 DEQ_UNIT(w, wr, u + j, o);
             }
         }
-#endif
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto ta = A.slice<KS, TM>(u * UNIT, 0);
-#if DBG != 1
         op.run(ta, tb, sums);
-#endif
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint16_t i = 0; i < sums.get_capacity(); i++) {

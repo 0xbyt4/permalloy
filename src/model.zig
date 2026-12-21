@@ -137,8 +137,6 @@ pub const Policy = enum {
     /// Bench only: drafts one at a time while one more pays, by measured times and calibrated chances
     /// (`state.Slot.draftStepwise`).
     stepwise,
-    /// Bench only: the count from the fixed cost of a draft (`state.Slot.plan`).
-    old,
 };
 /// The rows of activations a `dense_tile` multiply takes (kernels/dense_tile.metal).
 const tile_rows = 8;
@@ -902,7 +900,7 @@ pub const Model = struct {
     /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
     /// How a decode step chooses its draft count (`Policy`). The product build always runs `.fixed`; the bench
-    /// build's OPENMX_POLICY=stepwise or =old selects the others. OPENMX_DRAFTLOG: a line per verified draft of the head
+    /// build's OPENMX_POLICY=stepwise selects the other. OPENMX_DRAFTLOG: a line per verified draft of the head
     /// (its place, its chance under the head, the head's best chance, whether it came), for the calibration of those
     /// chances.
     policy: Policy = .fixed,
@@ -940,18 +938,9 @@ pub const Model = struct {
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     force_at: usize = 0,
-    /// OPENMX_SKIP (benchmarks only, the output is then wrong): comma-separated step-name prefixes a decode forward
-    /// leaves out, so that a family's share of a forward is the time it saves.
-    skip: ?[]const u8 = null,
     /// OPENMX_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
     /// share_counts[m * 64 + distinct].
     share: ?Buf = null,
-    /// OPENMX_BANK_ONCE (bench): a bank of the row family reads an expert once for all the tokens of the forward that
-    /// picked it (kernels/matvec_share.metal): the same outputs, fewer weights read. Off: measured slower on an M5
-    /// Pro (a forward's GPU time, forced replays of three agent chats: 2 rows 14.54 -> 14.79 ms, 5 rows 24.35 ->
-    /// 25.50 ms). An instance that takes several tokens loads their activations from memory for every weight row,
-    /// where a pick alone keeps its row in registers, and every instance pays for finding who shares its expert.
-    bank_once: bool = false,
     /// OPENMX_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
     /// drafts copied from the text where it repeats (0: no wide rounds). Such a round runs on the chunk family's
     /// kernels (`Program.wide`), each of its last rows read out to logits (`forwardWide`); `state.Slot.next` decides
@@ -1011,7 +1000,6 @@ pub const Model = struct {
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (os.setting("OPENMX_PROFILE") != null) @splat(.empty) else null,
-            .skip = if (knob("OPENMX_SKIP")) |v| std.mem.span(v) else null,
             .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
@@ -1034,7 +1022,6 @@ pub const Model = struct {
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         md.copy_rows = knob("OPENMX_COPY") != null;
-        md.bank_once = knob("OPENMX_BANK_ONCE") != null;
         if (knob("OPENMX_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
@@ -1454,7 +1441,6 @@ pub const Model = struct {
                 .low = hp.low,
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
-                .share = o.picks and b.md.bank_once and o.gate == null and b.md.ker.shares(b.m, hp.picks),
                 .pair = o.pair != null,
                 .list = o.list,
             };
@@ -2451,7 +2437,6 @@ pub const Model = struct {
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when != .always and !sparse) continue;
-            if (md.skip) |skip| if (!which.chunked() and skipped(skip, step.name)) continue;
             if (step.out_rows and step.past != 0 and out <= step.past) continue;
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
             const rows = if (step.out_rows) out else n;
@@ -2582,13 +2567,6 @@ pub const Model = struct {
         if (md.force_count == 0) return 0;
         defer md.force_at += 1;
         return md.force_rows[md.force_at % md.force_count];
-    }
-
-    /// Whether OPENMX_SKIP's list `skip` has a prefix of step `name`.
-    fn skipped(skip: []const u8, name: []const u8) bool {
-        var it = std.mem.tokenizeScalar(u8, skip, ',');
-        while (it.next()) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
-        return false;
     }
 
     /// to = from, on the GPU.

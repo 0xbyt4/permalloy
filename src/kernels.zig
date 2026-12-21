@@ -180,9 +180,8 @@ pub const Kernels = struct {
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
         // The most activation rows the column-major walk takes. On an M5 a verify forward's 2 rows run faster striped
         // (OPENMX_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
-        // rows of activations cost simdgroups in flight. OPENMX_MV_COLS_ROWS overrides it (exploration only).
-        const cols_default: usize = if (self.dev.matrixUnits()) 1 else 2;
-        const cols_rows: usize = if (model.knob("OPENMX_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
+        // rows of activations cost simdgroups in flight.
+        const cols_rows: usize = if (self.dev.matrixUnits()) 1 else 2;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
@@ -197,10 +196,6 @@ pub const Kernels = struct {
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
         var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
-        // OPENMX_MV_RPT (exploration only): weight rows a simdgroup of a plain matvec of more than one activation row.
-        if (model.knob("OPENMX_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
-            rpt = std.fmt.parseInt(usize, std.mem.span(v), 10) catch rpt;
-        };
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
@@ -255,17 +250,17 @@ pub const Kernels = struct {
     }
 
     /// Whether a bank or weight of `ty` runs in integers on the matrix units (`moeGather`'s `moe_mma`, `gemmInt`): the
-    /// type has the matvec's dot product. OPENMX_NO_DP4A=1: never.
+    /// type has the matvec's dot product.
     pub fn intMma(ty: GgmlType) bool {
-        if (!metal.is_cuda or os.setting("OPENMX_NO_DP4A") != null) return false;
+        if (!metal.is_cuda) return false;
         return (dp4aGrid(ty) orelse return false) <= 47 * 1024;
     }
 
     /// Whether `matvecCuda` runs `o` in integers against the activations quantized to 8 bits (`quantX`): its type has
     /// the dot product, its rows' slices of 32 weights divide among the lanes, and the codebook fits a block's static
-    /// shared memory. OPENMX_NO_DP4A=1: never, the decoders' floats instead.
+    /// shared memory.
     pub fn dp4a(o: Mat) bool {
-        if (!metal.is_cuda or os.setting("OPENMX_NO_DP4A") != null) return false;
+        if (!metal.is_cuda) return false;
         const grid = dp4aGrid(o.ty) orelse return false;
         const slices = o.k / 32;
         return o.k % 32 == 0 and (slices >= 32 or std.math.isPowerOfTwo(slices)) and grid <= 47 * 1024;
@@ -479,8 +474,7 @@ pub const Kernels = struct {
     }
 
     /// A plain weight over `m` rows on the matrix units (kernels/dense_tile.metal): buffers 0 x as halfs [tm, k],
-    /// 1 w, 2 out [m, n]. `lo`: x has m more rows, what the halfs left out. OPENMX_TILE_RP: the multiply at reduced
-    /// precision.
+    /// 1 w, 2 out [m, n]. `lo`: x has m more rows, what the halfs left out.
     pub fn denseTile(self: *Kernels, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, lo: bool) !Launch {
         const mm = m << @intFromBool(lo);
         std.debug.assert(k % 64 == 0 and mm <= tm);
@@ -502,26 +496,13 @@ pub const Kernels = struct {
         const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
         while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > 30 << 10)) ups /= 2;
         std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums <= 32 << 10);
-        // OPENMX_TILE_REG: the operands from the lanes' registers (kernels/dense_reg.metal), for whole rows of 32
-        // weights, steps of 4 units and 8 rows at most.
-        if (model.knob("OPENMX_TILE_REG") != null and !lo and n % 32 == 0 and (units / split) % 4 == 0 and m <= 8) {
-            const reg = try self.get("dense_reg", &.{
-                .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
-                .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
-                .{ .name = "SGS", .value = @intCast(split) }, .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
-                .{ .name = "RP", .value = @intFromBool(model.knob("OPENMX_TILE_RP") != null) },
-            });
-            return .{ .pipeline = reg, .groups = .{ n / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
-        }
         const p = try self.get("dense_tile", &.{
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
             .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
             .{ .name = "TM", .value = @intCast(tm) },    .{ .name = "SGS", .value = @intCast(split) },
             .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
             .{ .name = "LO", .value = @intFromBool(lo) },
-            .{ .name = "RP", .value = @intFromBool(model.knob("OPENMX_TILE_RP") != null) },
             .{ .name = "UPS", .value = @intCast(ups) },
-            .{ .name = "DBG", .value = @intCast(num("OPENMX_TILE_DBG", 0)) },
             self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };

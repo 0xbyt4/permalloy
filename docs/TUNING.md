@@ -24,7 +24,6 @@ The kernel tests (`tests/quants.zig`) read the variables of the bench build too.
 |---|---|
 | exact | The variable does not change the output distribution of the model. Drafts are verified, so draft settings change speed only. |
 | lossy | The variable changes the output distribution. |
-| wrong output | The variable breaks the output on purpose, to measure the time of one part. Use it for measurement only. |
 | no output effect | The variable prints data or changes thread or wait behaviour only. |
 
 The `fast` column gives the value that `--profile fast` sets (`model.speed_profile` in `src/model.zig`).
@@ -71,10 +70,9 @@ The product build does not read these variables.
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
-| `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed`, `stepwise` or `old`. The product build always uses `fixed`. | exact |
+| `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed` or `stepwise`. The product build always uses `fixed`. | exact |
 | `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
 | `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
-| `OPENMX_BANK_ONCE` | unset | An expert bank reads each expert once for all tokens of a forward that picked it. It was slower on the M5 Pro. | exact |
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
 | `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
 
@@ -85,7 +83,6 @@ The product build does not read these variables.
 | `OPENMX_PICKS` | the model's | The number of experts per token, when lower than the model's. | lossy |
 | `OPENMX_PICK_MIN` | 0 | An expert whose routing weight is under this many 1024ths is left out. | lossy |
 | `OPENMX_PICK_NORM` | unset | With `OPENMX_PICK_MIN`: the remaining routing weights are scaled to sum to 1 again. | lossy |
-| `OPENMX_SKIP` | unset | Step-name prefixes, separated by commas, that a decode forward leaves out. | wrong output |
 
 ### Kernel layout
 
@@ -97,11 +94,6 @@ The product build does not read these variables.
 | `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |
 | `OPENMX_TILE_WIDE` | 1024 | The most simdgroups of one `dense_tile` weight when K is split. | not checked |
 | `OPENMX_TILE_UPS` | 2 | The 32-weight units of one `dense_tile` step. | not checked |
-| `OPENMX_TILE_REG` | unset | Uses the `dense_reg` kernel (operands from registers) where it fits. | not checked |
-| `OPENMX_TILE_RP` | unset | The tile multiply runs at reduced precision. | lossy |
-| `OPENMX_TILE_DBG` | 0 | Measurement only: 1 skips the multiply, 2 skips the decode. | wrong output when not 0 |
-| `OPENMX_MV_COLS_ROWS` | 1 with matrix units, else 2 | The most activation rows of the column-major matvec walk. | not checked |
-| `OPENMX_MV_RPT` | depends on the shape | Weight rows per simdgroup of a plain matvec of more than one row. | not checked |
 
 "Not checked" means that this page does not claim the result is bit-identical. These variables change how a
 kernel adds its numbers, and nobody measured the effect for this page.
@@ -126,7 +118,5 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 ## Other variables
 
-- `OPENMX_NO_DP4A` is read only by the CUDA backend (`src/kernels.zig`). openmx builds only for Metal, so it has
-  no effect.
 - `OPENMX_TEST_GGUF` is read by the kernel tests (`tests/quants.zig`), not by the engine. Set it to the first file
   of a model to add tests on real tensors.

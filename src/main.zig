@@ -2,7 +2,7 @@
 //! chat-completions endpoint.
 const std = @import("std");
 /// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how mote
-/// runs (OPENMX_ROWS, OPENMX_SKIP, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
+/// runs (OPENMX_ROWS, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
 /// the bench build's root.
 pub const mote_bench = false;
 pub const gguf = @import("gguf.zig");
