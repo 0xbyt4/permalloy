@@ -120,13 +120,10 @@ All other parts of the `fast` profile are exact. All numbers in [Measurements](#
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
-| `--agent` | run mote's terminal coding agent instead of the server (see below) |
 
 The server makes one reply at a time. Other requests wait.
 
-The `--agent` mode comes from mote. It reads, writes and edits files and runs shell commands without
-asking. Use it only in a folder where that is safe. [docs/SANDBOX.md](docs/SANDBOX.md) shows how to run
-openmx under a macOS sandbox profile.
+[docs/SANDBOX.md](docs/SANDBOX.md) shows how to run the server under a macOS sandbox profile.
 
 ## Measurements
 
@@ -180,7 +177,7 @@ These tests do not need a model file. [docs/TESTING.md](docs/TESTING.md) has the
 ## Layout
 
 ```
-src/       the engine, the API and mote's terminal agent
+src/       the engine and the API
 kernels/   Metal sources; the engine compiles them when it starts (it reads them from beside the binary)
 tests/     kernel tests and the scripts that need a model
 docs/      build, models, API, tuning, sandbox and testing guides

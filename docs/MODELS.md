@@ -53,7 +53,7 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 Start the engine with the path of part 1:
 
 ```
-mote <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+mote <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
 ```
 
 ### If you give no model path
