@@ -178,6 +178,9 @@ pub const Server = struct {
     top_p: f32,
     /// The tokens that end a reply.
     eos: [2]u32,
+    /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`: where a reply's thought, text and tool calls start
+    /// and end, for OPENMX_TIMING's draft counts by phase (`Run.phaseOf`). None: no such tokens.
+    marks: [4]u32 = @splat(std.math.maxInt(u32)),
     lock: os.Mutex = .{},
     requests: u64 = 0,
 
@@ -576,6 +579,10 @@ pub const Run = struct {
     /// those, the ones whose token was the draft: `timings.draft_repeat_n` and `draft_repeat_n_accepted`.
     repeats: usize = 0,
     repeats_came: usize = 0,
+    /// OPENMX_TIMING: the verified draft rows and those that came, by the phase of the reply the token was in: the
+    /// thought, the text, a tool call (`Phase`). The phase the next token is in, once the prompt was read for it.
+    by_phase: [3][2]usize = @splat(@splat(0)),
+    phase: ?Phase = null,
     /// The reply's tokens so far; the last of them is run when the one after it is asked for.
     made: usize = 0,
     last: ?u32 = null,
@@ -649,6 +656,15 @@ pub const Run = struct {
             if (md.cand_log) r.candLog();
         }
         const token = r.cands[r.pick].id;
+        if (tm.on) {
+            // The first time, the prompt says: one that ends in an open thought starts the reply in it.
+            const phase = r.phase orelse phaseOf(r.slot.st.ids.items, r.server.marks) orelse .text;
+            if (r.slot.row < r.slot.drafted) {
+                r.by_phase[@backingInt(phase)][0] += 1;
+                r.by_phase[@backingInt(phase)][1] += @intFromBool(token == r.slot.drafts[r.slot.row]);
+            }
+            r.phase = phaseOf(&.{token}, r.server.marks) orelse phase;
+        }
         if (r.slot.row < r.slot.drafted) {
             r.verified += 1;
             r.accepted += @intFromBool(token == r.slot.drafts[r.slot.row]);
@@ -722,10 +738,40 @@ pub const Run = struct {
         std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
             r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
         });
+        if (model.clock.on) {
+            const b = r.by_phase;
+            std.debug.print("timing drafts by phase: thought {d} of {d}, text {d} of {d}, tool call {d} of {d}\n", .{ b[0][1], b[0][0], b[1][1], b[1][0], b[2][1], b[2][0] });
+        }
         r.server.md.report();
         r.server.md.timingReport();
     }
 };
+
+/// The phase of a reply (`Run.by_phase`).
+pub const Phase = enum(u2) { thought, text, call };
+
+/// The phase after `ids` by the last of `marks` (`Server.marks`: `<think>`, `</think>`, `<tool_call>`,
+/// `</tool_call>`) among them; null: none of them.
+fn phaseOf(ids: []const u32, marks: [4]u32) ?Phase {
+    var i = ids.len;
+    while (i > 0) {
+        i -= 1;
+        const t = ids[i];
+        if (t == marks[0]) return .thought;
+        if (t == marks[1] or t == marks[3]) return .text;
+        if (t == marks[2]) return .call;
+    }
+    return null;
+}
+
+test "a reply's phase is the last thought or tool-call mark's" {
+    const marks = [4]u32{ 10, 11, 12, 13 };
+    try std.testing.expectEqual(@as(?Phase, null), phaseOf(&.{ 1, 2, 3 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .thought), phaseOf(&.{ 1, 10, 3 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .text), phaseOf(&.{ 10, 3, 11, 4 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .call), phaseOf(&.{ 10, 11, 12, 5, 6 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .text), phaseOf(&.{ 12, 5, 13 }, marks));
+}
 
 /// A logit `/completion` adds to (false in a request: never sampled).
 pub const Bias = sample.Bias;
