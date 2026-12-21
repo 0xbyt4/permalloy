@@ -310,9 +310,7 @@ pub const Server = struct {
         std.debug.print("request {d}: ", .{self.requests});
         run.log();
 
-        const usage = try std.fmt.allocPrint(a, "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}", .{
-            ids.items.len, run.made, ids.items.len + run.made, run.cached,
-        });
+        const usage = try usageOf(a, ids.items.len, &run);
         try reply.end(&parser, finish, usage, include_usage);
         if (!stream) conn.respond(200, "application/json", reply.buf.items);
     }
@@ -799,6 +797,19 @@ fn rescaled(changes: []const Change, lse: f32) f64 {
     return d;
 }
 
+/// The `"usage":{...}` member of a chat reply whose prompt was `prompt` tokens. The draft counters of
+/// `/completion`'s `timings` (`draft_n`, `draft_n_accepted`, `draft_repeat_n`, `draft_repeat_n_accepted`) come
+/// too, as `usage` members, when the reply verified a draft.
+fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}", .{
+        prompt, run.made, prompt + run.made, run.cached,
+    });
+    if (run.verified > 0) try out.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
+    try out.append(a, '}');
+    return out.items;
+}
+
 /// A JSON value that asks for something: not absent, not an empty string or list.
 fn nonEmpty(v: ?Value) bool {
     return switch (v orelse return false) {
@@ -1262,4 +1273,34 @@ test "a request's counts come out whole and in range, however large or negative 
     // The largest double under 2^64 still converts; 2^64 itself is `most`.
     try std.testing.expectEqual(@as(usize, most - 2047), whole(18446744073709549568.0, most));
     try std.testing.expectEqual(@as(usize, most), whole(18446744073709551616.0, most));
+}
+
+test "chat usage carries the draft counters only when the reply verified a draft" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var run: Run = undefined;
+    run.made = 7;
+    run.cached = 3;
+    run.verified = 0;
+    run.accepted = 0;
+    run.repeats = 0;
+    run.repeats_came = 0;
+    const plain = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run)}), .{});
+    const u = field(plain, "usage").?;
+    try std.testing.expectEqual(@as(f64, 10), number(field(u, "prompt_tokens")).?);
+    try std.testing.expectEqual(@as(f64, 17), number(field(u, "total_tokens")).?);
+    try std.testing.expectEqual(@as(f64, 3), number(field(field(u, "prompt_tokens_details").?, "cached_tokens")).?);
+    try std.testing.expect(field(u, "draft_n") == null);
+    run.verified = 5;
+    run.accepted = 4;
+    run.repeats = 2;
+    run.repeats_came = 1;
+    const drafted = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run)}), .{});
+    const d = field(drafted, "usage").?;
+    try std.testing.expectEqual(@as(f64, 5), number(field(d, "draft_n")).?);
+    try std.testing.expectEqual(@as(f64, 4), number(field(d, "draft_n_accepted")).?);
+    try std.testing.expectEqual(@as(f64, 2), number(field(d, "draft_repeat_n")).?);
+    try std.testing.expectEqual(@as(f64, 1), number(field(d, "draft_repeat_n_accepted")).?);
+    try std.testing.expectEqual(@as(f64, 7), number(field(d, "completion_tokens")).?);
 }
