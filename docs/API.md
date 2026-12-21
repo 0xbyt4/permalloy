@@ -1,0 +1,550 @@
+# HTTP API reference
+
+This page describes the HTTP API of the server. It is written from the source code
+(`src/api.zig`, `src/http.zig`, `src/chat.zig`, `src/main.zig`), not from a live run.
+Items marked **Not confirmed** are what the code suggests, but nobody checked them against a running server.
+
+## Overview
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health` | Readiness check. |
+| `GET` | `/v1/models` | The one loaded model. |
+| `POST` | `/v1/chat/completions` | OpenAI-style chat completions, with and without streaming. |
+| `POST` | `/completion` (also `/completions`) | llama-server-style completion over token ids. |
+| `POST` | `/tokenize` | Text to token ids. |
+
+Any other path returns `404`. A wrong method on a `POST` path returns `405`.
+A `POST` to `/health` or `/v1/models` returns `404`, not `405`.
+`/v1/completions` and `/v1/embeddings` do not exist.
+
+The examples use port 8080, the default. Change it with `--port N`.
+
+## Connection rules
+
+- The server listens on `127.0.0.1` only. There is no option to listen on another address.
+- There is no authentication and there are no CORS headers. Any local process can call the API.
+- Each connection carries one request. Every response has `Connection: close`.
+- A request body needs a `Content-Length` header. A `Transfer-Encoding` header (chunked upload) gives `411`.
+- The request head may be 64 KiB at most. Past that limit the server returns `400`.
+- The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
+- The server sends `100 Continue` when the client sends `Expect: 100-continue`.
+- The server ignores the query string (`?...`) of the path.
+- The server runs one generation at a time. Other generation requests wait for the engine lock.
+  There is no queue limit and no wait timeout.
+- When the client closes the connection, the server stops the work at the next prompt chunk or the next token.
+- A client that stops reading for 30 seconds makes the send fail. The server then ends the reply.
+
+### Before the model has loaded
+
+The server accepts connections while the model loads. Until the load is complete, every request gets this reply:
+
+```
+HTTP/1.1 503 Service Unavailable
+
+{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}
+```
+
+Poll `/health` until it returns `200`.
+
+## Errors
+
+After the load, errors have the OpenAI shape:
+
+```json
+{"error":{"message":"`messages` is required","type":"invalid_request_error","code":null}}
+```
+
+- `type` is `invalid_request_error` for a 4xx status and `server_error` for a 5xx status.
+- `code` is `null`, except for a prompt that is too long for the context:
+  `context_length_exceeded` on `/v1/chat/completions` and `exceed_context_size_error` on `/completion`.
+- A `500` carries the internal error name as `message` (for example `OutOfMemory`).
+- If the error happens after a stream has started, the server sends the same JSON object as one SSE event
+  (`data: {...}`). The HTTP status is then already `200`.
+
+Malformed message content on `/v1/chat/completions` gives `400` with one of these `message` values:
+
+| Message | Cause |
+|---|---|
+| `BadMessage` | A message has no `role`, or a role that is not `system`, `developer`, `user`, `assistant` or `tool`. |
+| `UnsupportedContent` | A content part has no `type`, or a `type` other than `text`, `image_url` or `image`; or `content` is not a string, a list or null. |
+| `BadToolArguments` | An assistant tool call has `arguments` that are not a JSON object, a JSON string of one, or a list of objects. |
+
+## GET /health
+
+```sh
+curl -s http://127.0.0.1:8080/health
+```
+
+```json
+{"status":"ok","images":true}
+```
+
+`images` is `true` when the server loaded the vision tower (the mmproj file). Only then can requests contain pictures.
+
+## GET /v1/models
+
+```sh
+curl -s http://127.0.0.1:8080/v1/models
+```
+
+```json
+{"object":"list","data":[{"id":"<model name>","object":"model","owned_by":"mote"}]}
+```
+
+- `id` is the `general.name` key of the GGUF file. If the file has no such key, `id` is the file name
+  without the shard suffix and without `.gguf`.
+- `owned_by` is a fixed string in `src/api.zig`.
+
+## POST /v1/chat/completions
+
+### Minimal request
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Name three prime numbers."}]}'
+```
+
+The server does not read the `Content-Type` header. It parses every body as JSON.
+
+### Request fields that the server uses
+
+| Field | Effect |
+|---|---|
+| `messages` | Required. A list. See [Messages](#messages). |
+| `stream` | `true`: server-sent events. Default `false`. |
+| `stream_options.include_usage` | `true`: one extra chunk with `usage` before `[DONE]`. |
+| `max_completion_tokens`, `max_tokens` | Limit on generated tokens. `max_completion_tokens` wins when both are set. The limit counts reasoning tokens, content tokens and tool call tokens. No limit by default, except the context. |
+| `temperature` | Default: the model file's `general.sampling.temp`, else `1.0`. `0` or less: always the likeliest token. |
+| `top_k` | Default: the model file's `general.sampling.top_k`, else `0`. `0`: no top-k cut. |
+| `top_p` | Default: the model file's `general.sampling.top_p`, else `1.0`. |
+| `seed` | Seed of the random generator. The server uses the absolute value. Default: taken from the clock. |
+| `stop` | A string or a list of strings. See [Stop sequences](#stop-sequences). |
+| `tools` | A list of function tools. See [Tool calls](#tool-calls). |
+| `tool_choice` | Only `"none"` has an effect: the server then leaves the tools out of the prompt. |
+| `parallel_tool_calls` | `false`: the reply ends after the first complete tool call. Default `true`. |
+| `reasoning_effort` | See [Reasoning](#reasoning). |
+| `enable_thinking`, `chat_template_kwargs.enable_thinking` | `false` turns reasoning off. |
+| `logprobs`, `top_logprobs` | See [Log probabilities](#log-probabilities). |
+| `n` | Must be `1` (or absent). Any other value gives `400`. |
+| `response_format` | Only `{"type":"text"}` is accepted. Any other `type` gives `400` (no JSON mode, no JSON schema). |
+| `id_slot` | See [Conversation slots](#conversation-slots). Not an OpenAI field; llama-server uses this name. |
+
+The sampler applies its steps in this order: top-k, then temperature, then top-p.
+The sampler sees only the 64 likeliest tokens of each step. So `top_k` values above 64 act as 64.
+
+### Request fields that the server ignores
+
+The server ignores every field that the table above does not list. Examples: `model`, `frequency_penalty`,
+`presence_penalty`, `logit_bias`, `min_p`, `user`, `metadata`, `store`, `service_tier`.
+A `null` value counts as absent for every top-level field.
+
+### Messages
+
+Each message is an object with `role` and `content`.
+
+| Role | Rendering |
+|---|---|
+| `system` | A system turn. |
+| `developer` | The same as `system`. |
+| `user` | A user turn. |
+| `assistant` | A past assistant turn. It may have `reasoning_content` (or `reasoning`) and `tool_calls`. |
+| `tool` | A tool result. Use `tool_call_id` to tie it to a call. |
+
+`content` can be:
+
+- a string;
+- `null` or absent (an empty turn);
+- a list of parts. A part is a string, `{"type":"text","text":"..."}`, or an image part
+  (see [Images](#images)).
+
+The server always starts the prompt with its own system turn: `Reasoning effort is set to <level>.`
+The tool list goes into that turn. Your own system messages follow as separate system turns.
+
+Consecutive `tool` messages are put in the order of the calls in the assistant message before them,
+matched by `tool_call_id` (or `id`). If one of them has a missing or unknown id, the run keeps its input order.
+
+The text of a message is data. A control token in it (for example `<|im_end|>`) stays plain text and
+does not end the turn.
+
+### Reasoning
+
+Qwen4 writes a thought before its answer. The server returns the thought in `reasoning_content`,
+apart from `content`.
+
+| Request | Level |
+|---|---|
+| no `reasoning_effort` | `high` |
+| `"off"`, `"none"` | off |
+| `"minimal"`, `"low"` | `low` |
+| `"xhigh"`, `"max"` | `xhigh` |
+| any other string (`"medium"`, `"high"`, ...) | `high` |
+| `enable_thinking: false` (top level or in `chat_template_kwargs`) | off, whatever `reasoning_effort` says |
+
+At level off, the prompt closes the think block, so the reply has no `reasoning_content`.
+The thought counts against `max_tokens`. A small `max_tokens` can end the reply before any `content`.
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"reasoning_effort":"off","max_tokens":200,
+       "messages":[{"role":"user","content":"Say hello in one word."}]}'
+```
+
+### Response (no stream)
+
+```json
+{
+  "id": "chatcmpl-00000001",
+  "created": 1766000000,
+  "model": "<model name>",
+  "object": "chat.completion",
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "2, 3 and 5.",
+      "reasoning_content": "..."
+    },
+    "finish_reason": "stop"
+  }],
+  "usage": {
+    "prompt_tokens": 31,
+    "completion_tokens": 120,
+    "total_tokens": 151,
+    "prompt_tokens_details": {"cached_tokens": 0}
+  }
+}
+```
+
+- `id` is `chatcmpl-` and a request counter in hexadecimal. The counter starts again at each server start.
+- `reasoning_content` is there only when the thought is not empty.
+- `content` is `null` when the reply has tool calls and no text.
+- `completion_tokens` does not count the token that ended the reply.
+- `cached_tokens` is the number of prompt tokens that the server did not run again (see
+  [Conversation slots](#conversation-slots)).
+
+`finish_reason`:
+
+| Value | When |
+|---|---|
+| `stop` | The model ended the reply, or a stop sequence matched. |
+| `tool_calls` | The model ended the reply and the reply has at least one tool call. |
+| `length` | The token limit or the end of the context stopped the reply. |
+
+### Streaming
+
+With `"stream": true`, the response is `text/event-stream`. Each event is one line `data: <json>`
+and a blank line. The stream ends with `data: [DONE]`, then the server closes the connection.
+
+```sh
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"stream":true,"stream_options":{"include_usage":true},
+       "messages":[{"role":"user","content":"Count to five."}]}'
+```
+
+The events come in this order:
+
+1. A first chunk with `"delta":{"role":"assistant","content":""}`.
+2. Chunks with `"delta":{"reasoning_content":"..."}` while the model thinks.
+3. Chunks with `"delta":{"content":"..."}` for the answer.
+4. One chunk per tool call, with `"delta":{"tool_calls":[{...}]}`. Each tool call comes whole in one chunk,
+   with `index`, `id`, `type`, `function.name` and the complete `function.arguments`. The server does not
+   stream the arguments in parts.
+5. A last chunk with `"delta":{}` and `finish_reason` set.
+6. With `include_usage`: a chunk with `"choices":[]` and `usage`.
+7. `data: [DONE]`.
+
+Every chunk has `id`, `created`, `model` and `"object":"chat.completion.chunk"`. Before the last chunk,
+`finish_reason` is `null`.
+
+Text comes out only when it is final:
+
+- The server holds back the leading and trailing whitespace of each part (thought, answer).
+- It holds back an incomplete UTF-8 character until the next token completes it.
+- It holds back a tail of the answer that may be the start of a stop sequence.
+
+So a chunk can hold more than one token of text, and some tokens produce no chunk.
+
+### Stop sequences
+
+- `stop` applies to the answer text only. It does not apply to the thought or to tool calls.
+- The matched stop sequence and all text after it are not in the reply.
+- A match ends the reply with `finish_reason` `stop`.
+- There is no limit on the number of stop sequences. An empty string is ignored. A list item that is not a
+  string is ignored.
+
+### Tool calls
+
+Send tools in the OpenAI form:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "reasoning_effort":"low",
+  "tools":[{"type":"function","function":{
+    "name":"get_time",
+    "description":"Current time in a time zone",
+    "parameters":{"type":"object","properties":{"zone":{"type":"string"}},"required":["zone"]}}}],
+  "messages":[{"role":"user","content":"What time is it in UTC?"}]
+}'
+```
+
+A tool can also be a bare function schema (`{"name":...,"parameters":...}`) or `{"function":{...}}`
+without `type`. The server wraps both forms as `{"type":"function","function":...}`.
+
+A reply with a call:
+
+```json
+"message": {
+  "role": "assistant",
+  "content": null,
+  "reasoning_content": "...",
+  "tool_calls": [{
+    "id": "call_000000020",
+    "type": "function",
+    "function": {"name": "get_time", "arguments": "{\"zone\":\"UTC\"}"}
+  }]
+},
+"finish_reason": "tool_calls"
+```
+
+- `id` is `call_`, the request counter as 8 hexadecimal digits, then the call's position in the reply.
+- `arguments` is the text of a JSON object.
+- The model writes each parameter value as text. The server turns it into JSON with the tool's schema:
+  - A parameter of type `string` stays a string. If the type is a list that has `"string"`, it stays a string.
+  - A parameter of type `boolean` becomes `true` or `false` when the text is `true` or `false` in any case.
+  - Any other value becomes the JSON it parses as. If it does not parse, it becomes a string.
+- A call that the model does not close before the reply ends is dropped.
+- The server does not check the arguments against the schema. It does not force a call:
+  `tool_choice` values `"required"` and `{"type":"function",...}` act as `"auto"`.
+
+Send the result back as a `tool` message after the assistant message with the call:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "tools":[{"type":"function","function":{"name":"get_time",
+    "parameters":{"type":"object","properties":{"zone":{"type":"string"}}}}}],
+  "messages":[
+    {"role":"user","content":"What time is it in UTC?"},
+    {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+      "function":{"name":"get_time","arguments":"{\"zone\":\"UTC\"}"}}]},
+    {"role":"tool","tool_call_id":"call_1","content":"12:00"}
+  ]
+}'
+```
+
+In a past assistant message, `arguments` can be a JSON string (the OpenAI form), an object, or a list of
+objects. Send back the `reasoning_content` of past turns if you have it. The prompt then matches the tokens
+that the slot holds, and the server does not run them again.
+
+### Log probabilities
+
+With `"logprobs": true`, the reply has `logprobs.content`: one entry per generated token.
+
+```json
+{"token":"Hello","logprob":-0.012345,"bytes":[72,101,108,108,111],
+ "top_logprobs":[{"token":"Hello","logprob":-0.012345,"bytes":[...]}, ...]}
+```
+
+- `top_logprobs` has `top_logprobs` entries (0 to 20; values outside are clamped), likeliest first.
+- `logprob` comes from the raw logits at temperature 1, before top-k and top-p.
+- `token` is the token's vocabulary string, not decoded text. A byte-level token can look different from
+  the text it stands for.
+- There is an entry for every generated token: thought tokens, answer tokens, tool call tokens and control
+  tokens (for example `</think>`). So the entries do not line up with `content` alone.
+- In a stream, each chunk carries the entries of the tokens since the chunk before it.
+- With the speed profile, the output head is requantized to q4_1 at load. The log probabilities then come
+  from that head, not from the head in the model file.
+
+### Images
+
+Images need the vision tower (`--mmproj <file>`, or an `mmproj*.gguf` file next to the model).
+Check `GET /health`: `images` must be `true`.
+
+An image part is one of:
+
+```json
+{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0..."}}
+{"type":"image_url","image_url":"data:image/png;base64,iVBORw0..."}
+{"type":"image","image":"data:image/png;base64,iVBORw0..."}
+```
+
+- The URL must be a `data:` URL with `;base64,`. The server does not fetch `http` or `https` URLs.
+- Any format that macOS ImageIO decodes is accepted (for example PNG and JPEG). The MIME type in the URL
+  is not checked.
+- One picture may be 16384 pixels on a side and 67,108,864 pixels in total at most.
+- One request may hold 32 pictures at most.
+- `detail` is ignored.
+
+```sh
+IMG=$(base64 -i photo.jpg | tr -d '\n')
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":[
+        {"type":"text","text":"What is in this picture?"},
+        {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,'"$IMG"'"}}]}]}'
+```
+
+For a large picture the body can be longer than the shell's argument limit. Then write the JSON to a file
+and send it with `-d @request.json`.
+
+The server keeps the encoded rows of the last 32 pictures. A picture that comes again (the same bytes)
+is not encoded again. A picture counts as many prompt tokens as it has rows. The fewest rows a picture can
+have depends on the vision tower. The server refuses a prompt that cannot fit the context even with that
+fewest number.
+
+Image errors (all `400`):
+
+| Message | Cause |
+|---|---|
+| `images need the model's vision tower: start mote with --mmproj` | No vision tower is loaded. |
+| ``an image must be a base64 `data:` URL of a picture ImageIO reads`` | Not a base64 `data:` URL, bad base64, or bytes ImageIO cannot decode. |
+| `a picture may be at most 16384 pixels on a side and 67108864 pixels in all` | The picture is too large. |
+| `a request may hold at most 32 pictures` | More than 32 pictures. |
+| `two pictures of this request share an image id: send them in separate requests` | Two different pictures in one request have the same 31-bit id (about one chance in 2^31 per pair). |
+
+### Conversation slots
+
+The server keeps the token state of up to 4 conversations, one per slot (`--slots N`, 1 to 4, default 4).
+Each slot takes the memory of a whole context.
+
+For each request the server picks a slot:
+
+1. If the request has `id_slot` (0 to the slot count minus 1), it uses that slot.
+2. Else, if a slot shares more than half of the prompt as a prefix, it uses the slot with the longest shared prefix.
+3. Else it uses the slot that was used least recently.
+
+The server runs only the part of the prompt after the shared prefix. `usage.prompt_tokens_details.cached_tokens`
+shows the shared part. An `id_slot` outside the range is ignored.
+
+Use `id_slot` for a side request that shares most of its prompt with a running conversation. Without it,
+the side request can take the conversation's slot and cut it back.
+
+### Context length
+
+The context is `--ctx N` tokens (131072 at most). Without `--ctx`, the server uses as many tokens as memory
+holds, 131072 at most. The startup line prints the value.
+
+A prompt of the context length or longer gives `400` with code `context_length_exceeded`:
+
+```json
+{"error":{"message":"the prompt is 140000 tokens, the context 131072 (--ctx)","type":"invalid_request_error","code":"context_length_exceeded"}}
+```
+
+When the reply reaches the end of the context, it ends with `finish_reason` `length`.
+
+## POST /completion
+
+This endpoint follows llama-server's `/completion` for clients that send token ids. `/completions` is
+the same endpoint. It does not decode text: `content` is always `""`. Use `/tokenize` to get ids.
+
+```sh
+curl -s http://127.0.0.1:8080/completion \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":[9707,11,1879],"n_predict":16,"temperature":0}'
+```
+
+(The ids in this example are placeholders. Get real ids from `/tokenize`.)
+
+### Request fields that the server uses
+
+| Field | Effect |
+|---|---|
+| `prompt` | Required. A non-empty list of token ids, each below the vocabulary size. A string prompt gives `400`. |
+| `n_predict` | Token limit. Negative or absent: no limit. |
+| `stream` | `true`: server-sent events. |
+| `temperature`, `top_k`, `top_p`, `seed` | As on `/v1/chat/completions`. |
+| `min_p` | Default `0` (off). |
+| `samplers` | Order of the sampler steps: names from `top_k`, `top_p`, `min_p`, `temperature`, and `penalties` as the first name only. Default: `top_k`, `top_p`, `min_p`, `temperature`, with penalties first. |
+| `repeat_last_n` | Tokens the penalties look back over. Default 64. `-1`: the whole context. |
+| `repeat_penalty`, `frequency_penalty`, `presence_penalty` | llama.cpp's penalties. Defaults `1`, `0`, `0` (no effect). They apply only when `samplers` is absent or starts with `penalties`. |
+| `logit_bias` | A list of `[token id, bias]` pairs. Bias `false` bans the token. The object form is not accepted. |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length` | llama.cpp's DRY rule. Defaults `0` (off), `1.75`, `2`. |
+| `dry_open`, `dry_close` | Not llama.cpp fields. Token ids that start and end a thought. When both are set, the DRY rule reads only the thought's text. |
+| `multimodal_data` | A list of base64 `data:` URLs, one per `<\|image_pad\|>` id in `prompt`, in prompt order. |
+| `id_slot` | As on `/v1/chat/completions`. |
+
+Penalties and the DRY rule look at the tokens that the slot holds, prompt included. They skip picture rows.
+
+### Fields that the server refuses
+
+These give `400` instead of being ignored: `json_schema`, a non-empty `grammar`, a non-empty `stop`,
+`n_probs` above 0, a `samplers` name not in the list above.
+The server ignores all other fields.
+
+### Response
+
+Without a stream:
+
+```json
+{"tokens":[1234,5678,151645],"content":"","stop":true,"stop_type":"eos","tokens_evaluated":3,
+ "timings":{"cache_n":0,"prompt_n":3,"prompt_ms":12.000,"prompt_per_second":250.000,
+            "predicted_n":3,"predicted_ms":30.000,"predicted_per_second":100.000,
+            "draft_n":2,"draft_n_accepted":1,"draft_repeat_n":0,"draft_repeat_n_accepted":0}}
+```
+
+(The numbers in this example are made up to show the shape.)
+
+- `tokens`: the generated ids. When the model ends the reply, its stop token is the last id.
+- `stop_type`: `eos` when the model ended the reply, `limit` when `n_predict` or the context stopped it.
+- `tokens_evaluated`: the prompt length, picture rows included.
+- `timings.cache_n`: prompt tokens the slot already held. `prompt_n`: prompt tokens that ran.
+- `timings.predicted_n`: generated tokens, the stop token included.
+- `draft_*`: present only when drafts were checked. `draft_n` is the number of draft positions checked,
+  `draft_n_accepted` the ones whose sampled token was the draft. The `draft_repeat_*` pair counts the same
+  for drafts copied from earlier text.
+
+With `"stream": true`, each token is one event:
+
+```
+data: {"tokens":[1234],"content":"","stop":false}
+```
+
+A stop token comes in its own event, like the others. The last event has the fields of the
+no-stream response with `"tokens":[]`. The stream has no `[DONE]` line.
+
+### Prompt too long
+
+```json
+{"error":{"message":"request (140000 tokens) exceeds the available context size (131072 tokens), try increasing it","type":"invalid_request_error","code":"exceed_context_size_error"}}
+```
+
+## POST /tokenize
+
+```sh
+curl -s http://127.0.0.1:8080/tokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"Hello, world"}'
+```
+
+```json
+{"tokens":[...]}
+```
+
+- `content` must be a string.
+- `parse_special` (default `true`): control token strings in `content` (for example `<|im_start|>`) become
+  their ids. With `false` they stay plain text.
+- `add_special` has no effect: Qwen4 adds no BOS token.
+- This endpoint does not wait for the engine lock. It answers while a generation runs.
+
+## Using OpenAI client libraries
+
+Set the base URL to `http://127.0.0.1:8080/v1` and any API key. The server does not read the
+`Authorization` header. `reasoning_content` is not an OpenAI field; read it from the raw response if your
+client drops it. **Not confirmed**: no OpenAI client library was run against the server for this page.
+
+## Not supported
+
+- More than one choice (`n` > 1).
+- JSON mode, JSON schema output, grammars.
+- Forced tool calls (`tool_choice` `"required"` or a named function).
+- Image URLs other than base64 `data:` URLs.
+- Audio and video input.
+- `/v1/completions` (the OpenAI text completion endpoint), `/v1/embeddings`, `/v1/responses`.
+- Listening on any address other than `127.0.0.1`.
