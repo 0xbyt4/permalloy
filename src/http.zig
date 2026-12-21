@@ -37,6 +37,9 @@ pub const Conn = struct {
         const target = parts.next() orelse return error.BadRequest;
         var content_length: usize = 0;
         var expect_continue = false;
+        var host: ?[]const u8 = null;
+        var origin: ?[]const u8 = null;
+        var content_type: ?[]const u8 = null;
         while (lines.next()) |line| {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const name = line[0..colon];
@@ -44,15 +47,31 @@ pub const Conn = struct {
             if (std.ascii.eqlIgnoreCase(name, "content-length")) content_length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return error.LengthRequired;
             if (std.ascii.eqlIgnoreCase(name, "expect") and std.ascii.eqlIgnoreCase(value, "100-continue")) expect_continue = true;
+            // A header sent twice is refused: which copy a proxy or browser meant cannot be known.
+            if (std.ascii.eqlIgnoreCase(name, "host")) host = if (host == null) value else return error.BadRequest;
+            if (std.ascii.eqlIgnoreCase(name, "origin")) origin = if (origin == null) value else return error.ForbiddenOrigin;
+            if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = if (content_type == null) value else return error.UnsupportedMediaType;
         }
         if (content_length > 512 << 20) return error.BodyTooLarge;
+        // Judged now, while the header slices point into `buf`; refused once the body is in, as a socket closed with
+        // bytes unread is reset and the client would lose the refusal.
+        const admitted = admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
         if (expect_continue) self.send("HTTP/1.1 100 Continue\r\n\r\n"); // curl waits a second for this before a large body
         // `method` and `target` are offsets into `buf`, which the body reads below may move.
         const method_len = method.len;
         const target_at = method.len + 1;
         const target_len = (std.mem.indexOfScalar(u8, target, '?') orelse target.len);
         while (buf.items.len < head_end + content_length) try self.recvInto(gpa, &buf, head_end + content_length - buf.items.len);
+        try admitted;
         return .{ .method = buf.items[0..method_len], .path = buf.items[target_at..][0..target_len], .body = buf.items[head_end..][0..content_length] };
+    }
+
+    /// The port this connection came in on: the server's own.
+    fn localPort(self: *const Conn) ?u16 {
+        var addr: c.sockaddr.in = undefined;
+        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+        if (c.getsockname(self.fd, @ptrCast(&addr), &len) != 0 or addr.family != c.AF.INET) return null;
+        return std.mem.bigToNative(u16, addr.port);
     }
 
     fn recvInto(self: *Conn, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), want: usize) !void {
@@ -104,14 +123,57 @@ pub const Conn = struct {
     }
 };
 
+/// Whether a request may reach the server on `port`, from its headers. The server listens on 127.0.0.1 only, but a
+/// web page in a browser on this Mac can still send requests to it: through a name of its own that resolves to
+/// 127.0.0.1 (DNS rebinding), or as a cross-site form or `fetch` with a body the server would take as JSON.
+/// - Host must be a loopback name with the server's port: a rebound name is refused (error.ForbiddenHost).
+///   No Host at all is malformed (error.BadRequest), as HTTP/1.1 requires one.
+/// - Origin, when a browser sends one, must be a loopback origin (error.ForbiddenOrigin).
+/// - A POST must say its body is `application/json` (error.UnsupportedMediaType). A browser sends that type
+///   cross-site only after a CORS preflight, which fails, as the server sends no CORS headers.
+pub fn admit(method: []const u8, host: ?[]const u8, origin: ?[]const u8, content_type: ?[]const u8, port: u16) !void {
+    const h = host orelse return error.BadRequest;
+    if (!loopbackAuthority(h, port)) return error.ForbiddenHost;
+    if (origin) |o| {
+        const rest = if (std.ascii.startsWithIgnoreCase(o, "http://"))
+            o["http://".len..]
+        else if (std.ascii.startsWithIgnoreCase(o, "https://"))
+            o["https://".len..]
+        else
+            return error.ForbiddenOrigin;
+        if (!loopbackAuthority(rest, null)) return error.ForbiddenOrigin;
+    }
+    if (std.mem.eql(u8, method, "POST")) {
+        const t = content_type orelse return error.UnsupportedMediaType;
+        const media = std.mem.trim(u8, t[0 .. std.mem.indexOfScalar(u8, t, ';') orelse t.len], " \t");
+        if (!std.ascii.eqlIgnoreCase(media, "application/json")) return error.UnsupportedMediaType;
+    }
+}
+
+/// `authority` is `127.0.0.1`, `localhost` or `[::1]`, followed by `:port` (any port when `port` is null). Without
+/// a port it stands for port 80.
+fn loopbackAuthority(authority: []const u8, port: ?u16) bool {
+    for ([_][]const u8{ "127.0.0.1", "localhost", "[::1]" }) |name| {
+        if (authority.len < name.len or !std.ascii.eqlIgnoreCase(authority[0..name.len], name)) continue;
+        const rest = authority[name.len..];
+        if (rest.len == 0) return port == null or port.? == 80;
+        if (rest[0] != ':') continue;
+        const given = std.fmt.parseInt(u16, rest[1..], 10) catch return false;
+        return port == null or given == port.?;
+    }
+    return false;
+}
+
 fn reason(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         503 => "Service Unavailable",
         else => "Internal Server Error",
     };
@@ -196,4 +258,71 @@ test "listen binds to the loopback address only" {
     var len: c.socklen_t = @sizeOf(c.sockaddr.in);
     try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fd, @ptrCast(&addr), &len));
     try std.testing.expectEqual(@as(u32, 0x7F000001), std.mem.bigToNative(u32, addr.addr));
+}
+
+test "Host must name a loopback address with the server's port" {
+    const ok = [_][]const u8{ "127.0.0.1:8080", "localhost:8080", "LocalHost:8080", "[::1]:8080" };
+    for (ok) |h| try admit("GET", h, null, null, 8080);
+    const rebound = [_][]const u8{ "evil.example:8080", "127.0.0.1.evil.example:8080", "localhost.evil.example", "127.0.0.1:8081", "localhost:80800", "localhost:", "127.0.0.1", "0.0.0.0:8080", "127.0.0.2:8080", "" };
+    for (rebound) |h| try std.testing.expectError(error.ForbiddenHost, admit("GET", h, null, null, 8080));
+    try std.testing.expectError(error.BadRequest, admit("GET", null, null, null, 8080));
+    // Without a port a Host means port 80.
+    try admit("GET", "localhost", null, null, 80);
+}
+
+test "an Origin a browser sends must be a loopback origin, on any port" {
+    for ([_][]const u8{ "http://127.0.0.1:8080", "http://localhost:3000", "https://localhost", "http://[::1]:5173" }) |o|
+        try admit("GET", "127.0.0.1:8080", o, null, 8080);
+    for ([_][]const u8{ "null", "http://evil.example", "http://localhost.evil.example", "https://127.0.0.1.evil.example:8080", "file://", "localhost:8080", "" }) |o|
+        try std.testing.expectError(error.ForbiddenOrigin, admit("GET", "127.0.0.1:8080", o, null, 8080));
+}
+
+test "a POST must carry application/json; other methods need no type" {
+    for ([_][]const u8{ "application/json", "Application/JSON", "application/json; charset=utf-8", " application/json ;charset=utf-8" }) |t|
+        try admit("POST", "127.0.0.1:8080", null, t, 8080);
+    for ([_][]const u8{ "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/jsonp", "" }) |t|
+        try std.testing.expectError(error.UnsupportedMediaType, admit("POST", "127.0.0.1:8080", null, t, 8080));
+    try std.testing.expectError(error.UnsupportedMediaType, admit("POST", "127.0.0.1:8080", null, null, 8080));
+    try admit("GET", "127.0.0.1:8080", null, null, 8080);
+}
+
+test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a real socket, after its body" {
+    const gpa = std.testing.allocator;
+    const server = try listen(0);
+    defer _ = c.close(server);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(server, @ptrCast(&addr), &len));
+    const port = std.mem.bigToNative(u16, addr.port);
+    const Case = struct { head: []const u8, body: []const u8 = "", want: anyerror!void };
+    const cases = [_]Case{
+        .{ .head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n", .want = {} },
+        .{ .head = "GET /health HTTP/1.1\r\nHost: rebound.example:{d}\r\n", .want = error.ForbiddenHost },
+        .{ .head = "GET /health HTTP/1.1\r\n", .want = error.BadRequest },
+        .{ .head = "GET /health HTTP/1.1\r\nHost: localhost:{d}\r\nOrigin: http://evil.example\r\n", .want = error.ForbiddenOrigin },
+        .{ .head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n", .body = "{}", .want = error.UnsupportedMediaType },
+        .{ .head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n", .body = "{}", .want = {} },
+    };
+    for (cases) |case| {
+        const client = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        defer _ = c.close(client);
+        const to = c.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+        try std.testing.expectEqual(@as(c_int, 0), c.connect(client, @ptrCast(&to), @sizeOf(c.sockaddr.in)));
+        var buf: [512]u8 = undefined;
+        // Every case's head has at most one `{d}`; the ones without take no argument.
+        const head = if (std.mem.indexOf(u8, case.head, "{d}")) |at|
+            try std.fmt.bufPrint(&buf, "{s}{d}{s}\r\n{s}", .{ case.head[0..at], port, case.head[at + 3 ..], case.body })
+        else
+            try std.fmt.bufPrint(&buf, "{s}\r\n{s}", .{ case.head, case.body });
+        try std.testing.expectEqual(@as(isize, @intCast(head.len)), c.send(client, head.ptr, head.len, 0));
+        const accepted = c.accept(server, null, null);
+        defer _ = c.close(accepted);
+        var conn = Conn{ .fd = accepted };
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        if (case.want) |_| {
+            const req = try conn.read(arena.allocator());
+            try std.testing.expectEqualStrings(case.body, req.body);
+        } else |e| try std.testing.expectError(e, conn.read(arena.allocator()));
+    }
 }
