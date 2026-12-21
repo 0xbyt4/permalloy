@@ -48,9 +48,18 @@ class BenchTest(unittest.TestCase):
         result = json.loads(out)
         self.assertEqual(result["model"], "fake-model")
         self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed"})
+        code, out, err = run(["--url", self.url, "--runs", "2", "--workloads", "turns", "--tag", "t"])
+        self.assertEqual(code, 0, err)
+        # The fake server sends the reply back word for word, so turn 2 reads all of turn 1 from its cache.
+        for r in json.loads(out)["workloads"]["turns"]["runs"]:
+            self.assertEqual(r["reuse_share"], 1.0)
+            self.assertEqual(r["turn2_reread_tokens"], 0)
+            self.assertEqual(r["turn1_tool_calls"], 1)
         for name, w in result["workloads"].items():
+            if name == "turns":
+                continue
             for r in w["runs"]:
-                self.assertEqual(r["cached_tokens"], 0, name)
+                self.assertLessEqual(r["cached_tokens"], 2, name)  # the role and "Request" before the tag
                 self.assertEqual(r["completion_tokens"], 40, name)
                 if name == "long":
                     continue
@@ -95,7 +104,7 @@ class BenchTest(unittest.TestCase):
         run(["--url", self.url, "--runs", "1", "--workloads", "long", "--warmup", "0", "--tag", "same"])
         first = list(self.server.requests)
         self.server.requests.clear()
-        self.server.seen.clear()
+        self.server.kept.clear()
         run(["--url", self.url, "--runs", "1", "--workloads", "long", "--warmup", "0", "--tag", "same"])
         self.assertEqual(first, self.server.requests)
 
@@ -196,6 +205,37 @@ class BenchTest(unittest.TestCase):
 
 
 class EdgeTest(unittest.TestCase):
+    def test_turns_send_the_reply_back_and_see_what_the_cache_lost(self):
+        server = fake.serve(reply_tokens=30, reasoning_tokens=20)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", "turns", "--model", "m", "--warmup", "0"])
+            self.assertEqual(code, 0, err)
+            r = json.loads(out)["workloads"]["turns"]["runs"][0]
+            first, second = server.requests[0], server.requests[1]
+            # Turn 2: turn 1's messages, the reply with its thought and its call, and the tool's answer.
+            self.assertEqual(second["messages"][:-2], first["messages"])
+            sent, tool = second["messages"][-2:]
+            self.assertEqual(sent["reasoning_content"].split(), [f"r{i}" for i in range(20)])
+            self.assertEqual(sent["tool_calls"][0]["function"]["name"], "write_file")
+            self.assertEqual(tool["role"], "tool")
+            self.assertEqual(tool["tool_call_id"], sent["tool_calls"][0]["id"])
+            self.assertEqual(second["max_tokens"], 1)
+            self.assertEqual(r["turn1_completion_tokens"], 50)
+            self.assertEqual(r["reuse_share"], 1.0)
+            # Without the thought, the cache breaks where it began: the reply after it is read again.
+            server.requests.clear()
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", "turns", "--model", "m", "--warmup", "0", "--drop-reasoning"])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("reasoning_content", server.requests[1]["messages"][-2])
+            r = json.loads(out)["workloads"]["turns"]["runs"][0]
+            self.assertLess(r["reuse_share"], 1.0)
+            self.assertGreaterEqual(r["turn2_reread_tokens"], 50)
+            self.assertTrue(json.loads(out)["drop_reasoning"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_draft_counters_are_recorded(self):
         server = fake.serve(reply_tokens=10, drafts=True)
         try:
