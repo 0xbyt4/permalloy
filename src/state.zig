@@ -256,8 +256,10 @@ pub const Slot = struct {
             // room. The draft is copied from the text where a copy makes more tokens a millisecond than the head's
             // draft (no pass of the head to pay for), else it is the head's. Without the head, a copy or none.
             const limit = @min(room, md.draft_rows);
+            // OPENMX_COPY_MAX (bench): the copy may fill more rows than the head's drafts do (no pass of the head).
+            const copy_limit = if (md.copy_max != 0 and limit >= 2) @min(room, md.copy_max) else limit;
             const by_head = if (!md.hp.mtp or limit < 2) Plan{ .n = 1, .rate = 1 } else self.fastest(&self.comes, self.draftMs(), limit);
-            const by_copy = if (no_copy or limit < 2) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(limit, 1 + found));
+            const by_copy = if (no_copy or limit < 2) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(copy_limit, 1 + found));
             self.copying = by_copy.n > 1 and by_copy.rate > by_head.rate;
             n = if (self.copying) by_copy.n else if (md.hp.mtp) limit else 1;
         } else {
@@ -1139,6 +1141,7 @@ const RH = struct {
         max_rows: usize = 0,
         chain: f32 = 0,
         rows_adapt: model.RowsAdapt = .off,
+        copy_max: usize = 0,
         copy_rows: bool = false,
         copy_window: usize = copy_window,
         /// The rows every forward is set to (0: the policy's), and the passes of the head made.
@@ -1577,6 +1580,34 @@ test "adapted rows climb back once the drafts come again" {
     try std.testing.expect(high > 3);
 }
 
+test "copied drafts past the draft rows give the same greedy tokens in fewer forwards" {
+    var forwards: [2]usize = undefined;
+    var most: [2]usize = undefined;
+    var tokens: [2][600]u32 = undefined;
+    for ([_]usize{ 0, model.slots }, 0..) |copy_max, k| {
+        var fm = RH.Fake{ .slots = model.slots, .copy_max = copy_max };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
+        var last: ?u32 = null;
+        most[k] = 0;
+        for (&tokens[k]) |*t| {
+            t.* = try RH.step(&slot, &fm, &s, last);
+            most[k] = @max(most[k], slot.drafted);
+            last = t.*;
+        }
+        forwards[k] = fm.narrow_forwards;
+        std.debug.print("fixed, copy_max {d}: forwards {d}, most drafts a forward {d}, drafts made {d} came {d}\n", .{ copy_max, fm.narrow_forwards, most[k], slot.made, slot.came });
+    }
+    try std.testing.expectEqualSlices(u32, &tokens[0], &tokens[1]);
+    // Off, a forward has one draft at most; on, the greedy text's repeat fills more rows and takes fewer forwards.
+    try std.testing.expectEqual(@as(usize, 1), most[0]);
+    try std.testing.expect(most[1] > 1);
+    try std.testing.expect(forwards[1] < forwards[0]);
+}
+
 /// Wide copy rounds over the copy toy (`RH.copyTarget`): a prompt of the toy's cycle with two of its edits, then a
 /// reply. `wide`: `Model.wide` (0: no wide rounds); `force`: `Slot.force_wide`.
 const WT = struct {
@@ -1728,6 +1759,68 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
         if (c.force == 0) continue;
         try std.testing.expect(fm.wide_forwards > trials / 2 and w.breaks > trials / 10 and w.again > trials / 10 and ended_inside > trials / 10);
         try std.testing.expect(model.clock.wide_settles > trials / 50);
+    }
+}
+
+test "copied drafts past the draft rows keep the sequences' distribution" {
+    // The copy toy under the fixed policy (no set rows, no wide rounds) with OPENMX_COPY_MAX: the copy's rates start
+    // high every reply, so forwards of 3 and more rows run and their later drafts are verified.
+    const Case = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32 };
+    const cases = [_]Case{
+        .{ .name = "copy_max 6 T1.0", .temperature = 1.0, .top_k = 0, .top_p = 1 },
+        .{ .name = "copy_max 6 T0.8 top_p0.9", .temperature = 0.8, .top_k = 0, .top_p = 0.9 },
+    };
+    const trials = 200_000;
+    for (cases, 0..) |c, ci| {
+        var fm = RH.Fake{ .slots = model.slots, .toy = .copy, .copy_max = model.slots };
+        var sl = WT.slot();
+        var s = sample.Sampler{ .temperature = c.temperature, .top_k = c.top_k, .top_p = c.top_p, .rng = .init(700 + ci) };
+        const want = WT.expected(&s);
+        var got: [WT.cells]f64 = @splat(0);
+        var deep: [model.slots]usize = @splat(0);
+        for (0..trials) |_| {
+            sl.copy_comes = @splat(@splat(0.95));
+            try WT.start(&sl, &fm);
+            var last: ?u32 = null;
+            var idx: usize = 0;
+            for (0..WT.L) |_| {
+                const t = try RH.step(&sl, &fm, &s, last);
+                deep[sl.row] += 1;
+                idx = idx * RH.V + t;
+                last = t;
+            }
+            got[idx] += 1;
+        }
+        var chi: f64 = 0;
+        var df: usize = 0;
+        var pool_e: f64 = 0;
+        var pool_g: f64 = 0;
+        for (want, got) |w, g| {
+            const e = w * @as(f64, @floatFromInt(trials));
+            if (w == 0) {
+                if (g != 0) return error.ImpossibleSequence;
+                continue;
+            }
+            if (e < 5) {
+                pool_e += e;
+                pool_g += g;
+                continue;
+            }
+            chi += (g - e) * (g - e) / e;
+            df += 1;
+        }
+        if (pool_e > 0) {
+            chi += (pool_g - pool_e) * (pool_g - pool_e) / pool_e;
+            df += 1;
+        }
+        df -= 1;
+        const d: f64 = @floatFromInt(df);
+        const a = 2.0 / (9.0 * d);
+        const crit = d * std.math.pow(f64, 1 - a + 3.09 * @sqrt(a), 3);
+        std.debug.print("copy rows [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; tokens read at row 0..5: {any}; forwards {d}\n", .{ c.name, chi, df, crit, deep, fm.narrow_forwards });
+        try std.testing.expect(chi <= crit);
+        // Tokens read at rows 2 and 3, behind 2 and 3 drafts that stood: forwards of 3 and 4 rows ran.
+        try std.testing.expect(deep[2] > trials / 50 and deep[3] > trials / 100);
     }
 }
 
