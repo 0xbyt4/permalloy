@@ -30,6 +30,7 @@ ZIG=/path/to/zig-0.17.1/zig ./build.sh
 | `./build.sh bench` | Bench build, which reads the `OPENMX_*` settings from the environment (`src/bench.zig`) | `out/openmx-bench` |
 | `./build.sh test` | Unit tests (see [TESTING.md](TESTING.md)). No model. No kernel runs, but some tests open the Metal device. | none |
 | `./build.sh kernels` | Kernel tests (`tests/quants.zig`). They run on the GPU with synthetic weights. No model. | none |
+| `./build.sh check` | Runs `build`, `bench`, `test` and `kernels`, then every `bench/test_*.py` and `tests/test_*.py`. Every step runs even after one fails. The last line is `check: all N steps passed` or `check: FAILED: <steps>`, and the exit status is 1 on a failure. It uses the GPU (see [TESTING.md](TESTING.md)). | `out/openmx`, `out/openmx-bench` |
 | `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |
 | `./build.sh help` | Shows the list of targets | none |
 
