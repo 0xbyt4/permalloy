@@ -88,7 +88,11 @@ pub const Macro = struct { name: []const u8, value: i64 };
 /// Every buffer of the process, kept resident (macOS 15 on, else null). The system otherwise lets go of a buffer's
 /// memory a second or two after its last use, and the next forward waits a third of a second to get the weights'
 /// back. It lets go after GPU idle despite the standing request, so a thread asks again every second, as MLX's
-/// does (mlx/backend/metal/resident.cpp).
+/// does (mlx/backend/metal/resident.cpp). The set is asked for but is not the command queue's (`addResidencySet:`):
+/// a queue's set must be resident whole before any of its command buffers starts, and while a reply was decoded the
+/// next one then waited 5 to 370 ms (seen up to 4 s) at a tick of a driver timer of one second, from some four seconds
+/// after the last prefill on; a buffer of a queue with no set ran at once meanwhile. Metal makes the buffers a command
+/// buffer binds resident by itself. OPENMX_SET_ON_QUEUE (bench): the set is the queue's, as before.
 var resident: Id = null;
 var resident_lock: os.Mutex = .{};
 
@@ -118,7 +122,7 @@ pub const Device = struct {
             resident = msg(Id, dev, "newResidencySetWithDescriptor:error:", .{ desc, &err });
             if (resident != null) {
                 msg(void, resident, "requestResidency", .{});
-                msg(void, queue, "addResidencySet:", .{resident});
+                if (@import("model.zig").knob("OPENMX_SET_ON_QUEUE") != null) msg(void, queue, "addResidencySet:", .{resident});
                 (try std.Thread.spawn(.{}, stayResident, .{})).detach();
             }
         };
