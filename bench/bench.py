@@ -325,8 +325,8 @@ def summary(runs):
         values = [r[key] for r in runs if r[key] is not None]
         out[key] = {
             "median": round(statistics.median(values), 2) if values else None,
-            "min": min(values) if values else None,
-            "max": max(values) if values else None,
+            "min": round(min(values), 2) if values else None,
+            "max": round(max(values), 2) if values else None,
         }
     return out
 
