@@ -24,6 +24,17 @@ The examples use port 8080, the default. Change it with `--port N`.
 
 - The server listens on `127.0.0.1` only. There is no option to listen on another address.
 - There is no authentication and there are no CORS headers. Any local process can call the API.
+- The server refuses requests that a web page in a local browser could send. This blocks DNS rebinding and
+  cross-site requests:
+  - The `Host` header must be `127.0.0.1`, `localhost` or `[::1]`, followed by the server's port
+    (for example `Host: 127.0.0.1:8080`). Any other host gives `403`. A request without `Host` gives `400`.
+    A reverse proxy in front of the server must send one of these values.
+  - An `Origin` header, when present, must be a loopback origin: `http://` or `https://` followed by
+    `127.0.0.1`, `localhost` or `[::1]`, on any port. Any other origin, `null` included, gives `403`.
+  - A `POST` must have `Content-Type: application/json` (parameters such as `; charset=utf-8` are allowed).
+    A missing or other type gives `415`. Note: `curl -d` alone sends a form type; add
+    `-H 'Content-Type: application/json'`.
+  - A `Host`, `Origin` or `Content-Type` header sent twice is refused (`400`, `403` or `415`).
 - Each connection carries one request. Every response has `Connection: close`.
 - A request body needs a `Content-Length` header. A `Transfer-Encoding` header (chunked upload) gives `411`.
 - The request head may be 64 KiB at most. Past that limit the server returns `400`.
@@ -43,7 +54,8 @@ The examples use port 8080, the default. Change it with `--port N`.
 
 ### Before the model has loaded
 
-The server accepts connections while the model loads. Until the load is complete, every request gets this reply:
+The server accepts connections while the model loads. Until the load is complete, every request that passes the
+connection rules gets this reply (a refused request gets no reply; the server closes the connection):
 
 ```
 HTTP/1.1 503 Service Unavailable
@@ -70,6 +82,10 @@ After the load, errors have the OpenAI shape:
   reply. Send the request again later. The connection limit applies also while the model loads.
 - A `408` with the message `the request did not arrive in time` means that the request head and body took
   more than 60 seconds to arrive.
+- A request refused by the [connection rules](#connection-rules) gets one of these messages:
+  `403` "the Host header must be 127.0.0.1, localhost or [::1] with this server's port",
+  `403` "requests from web pages are only taken from a loopback origin",
+  `415` "a POST body must be sent as Content-Type: application/json".
 - If the error happens after a stream has started, the server sends the same JSON object as one SSE event
   (`data: {...}`). The HTTP status is then already `200`.
 
@@ -117,7 +133,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Name three prime numbers."}]}'
 ```
 
-The server does not read the `Content-Type` header. It parses every body as JSON.
+A `POST` without `Content-Type: application/json` gives `415` (see [Connection rules](#connection-rules)).
 
 ### Request fields that the server uses
 
@@ -370,8 +386,9 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
 - There is an entry for every generated token: thought tokens, answer tokens, tool call tokens and control
   tokens (for example `</think>`). So the entries do not line up with `content` alone.
 - In a stream, each chunk carries the entries of the tokens since the chunk before it.
-- With the speed profile, the output head is requantized to q4_1 at load. The log probabilities then come
-  from that head, not from the head in the model file.
+- With the `fast` profile (the default), the output head is requantized to q4_1 at load. The log probabilities
+  then come from that head, not from the head in the model file. With `--profile exact` they come from the
+  head in the model file.
 
 ### Images
 

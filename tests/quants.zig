@@ -1,6 +1,6 @@
 //! Mega test 1: every ggml type through every shape kernel against the CPU reference, on the ggml-checked fixtures
 //! and (MOTE_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
-//! Run with `./build.sh test`.
+//! Run with `./build.sh kernels`.
 const std = @import("std");
 const mote = @import("mote");
 const quants = mote.quants;

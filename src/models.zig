@@ -29,7 +29,7 @@ const unsloth = Source{
 
 const gsq_rco = Source{
     .repo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-    .revision = "97be0ad8caca2bdc547333da095d8551bc8019c2",
+    .revision = "38e9fe264223145a2c0b52e77d569da0a1161e9f",
     .tower = "mmproj-Qwen4-35B-A3B-BF16.gguf",
     .tower_bytes = 902822048,
     .shared_ple = "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
