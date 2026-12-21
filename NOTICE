@@ -54,15 +54,6 @@ mlx_vlm/models/qwen4_exp/qsa_nax.py` at d6b2b92), which adapts MLX's
 `steel/attn/nax.h` (Copyright (c) 2025 Apple Inc., MIT License).
 
 --------------------------------------------------------------------------------
-pi
-https://github.com/badlogic/pi-mono
-Licensed under the MIT License.
-
-The agent's four tools (`src/agent.zig`) carry pi's descriptions, parameters and
-replies, and its system prompt is pi's, less what is pi's own. The code is
-written from scratch.
-
---------------------------------------------------------------------------------
 ds4.c and the regex module
 https://github.com/antirez/ds4
 https://github.com/mrabarnett/mrab-regex

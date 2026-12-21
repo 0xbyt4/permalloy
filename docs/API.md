@@ -39,10 +39,16 @@ The examples use port 8080, the default. Change it with `--port N`.
 - A request body needs a `Content-Length` header. A `Transfer-Encoding` header (chunked upload) gives `411`.
 - The request head may be 64 KiB at most. Past that limit the server returns `400`.
 - The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
+- The bodies of all requests in progress may be 1 GiB together (by their `Content-Length`). A request past
+  that limit gets `503` with the message `server busy: too many requests at once`.
+- The server serves 64 connections at once. Connection 65 gets the same `503` and the server closes it.
+- One receive waits 10 seconds at most, and the whole request (head and body) must arrive in 60 seconds.
+  When a receive waits too long, the server closes the connection without a reply. When the 60 seconds
+  pass, the server returns `408`.
 - The server sends `100 Continue` when the client sends `Expect: 100-continue`.
 - The server ignores the query string (`?...`) of the path.
 - The server runs one generation at a time. Other generation requests wait for the engine lock.
-  There is no queue limit and no wait timeout.
+  There is no wait timeout. The waiting requests count toward the 64 connections.
 - When the client closes the connection, the server stops the work at the next prompt chunk or the next token.
 - A client that stops reading for 30 seconds makes the send fail. The server then ends the reply.
 
@@ -71,6 +77,11 @@ After the load, errors have the OpenAI shape:
 - `code` is `null`, except for a prompt that is too long for the context:
   `context_length_exceeded` on `/v1/chat/completions` and `exceed_context_size_error` on `/completion`.
 - A `500` carries the internal error name as `message` (for example `OutOfMemory`).
+- A `503` with the message `server busy: too many requests at once` means that the server was at its
+  connection limit or body budget (see [Connection rules](#connection-rules)). It is not the `Loading model`
+  reply. Send the request again later. The connection limit applies also while the model loads.
+- A `408` with the message `the request did not arrive in time` means that the request head and body took
+  more than 60 seconds to arrive.
 - A request refused by the [connection rules](#connection-rules) gets one of these messages:
   `403` "the Host header must be 127.0.0.1, localhost or [::1] with this server's port",
   `403` "requests from web pages are only taken from a loopback origin",

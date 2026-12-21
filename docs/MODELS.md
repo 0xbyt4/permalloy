@@ -53,7 +53,7 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 Start the engine with the path of part 1:
 
 ```
-out/openmx <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+out/openmx <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
 ```
 
 ### If you give no model path
@@ -79,6 +79,49 @@ The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hu
   this revision. They were not measured with this engine.
 - Licence: the GSQ-RCO repository and the base Qwen4-35B-A3B model are under the Apache License 2.0. Read the
   licence on the model card before you use the files.
+
+### Download the files by hand
+
+These steps fetch the three measured files with `curl`, which macOS includes. They use the same address
+pattern as the built-in downloader: `https://huggingface.co/<repository>/resolve/<revision>/<path in the
+repository>`. The download is about 57.4 GB. A download that stops goes on where it stopped when you run the
+same command again (`--continue-at -`).
+
+1. Make the model folder and its `ngram/` folder, and go into the model folder:
+
+   ```sh
+   mkdir -p ~/models/qwen4-gsq-rco/ngram
+   cd ~/models/qwen4-gsq-rco
+   ```
+
+2. Set the repository and the revision:
+
+   ```sh
+   BASE=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/38e9fe264223145a2c0b52e77d569da0a1161e9f
+   ```
+
+3. Download the weights, the vision tower and the n-gram table:
+
+   ```sh
+   curl --fail --location --continue-at - --output Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+       "$BASE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+   curl --fail --location --continue-at - --output mmproj-Qwen4-35B-A3B-BF16.gguf \
+       "$BASE/mmproj-Qwen4-35B-A3B-BF16.gguf"
+   curl --fail --location --continue-at - --output ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+       "$BASE/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+   ```
+
+4. Check the files as described in [How to check the files](#how-to-check-the-files). Use
+   `~/models/qwen4-gsq-rco` as `<model dir>`.
+
+5. Start the engine with the path of part 1:
+
+   ```sh
+   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+   ```
+
+The folder name `~/models/qwen4-gsq-rco` is an example. Any folder works, if the three files keep this layout.
+The engine does not search `~/models` on its own, so always give the path of part 1.
 
 ## How to check the files
 

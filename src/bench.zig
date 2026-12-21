@@ -1,4 +1,4 @@
-//! The bench build's root: mote with its measuring knobs (`model.bench`). Build it with `zig build-exe src/bench.zig`;
+//! The bench build's root: openmx with its measuring knobs (`model.bench`). Build it with `zig build-exe src/bench.zig`;
 //! the product build is `zig build-exe src/main.zig`, from the same commit.
 const main_zig = @import("main.zig");
 

@@ -16,7 +16,13 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
 ## Requirements
 
 - An Apple Silicon Mac. We measured openmx on one machine only: see [Measurements](#measurements).
+  [docs/HARDWARE.md](docs/HARDWARE.md) tells what the engine assumes about M1 to M4 GPUs and how it
+  divides the memory.
+- macOS 27. This is the only version that we tested. We do not know the minimum version yet: the engine
+  needs a Metal compiler that accepts Metal Shading Language 4.0.
 - Zig 0.17.1, installed before you build. The build script does not download anything.
+- The Xcode Command Line Tools, for the system frameworks and the linker.
+  [docs/BUILD.md](docs/BUILD.md) tells how to install Zig.
 - About 57.4 GB of free disk space for the model files.
 - Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB.
 
@@ -116,13 +122,10 @@ value wins when both are set.
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
-| `--agent` | run mote's terminal coding agent instead of the server (see below) |
 
 The server makes one reply at a time. Other requests wait.
 
-The `--agent` mode comes from mote. It reads, writes and edits files and runs shell commands without
-asking. Use it only in a folder where that is safe. [docs/SANDBOX.md](docs/SANDBOX.md) shows how to run
-openmx under a macOS sandbox profile.
+[docs/SANDBOX.md](docs/SANDBOX.md) shows how to run the server under a macOS sandbox profile.
 
 ## Measurements
 
@@ -176,7 +179,7 @@ These tests do not need a model file. [docs/TESTING.md](docs/TESTING.md) has the
 ## Layout
 
 ```
-src/       the engine, the API and mote's terminal agent
+src/       the engine and the API
 kernels/   Metal sources; the engine compiles them when it starts (it reads them from beside the binary)
 tests/     kernel tests and the scripts that need a model
 docs/      build, models, API, tuning, sandbox and testing guides

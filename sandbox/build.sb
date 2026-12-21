@@ -1,0 +1,6 @@
+(version 1)
+; sandbox-exec profile for a build: everything the toolchain needs, but no network at all. A build that tries to
+; download something fails instead.
+;   sandbox-exec -f sandbox/build.sb <build command>
+(allow default)
+(deny network*)
