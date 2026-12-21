@@ -50,6 +50,10 @@ The examples use port 8080, the default. Change it with `--port N`.
 - The server runs one generation at a time. Other generation requests wait for the engine lock.
   There is no wait timeout. The waiting requests count toward the 64 connections.
 - When the client closes the connection, the server stops the work at the next prompt chunk or the next token.
+  A connection reset counts the same. A client that only shuts its sending side after the request (a half-close)
+  also counts as gone, because the server cannot tell it from a full close. The engine lock is then free for the
+  next request. The cut reply stays in its slot as a reply that ended at that token, the same as one cut by
+  `max_tokens`, so a later request that shares its tokens can reuse them.
 - A client that stops reading for 30 seconds makes the send fail. The server then ends the reply.
 
 ### Before the model has loaded

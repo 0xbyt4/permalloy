@@ -520,3 +520,78 @@ test "a connection past the limit gets a 503 and the others go on" {
     hold.open.store(true, .release);
     while (connections.load(.monotonic) > 0) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
 }
+
+test "gone: an open client is not gone, even with more bytes waiting; a close or a reset is" {
+    {
+        var p = try testPair();
+        defer _ = c.close(p.client);
+        defer _ = c.close(p.conn.fd);
+        try std.testing.expect(!p.conn.gone());
+        // Bytes past the request (a pipelined second request) are no hang-up.
+        _ = c.send(p.client, "GET / HTTP/1.1\r\n", 16, 0);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expect(!p.conn.gone());
+    }
+    {
+        var p = try testPair();
+        defer _ = c.close(p.conn.fd);
+        _ = c.close(p.client);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expect(p.conn.gone());
+    }
+    {
+        var p = try testPair();
+        defer _ = c.close(p.conn.fd);
+        // A close with a zero linger sends a reset, as a killed client's kernel does.
+        const hard = c.linger{ .onoff = 1, .linger = 0 };
+        _ = c.setsockopt(p.client, c.SOL.SOCKET, c.SO.LINGER, &hard, @sizeOf(c.linger));
+        _ = c.close(p.client);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expect(p.conn.gone());
+    }
+}
+
+test "gone: a client that shuts its sending side counts as gone, so generation stops for it" {
+    // HTTP clients do not half-close after a request; one that does is taken for one that hung up.
+    var p = try testPair();
+    defer _ = c.close(p.client);
+    defer _ = c.close(p.conn.fd);
+    _ = c.shutdown(p.client, c.SHUT.WR);
+    _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+    try std.testing.expect(p.conn.gone());
+}
+
+test "a send to a client that hung up, or that stops reading past the send timeout, marks the connection dead" {
+    const one: c_int = 1;
+    {
+        var p = try testPair();
+        defer _ = c.close(p.conn.fd);
+        _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        _ = c.close(p.client);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        // The first send may still fit the socket's buffer; the reset it draws fails a later one.
+        for (0..50) |_| {
+            p.conn.event("{}");
+            if (p.conn.dead) break;
+            _ = c.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
+        }
+        try std.testing.expect(p.conn.dead);
+        try std.testing.expect(p.conn.gone());
+    }
+    {
+        var p = try testPair();
+        defer _ = c.close(p.client);
+        defer _ = c.close(p.conn.fd);
+        _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        // The server's own patience is 30 s (`accept`); a short one here.
+        const patience = c.timeval{ .sec = 0, .usec = 200 * 1000 };
+        _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));
+        var block: [64 << 10]u8 = undefined;
+        @memset(&block, 'x');
+        const t0 = os.nowNs();
+        // The client reads nothing: the buffers fill, then a send waits out the timeout and fails.
+        while (!p.conn.dead and os.nowNs() - t0 < 10 * std.time.ns_per_s) p.conn.event(&block);
+        try std.testing.expect(p.conn.dead);
+        try std.testing.expect(os.nowNs() - t0 < 5 * std.time.ns_per_s);
+    }
+}
