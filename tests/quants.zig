@@ -1097,12 +1097,13 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
     if (!g.dev.matrixUnits()) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(23);
     const rng = prng.random();
-    // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's; outputs ragged against a
+    // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's, with the codebook types whose
+    // grid the kernel stages in threadgroup memory beside its tiles; outputs ragged against a
     // simdgroup's 32, and enough of them that K is not split (the head's 248,320), or few (a few hundred), and a
     // multiple of 32, which splits K among a threadgroup's simdgroups.
     const k = 2048;
     const most = 128;
-    inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16 }) |ty| {
+    inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16, GgmlType.iq2_s, GgmlType.iq2_xs, GgmlType.iq3_s }) |ty| {
         for ([_]usize{ 40_000 + 13, 300, 256 }) |n| {
             const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
             defer w.deinit();
