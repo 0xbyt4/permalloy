@@ -1,5 +1,5 @@
-//! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) as a coding agent in the terminal, or behind an OpenAI
-//! chat-completions endpoint.
+//! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1, or, with
+//! `--agent`, as a coding agent in the terminal.
 const std = @import("std");
 /// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how mote
 /// runs (MOTE_ROWS, MOTE_SKIP, MOTE_SHARE, MOTE_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
@@ -24,9 +24,11 @@ const tui = @import("tui.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--no-agent [--port N] [--slots N]]
-    \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
-    \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N] [--agent]
+    \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
+    \\         --agent: a coding agent in this terminal instead; it reads, writes and edits files and runs shell
+    \\                  commands without asking first, with access to every file this user can reach
+    \\         --no-agent: accepted for older scripts; the API is the default
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
@@ -78,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     var mtp = true;
     var vision_on = true;
     var port: u16 = 8080;
-    var in_agent = true;
+    var in_agent = false;
     var mmproj: ?[]const u8 = null;
     var ple: ?[]const u8 = null;
     var slots: usize = state.max_slots;
@@ -99,6 +101,8 @@ pub fn main(init: std.process.Init) !void {
             warm_table = false;
         } else if (std.mem.eql(u8, arg, "--no-copy")) {
             copy_drafts = false;
+        } else if (std.mem.eql(u8, arg, "--agent")) {
+            in_agent = true;
         } else if (std.mem.eql(u8, arg, "--no-agent")) {
             in_agent = false;
         } else {

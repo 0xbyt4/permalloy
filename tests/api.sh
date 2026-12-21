@@ -23,7 +23,7 @@ python3 -I tests/api.py $port $ctx /tmp/mote-api-test.log
 # The agent: a task that takes each of its tools.
 dir=$(mktemp -d)
 echo "Write $dir/cubes.py that prints the squares of 1 to 5, one a line, and run it. Then make it print their cubes with the edit tool, run it again, and read the file back." |
-    ./out/mote "$model" --profile exact --ctx $ctx >"$dir/out" 2>"$dir/err"
+    ./out/mote "$model" --profile exact --agent --ctx $ctx >"$dir/out" 2>"$dir/err"
 got=$(python3 -I "$dir/cubes.py" | tr '\n' ' ')
 # A call the turn opens with follows the prompt mark on its line.
 for tool in write bash edit read; do grep -Eq "^(> )?$tool " "$dir/out" || got="no $tool call"; done
