@@ -614,6 +614,25 @@ pub const State = struct {
         return .{ .gdn = self.gdn, .hist = self.hist, .gdn_at = slot * md.hp.gdnState(), .hist_at = slot * md.hp.histBytes() };
     }
 
+    /// The first `n` tokens of `from` as this state's: their ids, their places and their per-token histories (keys,
+    /// values, indexer keys and the pooled keys of the whole blocks among them), copied on the GPU. The recurrent state
+    /// is the caller's to set (`restore` from a mark after `n` tokens).
+    pub fn copyPrefix(self: *State, gpa: std.mem.Allocator, md: *const Model, from: *const State, n: usize) !void {
+        const hp = md.hp;
+        self.ids.clearRetainingCapacity();
+        try self.ids.appendSlice(gpa, from.ids.items[0..n]);
+        self.where.clearRetainingCapacity();
+        try self.where.appendSlice(gpa, from.where.items[0..@min(n, from.where.items.len)]);
+        if (n > 0) {
+            md.dev.copy(self.kv_k, 0, from.kv_k, 0, n * hp.kvStride() * 2);
+            md.dev.copy(self.kv_v, 0, from.kv_v, 0, n * hp.kvStride() * 2);
+            md.dev.copy(self.idx_k, 0, from.idx_k, 0, n * hp.idxStride() * 2);
+        }
+        if (n / hp.compress > 0) md.dev.copy(self.idx_b, 0, from.idx_b, 0, n / hp.compress * hp.idxStride() * 2);
+        // Other tokens than this state's own: `seen` reads the conversation again.
+        self.far_upto = std.math.maxInt(usize);
+    }
+
     /// Back to `pos` tokens, where the recurrent state was `from` (null: none, no tokens).
     pub fn restore(self: *State, md: *const Model, from: ?Recurrent, pos: usize) void {
         // The n-gram window needs no clearing: the conv never reads before the first token.
