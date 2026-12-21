@@ -27,24 +27,29 @@ folder does not contain them. To limit the agent, run it as a user that has no a
 
 ## Run the server in the sandbox
 
-`server.sb` denies everything that it does not allow. It needs four parameters. Give real paths, without symlinks.
+`server.sb` denies everything that it does not allow. It needs five parameters. Give real paths, without
+symlinks, except for `KERNELS_LINK`.
 
 | Parameter | Value |
 |---|---|
-| `BINARY` | the `mote` binary |
-| `KERNELS` | the `kernels` folder beside the binary |
+| `BINARY` | the binary, for example `out/mote` |
+| `KERNELS` | the real path of the `kernels` folder beside the binary |
+| `KERNELS_LINK` | `<the binary's folder>/kernels`. `./build.sh` makes this path a symlink to the repository's `kernels` folder. The engine opens its kernels through it. If it is a real folder, give the same path as `KERNELS`. |
 | `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`) and the n-gram table (`ngram/`) |
 | `USER_CACHE` | the user's cache folder: `getconf DARWIN_USER_CACHE_DIR`, without the last `/` |
 
-1. Put the model files in one folder, for example `models/qwen4`.
-2. Run the server:
+1. Build the engine with `./build.sh`.
+2. Put the model files in one folder, for example `models/qwen4`.
+3. Run the server:
 
 ```sh
-BIN=$(realpath ./mote)
+BIN=$(realpath out/mote)
 MODELS=$(realpath models/qwen4)
 CACHE=$(getconf DARWIN_USER_CACHE_DIR)
 sandbox-exec -f sandbox/server.sb \
-  -D BINARY="$BIN" -D KERNELS="$(dirname "$BIN")/kernels" \
+  -D BINARY="$BIN" \
+  -D KERNELS="$(realpath "$(dirname "$BIN")/kernels")" \
+  -D KERNELS_LINK="$(dirname "$BIN")/kernels" \
   -D MODEL_DIR="$MODELS" -D USER_CACHE="${CACHE%/}" \
   "$BIN" "$MODELS/<model>-00001-of-00002.gguf" --port 8080
 ```
@@ -55,7 +60,8 @@ In this profile:
 - The server can write no file.
 - The server can accept connections. It cannot open a connection to any address, 127.0.0.1 included.
 - The server cannot start another program. The agent mode and the model download do not work in this profile.
-- Metal can compile the kernels. The shader compiler is a system service outside the sandbox.
+- The profile allows the lookup of Metal's shader compiler, a system service outside the sandbox. The engine
+  compiles its kernels with it when it loads.
 
 A rule in a profile cannot name 127.0.0.1 alone: `localhost` in a rule means every address of this Mac. The profile
 allows connections to all addresses of this Mac. The server itself binds to 127.0.0.1 only.

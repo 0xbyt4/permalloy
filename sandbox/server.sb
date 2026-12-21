@@ -3,7 +3,8 @@
 ;
 ; Start (all paths are real paths, without symlinks; see docs/SANDBOX.md):
 ;   sandbox-exec -f sandbox/server.sb \
-;     -D BINARY=<the mote binary> -D KERNELS=<its kernels folder> \
+;     -D BINARY=<the mote binary> -D KERNELS=<its kernels folder, as a real path> \
+;     -D KERNELS_LINK=<the binary's folder>/kernels \
 ;     -D MODEL_DIR=<a folder that holds the model, the vision tower and the n-gram table> \
 ;     -D USER_CACHE="$(getconf DARWIN_USER_CACHE_DIR)" \
 ;     <the mote binary> <model.gguf> --port 8080 ...
@@ -34,6 +35,10 @@
 ; Reads: the program, its kernels folder and the model folder. The engine opens the shards after the first, the
 ; n-gram table and the vision tower by name inside that folder. No other file outside the system paths of system.sb.
 (allow file-read* (literal (param "BINARY")) (subpath (param "KERNELS")) (subpath (param "MODEL_DIR")))
+; The engine opens its kernels as <the binary's folder>/kernels/<file>. The build makes that path a symlink to the
+; repository's kernels folder; the symlink itself must be readable for the open to follow it. When the kernels folder
+; beside the binary is a real folder, KERNELS_LINK and KERNELS are the same path.
+(allow file-read* (literal (param "KERNELS_LINK")))
 ; Metadata (stat, no contents) of the folders above the program and above the model folder: Metal looks at the
 ; program's folder, and the engine looks for the n-gram table and the vision tower one folder above the model.
 (allow file-read-metadata (path-ancestors (param "BINARY")) (path-ancestors (param "MODEL_DIR")))
