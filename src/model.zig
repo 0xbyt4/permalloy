@@ -1314,7 +1314,7 @@ pub const Model = struct {
     mx: ?[]const u8 = null,
     /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
     /// and the time it took, the kernels' compiling included.
-    mx_packed: std.AutoHashMapUnmanaged(struct { buf: usize, off: usize, group: usize }, Buf) = .empty,
+    mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
@@ -1948,6 +1948,9 @@ pub const Model = struct {
         std.debug.print("packed {d} weights for the matrix units: {d:.0} MB beside the model's, {d:.2} s\n", .{ md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
     }
 
+    /// Where a packed weight comes from, and the rows its layout groups.
+    const PackedKey = struct { buf: usize, off: usize, group: usize };
+
     /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
@@ -1957,7 +1960,10 @@ pub const Model = struct {
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
-        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) });
+        const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) };
+        // A build that only lists its kernels packs nothing.
+        if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
+        const gop = try md.mx_packed.getOrPut(md.gpa, key);
         if (!gop.found_existing) {
             const start = metal.hostSeconds();
             const buf = try md.dev.buffer(size);
@@ -2052,7 +2058,7 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(group[0] * group[1] * group[2] <= p.maxThreads());
+            std.debug.assert(p.id == null or group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -2940,7 +2946,19 @@ pub const Model = struct {
         return made;
     }
 
+    /// Every program, built twice: once to list the kernels, which are then compiled side by side, and once with them.
     fn buildAll(md: *Model) !void {
+        md.ker.list();
+        md.buildEach() catch |e| {
+            md.ker.compileListed() catch {};
+            return e;
+        };
+        try md.ker.compileListed();
+        md.dropPrograms();
+        try md.buildEach();
+    }
+
+    fn buildEach(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if (p.drafting() and !md.hp.mtp) continue;
@@ -2948,6 +2966,14 @@ pub const Model = struct {
             if (p == .wide and md.wide == 0) continue;
             _ = try md.program(p);
         }
+    }
+
+    fn dropPrograms(md: *Model) void {
+        for (&md.programs) |*slot| if (slot.*) |steps| {
+            for (steps) |step| md.gpa.free(step.binds);
+            md.gpa.free(steps);
+            slot.* = null;
+        };
     }
 
     /// OPENMX_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
@@ -2979,11 +3005,7 @@ pub const Model = struct {
         }
         cmds.commit();
         try cmds.wait();
-        for (&md.programs) |*slot| if (slot.*) |steps| {
-            for (steps) |step| md.gpa.free(step.binds);
-            md.gpa.free(steps);
-            slot.* = null;
-        };
+        md.dropPrograms();
         md.halfs_mode = .use;
         try md.buildAll();
         md.halfs_mode = .off;

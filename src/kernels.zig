@@ -132,6 +132,9 @@ pub const Kernels = struct {
     /// "file|NAME=v|..." -> pipeline.
     pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
     lock: os.Mutex = .{},
+    /// The kernels asked for since `list`, by the key of their pipeline.
+    listing: bool = false,
+    listed: std.StringArrayHashMapUnmanaged(struct { file: []const u8, macros: []const Macro }) = .empty,
     /// Pipelines compiled and the time spent compiling them (summed over threads), for OPENMX_TIMING's load line.
     compiled: usize = 0,
     compile_ns: u64 = 0,
@@ -545,19 +548,39 @@ pub const Kernels = struct {
     }
 
     /// The pipeline of function `file`'s stem in `file`.metal under `macros`, compiled on first use. Thread-safe.
+    /// Between `list` and `compileListed` a kernel not compiled yet is only listed, and the pipeline is empty.
     pub fn get(self: *Kernels, comptime file: []const u8, macros: []const Macro) !metal.Pipeline {
         var kbuf: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&kbuf);
+        const key = try keyOf(&kbuf, file, macros);
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.pipelines.get(key)) |p| return p;
+            if (self.listing) {
+                const gop = try self.listed.getOrPut(self.gpa, key);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try self.gpa.dupe(u8, key);
+                    gop.value_ptr.* = .{ .file = file, .macros = try self.gpa.dupe(Macro, macros) };
+                }
+                return .{ .id = null };
+            }
+        }
+        return self.compile(file, macros);
+    }
+
+    fn keyOf(buf: []u8, file: []const u8, macros: []const Macro) ![]const u8 {
+        var w: std.Io.Writer = .fixed(buf);
         try w.writeAll(file);
         for (macros) |m| try w.print("|{s}={d}", .{ m.name, m.value });
-        const key = w.buffered();
+        return w.buffered();
+    }
 
+    fn compile(self: *Kernels, file: []const u8, macros: []const Macro) !metal.Pipeline {
+        var kbuf: [512]u8 = undefined;
+        const key = try keyOf(&kbuf, file, macros);
+        var nbuf: [64]u8 = undefined;
         self.lock.lock();
-        if (self.pipelines.get(key)) |p| {
-            self.lock.unlock();
-            return p;
-        }
-        const src = self.source(file ++ ".metal") catch |e| {
+        const src = self.source(std.fmt.bufPrint(&nbuf, "{s}.metal", .{file}) catch unreachable) catch |e| {
             self.lock.unlock();
             return e;
         };
@@ -568,7 +591,7 @@ pub const Kernels = struct {
         const t0 = os.nowNs();
         var diag: []const u8 = "";
         // The kernels of packed weights read them as 4-bit tensors (`packs`).
-        const minor: usize = if (comptime std.mem.startsWith(u8, file, "mx_")) 1 else 0;
+        const minor: usize = if (std.mem.startsWith(u8, file, "mx_")) 1 else 0;
         const lib = self.dev.library(src, macros, minor, &diag) catch |e| {
             std.debug.print("kernel {s}: {s}\n", .{ key, diag });
             return e;
@@ -586,5 +609,39 @@ pub const Kernels = struct {
             gop.value_ptr.* = p;
         }
         return gop.value_ptr.*;
+    }
+
+    /// From here to `compileListed`, `get` lists the kernels asked for instead of compiling them one by one.
+    pub fn list(self: *Kernels) void {
+        self.listing = true;
+    }
+
+    /// Compiles the listed kernels, many at a time: Metal's compiler runs in processes of its own, and one kernel
+    /// after another keeps a single core busy for most of the load.
+    pub fn compileListed(self: *Kernels) !void {
+        self.listing = false;
+        defer {
+            for (self.listed.keys(), self.listed.values()) |key, k| {
+                self.gpa.free(key);
+                self.gpa.free(k.macros);
+            }
+            self.listed.clearAndFree(self.gpa);
+        }
+        const Work = struct {
+            ker: *Kernels,
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn one(ctx: ?*anyopaque, i: usize) callconv(.c) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx));
+                const k = w.ker.listed.values()[i];
+                _ = w.ker.compile(k.file, k.macros) catch w.failed.store(true, .monotonic);
+            }
+        };
+        var work = Work{ .ker = self };
+        self.dev.compileWide(true);
+        defer self.dev.compileWide(false);
+        os.parallelFor(self.listed.count(), &work, Work.one);
+        // `compile` has said which and why.
+        if (work.failed.load(.monotonic)) return error.KernelCompileFailed;
     }
 };
