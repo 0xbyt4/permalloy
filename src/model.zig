@@ -1352,11 +1352,15 @@ pub const Model = struct {
         return false;
     }
 
-    /// OPENMX_TWICE: whether `leaf` is one of the leaves to dispatch twice.
-    fn twiceOf(md: *const Model, leaf: []const u8) bool {
+    /// OPENMX_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
+    /// that starts with the block names that block's only: "blk.3.ssm_out" one layer's, "ssm_out" every layer's.
+    fn twiceOf(md: *const Model, prefix: []const u8, leaf: []const u8) bool {
         const list = md.twice orelse return false;
         var it = std.mem.tokenizeScalar(u8, list, ',');
-        while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
+        while (it.next()) |part| {
+            const rest = if (std.mem.startsWith(u8, part, "blk.")) (if (prefix.len > 0 and std.mem.startsWith(u8, part, prefix)) part[prefix.len..] else continue) else part;
+            if (std.mem.indexOf(u8, leaf, rest) != null) return true;
+        }
         return false;
     }
 
@@ -1507,7 +1511,7 @@ pub const Model = struct {
         /// inputs it does not write: a matvec's or a tile's output is a plain store (kernels/matvec.metal), so the
         /// second dispatch leaves the same bytes. The conv's matvec, which moves the conv state, is not built here.
         fn again(b: *Builder, leaf: []const u8, out: Buf, x: Buf) !void {
-            if (!b.md.twiceOf(leaf) or out.key() == x.key()) return;
+            if (!b.md.twiceOf(b.prefix, leaf) or out.key() == x.key()) return;
             var step = b.last().*;
             step.binds = try b.md.gpa.dupe(Bind, step.binds);
             try b.steps.append(b.md.gpa, step);
@@ -2803,12 +2807,17 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expect(exact.draft_below == null);
 }
 
-test "OPENMX_TWICE names leaves by parts of their names, as OPENMX_TILE does" {
+test "OPENMX_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {
     var md: Model = undefined;
     md.twice = null;
-    try std.testing.expect(!md.twiceOf("output.weight"));
+    try std.testing.expect(!md.twiceOf("", "output.weight"));
     md.twice = "ssm_out,output.weight";
-    try std.testing.expect(md.twiceOf("ssm_out.weight"));
-    try std.testing.expect(md.twiceOf("output.weight"));
-    try std.testing.expect(!md.twiceOf("attn_qkv_gate.weight"));
+    try std.testing.expect(md.twiceOf("blk.7.", "ssm_out.weight"));
+    try std.testing.expect(md.twiceOf("", "output.weight"));
+    try std.testing.expect(!md.twiceOf("blk.7.", "attn_qkv_gate.weight"));
+    md.twice = "blk.3.ffn_gate_exps";
+    try std.testing.expect(md.twiceOf("blk.3.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
 }
