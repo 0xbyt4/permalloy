@@ -193,6 +193,9 @@ pub const Trial = struct {
     programs: [][Program.count]?[]const Step,
     /// The recurrent state the forward started from.
     from: ?Recurrent = null,
+    from_base: ?Recurrent = null,
+    from_log: ?Buf = null,
+    from_whole: ?Recurrent = null,
     plain: []f32 = &.{},
     /// The variants' logits, `max_rows` rows each: compared once all have run, for the GPU not to idle ahead of one.
     got: []f32 = &.{},
@@ -310,6 +313,13 @@ pub const max_rows = kernels.MATVEC_MAX_ROWS;
 /// Tokens the chunk family's GatedDeltaNet recurrence takes at a time (kernels/gdn_scan.metal): where it can leave
 /// its state.
 pub const gdn_block = 64;
+/// OPENMX_GDN_LAZY: the rows of GatedDeltaNet updates a state's log holds, and from how many waiting ones a forward puts
+/// them into the base: up to `gdn_log_flush` - 1 and a forward's rows wait, and the next forward's rows join them.
+pub const gdn_log = 24;
+pub const gdn_log_flush = 8;
+comptime {
+    std.debug.assert(gdn_log >= gdn_log_flush - 1 + 2 * max_rows);
+}
 /// Most rows a chunk forward can take: kernels/model.h's MAX_ROWS, which sizes `Ctl`. A Mac with little memory runs
 /// shorter chunks (`Model.chunk_rows`).
 pub const max_chunk_rows = 8192;
@@ -604,6 +614,10 @@ pub const Ctl = extern struct {
     n: u32,
     keep: u32,
     cur: u32,
+    base: u32,
+    log_at: u32,
+    log_n: u32,
+    log_flush: u32,
     ids: [max_chunk_rows]u32,
     cos: [max_chunk_rows][rope_pairs]f32,
     sin: [max_chunk_rows][rope_pairs]f32,
@@ -726,13 +740,18 @@ pub const Hparams = struct {
     }
 
     /// Bytes of one GatedDeltaNet layer's state: the recurrent matrices, then the conv's last inputs.
-    fn gdnBytes(self: Hparams) usize {
+    pub fn gdnBytes(self: Hparams) usize {
         return 4 * (self.nv * self.dk * self.dk + (2 * self.nk + self.nv) * self.dk * (self.taps - 1));
     }
 
     /// Bytes of every GatedDeltaNet layer's state.
     pub fn gdnState(self: Hparams) usize {
         return (self.layers - self.layers / self.interval) * self.gdnBytes();
+    }
+
+    /// Bytes of a layer's log of updates (kernels/gdn_log.h): a row's decays, keys and steps, `gdn_log` rows.
+    pub fn gdnLogBytes(self: Hparams) usize {
+        return gdn_log * 4 * (self.nv + self.nk * self.dk + self.nv * self.dk);
     }
 
     /// Bytes of the n-gram conv's window, a token's streams after it (`State.hist`).
@@ -773,6 +792,14 @@ pub const State = struct {
     /// The n-gram conv's inputs of the last `reach` tokens, then the last token's streams as the trunk left them.
     hist: Buf,
     cur: u32 = 0,
+    /// OPENMX_GDN_LAZY (`Model.gdn_lazy`): GatedDeltaNet's matrices are those of slot `base` with updates of the log to
+    /// do to them: `log_n` from `log_at` on, then the last forward's `last_n` rows', of which `cur` + 1 count
+    /// (`waiting`). None waiting: slot `cur` is whole, and is the base.
+    log: Buf = .{ .id = null },
+    base: u32 = 0,
+    log_at: u32 = 0,
+    log_n: u32 = 0,
+    last_n: u32 = 0,
     /// Attention keys (normed, rope applied) and values.
     kv_k: Buf,
     kv_v: Buf,
@@ -794,7 +821,7 @@ pub const State = struct {
     /// What `init` allocates.
     pub fn bytes(md: *const Model) usize {
         const hp = md.hp;
-        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * (4 + farRow(md));
+        return md.slots * (hp.gdnState() + hp.histBytes()) + logBytes(md) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * (4 + farRow(md));
     }
 
     /// The bytes `far_embd` keeps an id: none without a draft chain on the GPU.
@@ -802,9 +829,46 @@ pub const State = struct {
         return if (md.gpu_chain) kernels.rowBytes(md.embd.ty, md.hp.dim) else 0;
     }
 
+    fn logBytes(md: *const Model) usize {
+        return if (md.gdn_lazy) md.hp.gdnState() / md.hp.gdnBytes() * md.hp.gdnLogBytes() else 0;
+    }
+
+    /// The updates that stand between the base and the state after slot `cur`'s row.
+    fn waiting(self: *const State, live: usize) u32 {
+        if (self.last_n == 0) return 0;
+        return self.log_n + if (self.cur + 1 == live) self.last_n else self.cur + 1;
+    }
+
+    /// What a lazy forward's `gdn_step` reads of the log, into its control block.
+    pub fn logCtl(self: *const State, live: usize, ctl: *Ctl) void {
+        const due = self.waiting(live);
+        ctl.base = self.base;
+        ctl.log_at = self.log_at;
+        ctl.log_n = due;
+        ctl.log_flush = @intFromBool(due >= gdn_log_flush);
+    }
+
+    /// The lazy forward under `ctl` left the updates of its `n` rows.
+    pub fn logged(self: *State, ctl: *const Ctl, n: u32) void {
+        self.log_n = ctl.log_n;
+        self.last_n = n;
+        if (ctl.log_flush == 0) return;
+        self.log_at = (self.log_at + ctl.log_n) % gdn_log;
+        self.log_n = 0;
+    }
+
+    /// Slot `slot` was written whole, and is the state now.
+    pub fn stands(self: *State, slot: u32) void {
+        self.cur = slot;
+        self.base = slot;
+        self.log_n = 0;
+        self.last_n = 0;
+    }
+
     pub fn init(md: *const Model) !State {
         const hp = md.hp;
         return .{
+            .log = if (md.gdn_lazy) try md.dev.buffer(logBytes(md)) else .{ .id = null },
             .gdn = try md.dev.buffer(md.slots * hp.gdnState()),
             .hist = try md.dev.buffer(md.slots * hp.histBytes()),
             .kv_k = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
@@ -879,7 +943,7 @@ pub const State = struct {
     pub fn restore(self: *State, md: *const Model, from: ?Recurrent, pos: usize) void {
         // The n-gram window needs no clearing: the conv never reads before the first token.
         if (from) |r| md.copyRecurrent(self.recurrent(md, 0), r) else md.dev.zero(self.gdn, md.hp.gdnState());
-        self.cur = 0;
+        self.stands(0);
         // Tokens may follow that are not the ones cut: `seen` reads the conversation again.
         if (pos < self.ids.items.len) self.far_upto = std.math.maxInt(usize);
         self.ids.shrinkRetainingCapacity(pos);
@@ -888,7 +952,7 @@ pub const State = struct {
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         self.ids.deinit(gpa);
         self.where.deinit(gpa);
-        inline for (@typeInfo(Slot).@"enum".fields) |f| @field(self, f.name).deinit();
+        inline for (@typeInfo(Slot).@"enum".fields) |f| if (@field(self, f.name).id != null) @field(self, f.name).deinit();
         if (self.far_embd) |b| b.deinit();
     }
 
@@ -900,7 +964,7 @@ pub const State = struct {
 };
 
 /// The state's buffers, by field name.
-const Slot = enum { gdn, kv_k, kv_v, idx_k, idx_b, hist, far };
+const Slot = enum { gdn, log, kv_k, kv_v, idx_k, idx_b, hist, far };
 
 /// One copy of the recurrent state: `Hparams.gdnState` and `histBytes` bytes from the offsets.
 pub const Recurrent = struct {
@@ -984,6 +1048,11 @@ fn markWaits(steps: []Step) void {
             n += 1;
         }
     }
+}
+
+/// Whether a knob is set to 0.
+fn turnedOff(comptime name: [:0]const u8) bool {
+    return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
 }
 
 /// OPENMX_DIAG_SKIP: whether `list` (parts of names, by commas) has a part of `name`, "=a" the whole of it; "+a,b" is
@@ -1303,7 +1372,7 @@ pub const Model = struct {
     mx: ?[]const u8 = null,
     /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
     /// and the time it took, the kernels' compiling included.
-    mx_packed: std.AutoHashMapUnmanaged(struct { buf: usize, off: usize, group: usize }, Buf) = .empty,
+    mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
@@ -1322,6 +1391,11 @@ pub const Model = struct {
     /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
     /// of a forward is what the leaf costs inside the forward (`twice`).
     twice: ?[]const u8 = null,
+    /// A decode forward leaves each row's update of GatedDeltaNet's state, not the state after each row (`State.log`).
+    /// The outputs are the same bits. OPENMX_GDN_LAZY=0 (bench) turns it off; in a variant of OPENMX_AB, for its forward. `settle` puts a state together (`copyState`).
+    gdn_lazy: bool = false,
+    settle: ?metal.Pipeline = null,
+    settle_ctl: ?Buf = null,
     /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
     /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
     attn_splits: usize = 0,
@@ -1625,12 +1699,13 @@ pub const Model = struct {
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
+        md.gdn_lazy = !turnedOff("OPENMX_GDN_LAZY");
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
         loadPhase("map and touch the weights", &phase);
-        if (tuning.repack) |spec| try md.repackWeights(spec);
+        try md.repackWeights(tuning.repack orelse "");
         loadPhase("repack", &phase);
         const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
         if (md.layer_dump >= 0) md.layer_rows = try md.dev.buffer(md.hp.layers * dump_rows * md.hp.layerDump() * 4);
@@ -1696,7 +1771,9 @@ pub const Model = struct {
 
     /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
     /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
-    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it).
+    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
+    /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
+    /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
     fn repackWeights(md: *Model, spec: []const u8) !void {
         const Class = struct { name: []const u8, leaves: []const []const u8 };
         const classes = [_]Class{
@@ -1745,6 +1822,21 @@ pub const Model = struct {
                 before += t.data.len;
             }
         }
+        var exact: usize = 0;
+        if (!turnedOff("OPENMX_ROUTER_BF16")) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!std.mem.startsWith(u8, name, "blk.") or !std.mem.endsWith(u8, name, ".ffn_gate_inp.weight") or t.ty != .f32) continue;
+            if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
+            const named = for (starts.items) |s| {
+                if (std.mem.eql(u8, s.name, name)) break true;
+            } else false;
+            if (named or !repack.fitsBf16(t.data)) continue;
+            const n: usize = @intCast(t.elems());
+            try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = .bf16, .from = 0, .count = n, .at = total });
+            try starts.append(md.gpa, .{ .name = name, .at = total, .ty = .bf16 });
+            total += (2 * n + 63) / 64 * 64;
+            before += t.data.len;
+            exact += 1;
+        };
         if (jobs.items.len == 0) return;
         const t0 = os.nowNs();
         const buf = try md.dev.hostBuffer(total);
@@ -1752,8 +1844,8 @@ pub const Model = struct {
         os.parallelFor(jobs.items.len, &ctx, RepackCtx.work);
         md.dev.publish(buf, 0, total);
         for (starts.items) |j| try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
-        std.debug.print("repack {s}: {d} tensors, {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
-            spec, starts.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
+        std.debug.print("repack {s}: {d} tensors ({d} routers as bf16, their values the same), {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
+            if (spec.len != 0) spec else "-", starts.items.len, exact, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
         });
     }
 
@@ -1991,6 +2083,9 @@ pub const Model = struct {
         std.debug.print("packed {d} weights for the matrix units: {d:.0} MB beside the model's, {d:.2} s\n", .{ md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
     }
 
+    /// Where a packed weight comes from, and the rows its layout groups.
+    const PackedKey = struct { buf: usize, off: usize, group: usize };
+
     /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
@@ -2000,7 +2095,10 @@ pub const Model = struct {
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
-        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) });
+        const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) };
+        // A build that only lists its kernels packs nothing.
+        if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
+        const gop = try md.mx_packed.getOrPut(md.gpa, key);
         if (!gop.found_existing) {
             const start = metal.hostSeconds();
             const buf = try md.dev.buffer(size);
@@ -2103,7 +2201,7 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(group[0] * group[1] * group[2] <= p.maxThreads());
+            std.debug.assert(p.id == null or group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -2194,7 +2292,6 @@ pub const Model = struct {
                 .low = hp.low,
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
-                .share = o.picks and knob("OPENMX_BANK_SHARE") != null and b.md.ker.shares(b.m, hp.picks),
                 .pair = o.pair != null,
                 .list = o.list,
             };
@@ -2401,11 +2498,14 @@ pub const Model = struct {
             if (!conv_in_matvec) try b.kernel("gdn_conv", &([_]Macro{ mac("CH", ch), mac("TAPS", hp.taps), mac("XS", qkvz.rows) } ++ slot), .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{
                 fx(0, s.qkvz), try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, b.ctl),
             });
-            const gdn_lanes: usize = @min(4, wide / hp.dk);
-            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, &.{
+            const gdn_lanes = gdnLanes(hp);
+            const lazy = md.gdn_lazy and !turnedOff("OPENMX_GDN_LAZY");
+            const step_binds = [_]Bind{
                 fx(0, s.qkvz),                         fx(1, s.ba),        try b.param(2, "ssm_a"),  try b.param(3, "ssm_dt.bias"),
                 try b.param(4, "ssm_norm.weight"), sl(5, .gdn, state), fx(6, s.gdn_out), fx(7, b.ctl),
-            });
+                sl(8, .log, index * hp.gdnLogBytes()),
+            };
+            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
@@ -2657,6 +2757,11 @@ pub const Model = struct {
             });
         }
     };
+
+    /// Lanes a value dim of `gdn_step`.
+    fn gdnLanes(hp: Hparams) usize {
+        return @min(4, wide / hp.dk);
+    }
 
     fn fx(index: u8, buf: Buf) Bind {
         return .{ .index = index, .src = .{ .fixed = buf } };
@@ -2986,7 +3091,19 @@ pub const Model = struct {
         return made;
     }
 
+    /// Every program, built twice: once to list the kernels, which are then compiled side by side, and once with them.
     fn buildAll(md: *Model) !void {
+        md.ker.list();
+        md.buildEach() catch |e| {
+            md.ker.compileListed() catch {};
+            return e;
+        };
+        try md.ker.compileListed();
+        md.dropPrograms();
+        try md.buildEach();
+    }
+
+    fn buildEach(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if (p.drafting() and !md.hp.mtp) continue;
@@ -2994,6 +3111,14 @@ pub const Model = struct {
             if (p == .wide and md.wide == 0) continue;
             _ = try md.program(p);
         }
+    }
+
+    fn dropPrograms(md: *Model) void {
+        for (&md.programs) |*slot| if (slot.*) |steps| {
+            for (steps) |step| md.gpa.free(step.binds);
+            md.gpa.free(steps);
+            slot.* = null;
+        };
     }
 
     /// OPENMX_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
@@ -3025,11 +3150,7 @@ pub const Model = struct {
         }
         cmds.commit();
         try cmds.wait();
-        for (&md.programs) |*slot| if (slot.*) |steps| {
-            for (steps) |step| md.gpa.free(step.binds);
-            md.gpa.free(steps);
-            slot.* = null;
-        };
+        md.dropPrograms();
         md.halfs_mode = .use;
         try md.buildAll();
         md.halfs_mode = .off;
@@ -3185,7 +3306,7 @@ pub const Model = struct {
         if (which == .chunk and ids.len <= small_cap) which = .chunk_small;
         if (out != 0) which = .wide;
         // A chunk starts from the first slot.
-        if (which.chunked() and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
+        if (which.chunked()) try md.toFirst(st);
 
         const c = hp.compress;
         const ctl = &md.ctl.as(Ctl)[0];
@@ -3193,6 +3314,7 @@ pub const Model = struct {
         ctl.n = @intCast(ids.len);
         ctl.keep = @intCast(if (keep == 0) ids.len else keep);
         ctl.cur = st.cur;
+        st.logCtl(md.slots, ctl);
         @memcpy(ctl.ids[0..ids.len], ids);
         st.where.shrinkRetainingCapacity(pos);
         for (ids, 0..) |id, m| {
@@ -3254,6 +3376,8 @@ pub const Model = struct {
         if (md.layer_rows != null and pos + ids.len <= dump_rows) md.dumpLayers(pos, ids);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
+        if (!md.gdn_lazy) return;
+        if (which.chunked()) st.stands(0) else st.logged(ctl, @intCast(ids.len));
     }
 
     /// OPENMX_HEADDUMP_W (bench): the output head the readout uses (repacked or the file's), as f16 rows of `dim`, to
@@ -3368,6 +3492,16 @@ pub const Model = struct {
         clock.on = false;
         defer clock.on = timed;
         md.copyRecurrent(t.from.?, cur);
+        // With updates waiting, the base and the log too: a forward may put some into the other.
+        const waits = st.last_n != 0;
+        if (waits) {
+            if (t.from_base == null) t.from_base = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+            if (t.from_log == null) t.from_log = try md.dev.buffer(st.log.len());
+            md.copyRecurrent(t.from_base.?, st.recurrent(md, st.base));
+            md.dev.copy(t.from_log.?, 0, st.log, 0, st.log.len());
+            if (t.from_whole == null) t.from_whole = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+            try md.copyState(t.from_whole.?, st);
+        }
         const size = n * md.hp.vocab;
         if (t.plain.len < size) t.plain = try md.gpa.realloc(t.plain, max_rows * md.hp.vocab);
         const most = max_rows * md.hp.vocab;
@@ -3393,7 +3527,13 @@ pub const Model = struct {
                 std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
                 Trial.active = null;
             };
+            // A variant without the log starts from the state put together.
+            if (waits and turnedOff("OPENMX_GDN_LAZY")) md.copyRecurrent(cur, t.from_whole.?);
             try md.run(which, st, pos, n, true, 0);
+            if (waits) {
+                md.copyRecurrent(st.recurrent(md, st.base), t.from_base.?);
+                md.dev.copy(st.log, 0, t.from_log.?, 0, st.log.len());
+            }
             md.copyRecurrent(cur, t.from.?);
             const got = md.scratch.logits.as(f32)[0..size];
             if (i == 0) {
@@ -3823,6 +3963,55 @@ pub const Model = struct {
         md.dev.copy(to.hist, to.hist_at, from.hist, from.hist_at, md.hp.histBytes());
     }
 
+    /// to = the recurrent state `st` stands on, put together where updates wait for it. `st` stays as it is.
+    pub fn copyState(md: *Model, to: Recurrent, st: *const State) !void {
+        if (st.last_n == 0) return md.copyRecurrent(to, st.recurrent(md, st.cur));
+        if (clock.on) clock.blits += 2;
+        try md.settleTo(st, to.gdn, to.gdn_at);
+        md.dev.copy(to.hist, to.hist_at, st.hist, st.cur * md.hp.histBytes(), md.hp.histBytes());
+    }
+
+    /// The state `st` stands on whole in its first slot, where a chunk forward starts.
+    pub fn toFirst(md: *Model, st: *State) !void {
+        if (st.last_n != 0) {
+            // The base may be that slot: it is made whole in its place.
+            try md.settleTo(st, st.gdn, 0);
+            if (st.cur != 0) md.dev.copy(st.hist, 0, st.hist, st.cur * md.hp.histBytes(), md.hp.histBytes());
+        } else if (st.cur != 0) md.copyRecurrent(st.recurrent(md, 0), st.recurrent(md, st.cur));
+        st.stands(0);
+    }
+
+    /// `st` stands on `from` in its slot `slot` (what `copyState` kept).
+    pub fn putState(md: *const Model, st: *State, slot: u32, from: Recurrent) void {
+        md.copyRecurrent(st.recurrent(md, slot), from);
+        st.stands(slot);
+    }
+
+    /// Every GatedDeltaNet layer's state of `st`, its updates done, into `out` from byte `at` on (kernels/gdn_settle.metal).
+    fn settleTo(md: *Model, st: *const State, out: Buf, at: usize) !void {
+        const hp = md.hp;
+        const pool = metal.Pool.open();
+        defer pool.close();
+        const lanes = gdnLanes(hp);
+        if (md.settle == null) md.settle = try md.ker.get("gdn_settle", &.{
+            mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("LANES", lanes), mac("LOG", gdn_log), mac("SLOT", hp.gdnState() / 4), mac("CONV", hp.gdnBytes() / 4 - hp.nv * hp.dk * hp.dk),
+        });
+        if (md.settle_ctl == null) md.settle_ctl = try md.dev.hostBuffer(16);
+        md.settle_ctl.?.as(u32)[0..4].* = .{ st.base, st.cur, st.log_at, st.waiting(md.slots) };
+        md.dev.publish(md.settle_ctl.?, 0, 16);
+        var cmds = md.dev.concurrent();
+        cmds.setPipeline(md.settle.?);
+        for (0..hp.gdnState() / hp.gdnBytes()) |i| {
+            cmds.setBuffer(st.gdn, i * hp.gdnBytes(), 0);
+            cmds.setBuffer(st.log, i * hp.gdnLogBytes(), 1);
+            cmds.setBuffer(out, at + i * hp.gdnBytes(), 2);
+            cmds.setBuffer(md.settle_ctl.?, 0, 3);
+            cmds.dispatch(.{ hp.nv + 1, 1, 1 }, .{ hp.dk * lanes, 1, 1 });
+        }
+        cmds.commit();
+        try cmds.wait();
+    }
+
     /// The recurrent state a chunk forward left for its `keep` row.
     pub fn kept(md: *const Model) Recurrent {
         return .{ .gdn = md.scratch.kept_gdn, .hist = md.scratch.kept_hist };
@@ -3836,8 +4025,7 @@ pub const Model = struct {
 
     /// Puts the state `saveWide` kept back as the one `st` stands on: its first slot.
     pub fn loadWide(md: *const Model, st: *State, from: Recurrent) void {
-        md.copyRecurrent(st.recurrent(md, 0), from);
-        st.cur = 0;
+        md.putState(st, 0, from);
     }
 
     /// The n-gram table rows of `ids` (which follow `past`) from its `from`-th on, a row per hash head, into `ngram_rows`: head h of order n

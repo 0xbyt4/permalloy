@@ -29,14 +29,23 @@ const GATHER_RPT = 4;
 const GATHER_SIMDGROUPS = 8;
 const GATHER_SIMDGROUPS_SIMD = 2;
 
-/// A bank's weight rows a simdgroup on GPUs with Dynamic Caching. OPENMX_BANK_RPT (bench): the rows of a bank without
-/// a pair (the down bank), where a model-free timing on an M5 Pro found 8 rows 4-9% faster than 4 at 1-8 tokens
-/// (iq3_s, iq3_xxs, iq2_s; 512 by 2048, 8 picks of 256 experts); the pair's stay 4, which timed best.
-fn bankRpt(pair: bool) usize {
+/// A bank's weight rows a simdgroup on GPUs with Dynamic Caching, `m` tokens a forward. 8 for a bank without a pair
+/// (the down bank) from 2 tokens on where that was measured (`timed`: matrix units and 20 cores): 0.04 to 0.25 ms less
+/// a forward of 2 to 6 rows in the running model, and no less at 1. The pair's stay 4, which timed best.
+/// OPENMX_BANK_RPT (bench): the rows of a bank without a pair, whatever the GPU and the tokens.
+fn bankRpt(pair: bool, m: usize, timed: bool) usize {
     if (pair) return GATHER_RPT;
-    const v = model.knob("OPENMX_BANK_RPT") orelse return GATHER_RPT;
-    const r = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return GATHER_RPT;
-    return if (r == 1 or r == 2 or r == 4 or r == 8) r else GATHER_RPT;
+    const own: usize = if (timed and m >= 2) 8 else GATHER_RPT;
+    const v = model.knob("OPENMX_BANK_RPT") orelse return own;
+    const r = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return own;
+    return if (r == 1 or r == 2 or r == 4 or r == 8) r else own;
+}
+
+test "a down bank's rows a simdgroup: 8 where they were timed, from 2 tokens on, 4 elsewhere" {
+    try std.testing.expectEqual(@as(usize, 8), bankRpt(false, 2, true));
+    try std.testing.expectEqual(@as(usize, 4), bankRpt(false, 1, true));
+    try std.testing.expectEqual(@as(usize, 4), bankRpt(false, 5, false));
+    try std.testing.expectEqual(@as(usize, 4), bankRpt(true, 5, true));
 }
 
 /// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). `bias` to `bias_add`: the
@@ -116,21 +125,26 @@ pub const Kernels = struct {
     gpa: std.mem.Allocator,
     dev: metal.Device,
     dir: []const u8,
+    /// The GPU's cores (0: unknown).
+    cores: usize = 0,
     /// File name -> source with its `#include "..."` lines resolved.
     sources: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// "file|NAME=v|..." -> pipeline.
     pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
     lock: os.Mutex = .{},
+    /// The kernels asked for since `list`, by the key of their pipeline.
+    listing: bool = false,
+    listed: std.StringArrayHashMapUnmanaged(struct { file: []const u8, macros: []const Macro }) = .empty,
     /// Pipelines compiled and the time spent compiling them (summed over threads), for OPENMX_TIMING's load line.
     compiled: usize = 0,
     compile_ns: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
         // OPENMX_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
-        if (model.knob("OPENMX_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
+        if (model.knob("OPENMX_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d), .cores = dev.cores() };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = try std.fmt.allocPrint(gpa, "{s}/kernels", .{try os.exeDir(&buf)});
-        return .{ .gpa = gpa, .dev = dev, .dir = dir };
+        return .{ .gpa = gpa, .dev = dev, .dir = dir, .cores = dev.cores() };
     }
 
     /// `file` with every `#include "x"` replaced by x's text (once per file, like `#pragma once`).
@@ -204,7 +218,7 @@ pub const Kernels = struct {
         // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
-        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (o.rpt != 0) o.rpt else if (!dyn) 8 else bankRpt(o.pair)) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (o.rpt != 0) o.rpt else if (!dyn) 8 else bankRpt(o.pair, o.m, nax and self.cores == 20)) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
@@ -534,19 +548,39 @@ pub const Kernels = struct {
     }
 
     /// The pipeline of function `file`'s stem in `file`.metal under `macros`, compiled on first use. Thread-safe.
+    /// Between `list` and `compileListed` a kernel not compiled yet is only listed, and the pipeline is empty.
     pub fn get(self: *Kernels, comptime file: []const u8, macros: []const Macro) !metal.Pipeline {
         var kbuf: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&kbuf);
+        const key = try keyOf(&kbuf, file, macros);
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.pipelines.get(key)) |p| return p;
+            if (self.listing) {
+                const gop = try self.listed.getOrPut(self.gpa, key);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try self.gpa.dupe(u8, key);
+                    gop.value_ptr.* = .{ .file = file, .macros = try self.gpa.dupe(Macro, macros) };
+                }
+                return .{ .id = null };
+            }
+        }
+        return self.compile(file, macros);
+    }
+
+    fn keyOf(buf: []u8, file: []const u8, macros: []const Macro) ![]const u8 {
+        var w: std.Io.Writer = .fixed(buf);
         try w.writeAll(file);
         for (macros) |m| try w.print("|{s}={d}", .{ m.name, m.value });
-        const key = w.buffered();
+        return w.buffered();
+    }
 
+    fn compile(self: *Kernels, file: []const u8, macros: []const Macro) !metal.Pipeline {
+        var kbuf: [512]u8 = undefined;
+        const key = try keyOf(&kbuf, file, macros);
+        var nbuf: [64]u8 = undefined;
         self.lock.lock();
-        if (self.pipelines.get(key)) |p| {
-            self.lock.unlock();
-            return p;
-        }
-        const src = self.source(file ++ ".metal") catch |e| {
+        const src = self.source(std.fmt.bufPrint(&nbuf, "{s}.metal", .{file}) catch unreachable) catch |e| {
             self.lock.unlock();
             return e;
         };
@@ -557,7 +591,7 @@ pub const Kernels = struct {
         const t0 = os.nowNs();
         var diag: []const u8 = "";
         // The kernels of packed weights read them as 4-bit tensors (`packs`).
-        const minor: usize = if (comptime std.mem.startsWith(u8, file, "mx_")) 1 else 0;
+        const minor: usize = if (std.mem.startsWith(u8, file, "mx_")) 1 else 0;
         const lib = self.dev.library(src, macros, minor, &diag) catch |e| {
             std.debug.print("kernel {s}: {s}\n", .{ key, diag });
             return e;
@@ -575,5 +609,39 @@ pub const Kernels = struct {
             gop.value_ptr.* = p;
         }
         return gop.value_ptr.*;
+    }
+
+    /// From here to `compileListed`, `get` lists the kernels asked for instead of compiling them one by one.
+    pub fn list(self: *Kernels) void {
+        self.listing = true;
+    }
+
+    /// Compiles the listed kernels, many at a time: Metal's compiler runs in processes of its own, and one kernel
+    /// after another keeps a single core busy for most of the load.
+    pub fn compileListed(self: *Kernels) !void {
+        self.listing = false;
+        defer {
+            for (self.listed.keys(), self.listed.values()) |key, k| {
+                self.gpa.free(key);
+                self.gpa.free(k.macros);
+            }
+            self.listed.clearAndFree(self.gpa);
+        }
+        const Work = struct {
+            ker: *Kernels,
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn one(ctx: ?*anyopaque, i: usize) callconv(.c) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx));
+                const k = w.ker.listed.values()[i];
+                _ = w.ker.compile(k.file, k.macros) catch w.failed.store(true, .monotonic);
+            }
+        };
+        var work = Work{ .ker = self };
+        self.dev.compileWide(true);
+        defer self.dev.compileWide(false);
+        os.parallelFor(self.listed.count(), &work, Work.one);
+        // `compile` has said which and why.
+        if (work.failed.load(.monotonic)) return error.KernelCompileFailed;
     }
 };
