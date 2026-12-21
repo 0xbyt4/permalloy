@@ -670,7 +670,11 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
         const ref = try gpa.alloc(f32, low * hc * dim);
         defer gpa.free(ref);
         try makeWeight(ty, rng, low, hc * dim, w.bytes(), ref);
-        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| {
+        const has_mx = g.ks.packs(ty, low);
+        const pw = if (has_mx) try mxPacked(g, ty, low, hc * dim, w) else w;
+        defer if (pw.key() != w.key()) pw.deinit();
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| for ([_]bool{ false, true }) |mx| {
+            if (mx and !has_mx) continue;
             const a = try g.dev.buffer(m * xs * 4);
             defer a.deinit();
             for (a.as(f32)[0 .. m * xs]) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
@@ -680,7 +684,7 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
             const out = try g.dev.buffer(m * dim * 4);
             defer out.deinit();
             @memset(out.bytes()[0 .. m * dim * 4], 0xff);
-            try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
+            if (mx) try g.run(try g.ks.mxHc(ty, low, dim, hc, m, xs), &.{ pw, a, hn, out }, &.{ 0, 0, 0, 0 }) else try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
             for (0..m) |mi| for (0..dim) |i| {
                 var want: f64 = 0;
                 var tol: f64 = 0;
@@ -699,11 +703,11 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
                 }
                 const got: f64 = out.as(f32)[mi * dim + i];
                 if (!(@abs(want - got) <= tol)) {
-                    std.debug.print("hc_mix {s} m={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mi, i, got, want });
+                    std.debug.print("hc_mix {s} m={d} mx {}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mx, mi, i, got, want });
                     return error.TestUnexpectedResult;
                 }
             };
-        }
+        };
     }
 }
 
@@ -1713,6 +1717,81 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
                     const got = o.as(u32)[m * n + r];
                     if (want != got) {
                         std.debug.print("{s} n={d} tm={d} rows={d}: row {d} out {d}: wide {d} one row {d}\n", .{ @tagName(ty), n, tm, rows, m, r, @as(f32, @bitCast(got)), @as(f32, @bitCast(want)) });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            };
+        }
+    }
+}
+
+/// `w` (n rows of k) packed for the matrix units, or itself where the kernels read the file's rows.
+fn mxPacked(g: *Gpu, ty: GgmlType, k: usize, n: usize, w: metal.Buffer) !metal.Buffer {
+    const size = kernels.Kernels.packedBytes(ty, k, n);
+    if (size == 0) return w;
+    const out = try g.dev.buffer(size);
+    @memset(out.bytes(), 0xff);
+    try g.run(try g.ks.mxPack(ty, k, n), &.{ w, out }, &.{ 0, 0 });
+    return out;
+}
+
+const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16 };
+
+test "mx_matvec off a packed weight equals a CPU dot product and gives a row the same bits whatever the rows beside it: every packed type, 1-8 rows, ragged outputs, a SwiGLU's pair" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(77);
+    const rng = prng.random();
+    inline for (packed_types) |ty| {
+        for ([_][2]usize{ .{ 2048, 4100 }, .{ 8192, 260 }, .{ 512, 2048 }, .{ 256, 37 } }) |shape| {
+            const k = shape[0];
+            // The file's own rows are read by whole groups.
+            const n = if (ty == .bf16) std.mem.alignBackward(usize, shape[1], 32) else shape[1];
+            var w: [2]metal.Buffer = undefined;
+            var pw: [2]metal.Buffer = undefined;
+            var ref: [2][]f32 = undefined;
+            for (0..2) |i| {
+                w[i] = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+                ref[i] = try gpa.alloc(f32, k * n);
+                try makeWeight(ty, rng, k, n, w[i].bytes(), ref[i]);
+                pw[i] = try mxPacked(g, ty, k, n, w[i]);
+            }
+            defer for (0..2) |i| {
+                gpa.free(ref[i]);
+                if (pw[i].key() != w[i].key()) pw[i].deinit();
+                w[i].deinit();
+            };
+            const x = try g.dev.buffer(8 * k * 4);
+            defer x.deinit();
+            const xv = x.as(f32);
+            for (xv[0 .. 8 * k]) |*v| v.* = rng.floatNorm(f32);
+            const first = try gpa.alloc(f32, 8 * n);
+            defer gpa.free(first);
+            const o = try g.dev.buffer(8 * n * 4);
+            defer o.deinit();
+            for ([_]bool{ false, true }) |pair| for ([_]usize{ 8, 1, 2, 3, 5 }) |m| {
+                @memset(o.bytes(), 0xff);
+                const l = try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = m, .pair = pair });
+                try g.run(l, &.{ pw[0], x, o, pw[1] }, &.{ 0, 0, 0, 0 });
+                const got = o.as(f32)[0 .. m * n];
+                if (m == 8) @memcpy(first, got) else {
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first[0 .. m * n]), std.mem.sliceAsBytes(got));
+                    continue;
+                }
+                for (0..m) |mi| for (0..n) |r| {
+                    var sum = [2]f64{ 0, 0 };
+                    var scale = [2]f64{ 0, 0 };
+                    for (0..2) |half| for (xv[mi * k ..][0..k], ref[half][r * k ..][0..k]) |a, b| {
+                        sum[half] += @as(f64, a) * b;
+                        scale[half] += @abs(@as(f64, a) * b);
+                    };
+                    const want = if (pair) silu(sum[0]) * sum[1] else sum[0];
+                    const tol = 1e-5 * (if (pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0]) + 1e-30;
+                    if (!(@abs(want - got[mi * n + r]) <= tol)) {
+                        std.debug.print("mx {s} k={d} n={d} pair {}: row {d} out {d}: gpu {d} cpu {d} tol {d}\n", .{ @tagName(ty), k, n, pair, mi, r, got[mi * n + r], want, tol });
                         return error.TestUnexpectedResult;
                     }
                 };
