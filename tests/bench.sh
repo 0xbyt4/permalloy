@@ -20,11 +20,11 @@ llmprobe=${LLMPROBE:-$HOME/code/llmprobe/bin/dist/llmprobe.mjs}
 oracle=${MLX_SERVE:-$HOME/code/mlx-serve/zig-out/bin/mlx-serve}
 port=8795
 
-./build.sh bench
+./build.sh
 for engine in ${engines:- mote mlx-serve}; do
     case $engine in
-    mote) ./out/mote-bench "$model" --no-agent --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mote-plain) ./out/mote-bench "$model" --no-agent --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
+    mote) ./out/mote "$model" --profile exact --no-agent --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
+    mote-plain) ./out/mote "$model" --profile exact --no-agent --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
     mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
     mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
     mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;

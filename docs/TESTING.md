@@ -24,8 +24,8 @@ The script builds three test binaries:
 
 | Root | Tests that run |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, penalties. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
-| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `sample.zig` again. |
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers. `http.zig`: the Host, Origin and Content-Type checks. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
+| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 
 The tests in `state.zig` run the real slot loop over a fake model, so they need no GPU.
@@ -53,8 +53,8 @@ Run the tests with no `MOTE_*` variable set.
 ## Tests that need the model
 
 These scripts take the path of the model's first file.
-Each one builds the bench build first (`./build.sh bench`) and uses `out/mote-bench`.
-With no `MOTE_*` variable set, the bench build has no lossy setting.
+Each one builds the product build first (`./build.sh`) and uses `out/mote`.
+They start it with `--profile exact`, so that no lossy setting changes the results.
 
 | Script | What it checks | What it needs besides the model |
 |---|---|---|
