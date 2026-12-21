@@ -92,6 +92,8 @@ The product build does not read these variables.
 | `OPENMX_PICKS` | the model's | The number of experts per token, when lower than the model's. | lossy |
 | `OPENMX_PICK_MIN` | 0 | An expert whose routing weight is under this many 1024ths is left out. | lossy |
 | `OPENMX_PICK_NORM` | unset | With `OPENMX_PICK_MIN`: the remaining routing weights are scaled to sum to 1 again. | lossy |
+| `OPENMX_HEAD_PATCH` | unset | A file descriptor number the caller has opened for reading: tensors of the MTP head (`HeadPatch`) that replace the file's at load. | exact (drafts are verified; with `OPENMX_LENIENT` below 1 it changes what the rule lets through) |
+| `OPENMX_HEAD_PATCH_TYPE` | `q4_1` | The type the patch's matrices are quantized to: `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0` or `f16`. | as `OPENMX_HEAD_PATCH` |
 
 ### Kernel layout
 
@@ -117,6 +119,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_HEADDUMP` | unset | A file descriptor number the caller has opened for writing (for example `3` with `3>file`). Each decode forward whose drafts the MTP head drew writes one binary record there: the forward's tokens, each draft's readout input and the head's candidates, and each row's candidates and log-sum-exp (`Model.headRecord`). For fitting the head offline; set `OPENMX_DRAFT_SHORT=0` so the head's candidates come from every id. | no output effect (slower) |
 | `OPENMX_HEADDUMP_W` | unset | A file descriptor number: at load, the output head the readout uses (after any repack) is written there as f16, after a header of u32 rows and u32 dim. | no output effect |
+| `OPENMX_STREAMDUMP` | unset | A file descriptor number the caller has opened for writing. The load leaves the MTP head off, and each prompt chunk writes its tokens and the trunk's streams after the last block there as f16 (`Model.dumpStreams`): the head's inputs, for training one offline. | no output effect (no drafts) |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
 | `OPENMX_SHARE` | unset | When set, each decode forward of 2 to 6 rows also counts, in each MoE layer, how many distinct experts its rows pick (a one-thread kernel, `kernels/moe_share.metal`). With `OPENMX_TIMING`, each request ends with a `timing share rows <m>` line for each row count: the layer-forwards, the mean distinct experts of `m` x 8 picks, `f` (the share of picks that go to an expert an earlier row of the same forward picked), and the histogram. The kernel adds GPU time to each forward it runs in; see the kernel tests for its cost. | exact (the count reads the picks; it writes only its own buffer) |
 | `OPENMX_STALLS` | 0 | With `OPENMX_TIMING`: a `stall` line for each forward that waits this many milliseconds or more past its GPU time. The line gives the kind of forward, its rows, the wait, the time before the GPU started it, and what the system paged in, swapped in and decompressed while it waited, with this process's major faults. 0: off. | no output effect |

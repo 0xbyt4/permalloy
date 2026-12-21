@@ -837,6 +837,57 @@ const Repacked = struct { buf: Buf, off: usize, ty: quants.GgmlType };
 /// `count` weights of `t` from its `from`-th on, to blocks of `ty` at byte `at` of the copies.
 const RepackJob = struct { name: []const u8, t: gguf.Tensor, ty: quants.GgmlType, from: usize, count: usize, at: usize };
 
+/// OPENMX_HEAD_PATCH's file, little-endian: u32 magic ("HPT1"), u32 count; per tensor u32 length of its name past the
+/// head's block, the name, u32 elements, then the elements as f16. Every tensor must be one of the head's, with as many
+/// elements.
+const HeadPatch = struct {
+    /// The file's own names of the tensors.
+    names: []const []const u8,
+    /// The patch's tensors: f16 data, the file's shapes.
+    tensors: []const gguf.Tensor,
+
+    fn read(gpa: std.mem.Allocator, fd: c_int, known: anytype, prefix: []const u8) !HeadPatch {
+        var head: [2]u32 = undefined;
+        if (!os.readAll(fd, std.mem.sliceAsBytes(&head)) or head[0] != 0x31545048 or head[1] > 64) return error.BadHeadPatch;
+        var names: std.ArrayList([]const u8) = .empty;
+        var tensors: std.ArrayList(gguf.Tensor) = .empty;
+        errdefer {
+            for (tensors.items) |t| gpa.free(@as([]align(4) const u8, @alignCast(t.data)));
+            tensors.deinit(gpa);
+            names.deinit(gpa);
+        }
+        for (0..head[1]) |_| {
+            var len: u32 = undefined;
+            var buf: [96]u8 = undefined;
+            if (!os.readAll(fd, std.mem.asBytes(&len)) or prefix.len + @as(usize, len) > buf.len) return error.BadHeadPatch;
+            @memcpy(buf[0..prefix.len], prefix);
+            if (!os.readAll(fd, buf[prefix.len..][0..len])) return error.BadHeadPatch;
+            const e = known.getEntry(buf[0 .. prefix.len + len]) orelse return error.BadHeadPatch;
+            var n: u32 = undefined;
+            if (!os.readAll(fd, std.mem.asBytes(&n)) or n != e.value_ptr.elems()) return error.BadHeadPatch;
+            const data = try gpa.alignedAlloc(u8, .@"4", @as(usize, n) * 2);
+            {
+                errdefer gpa.free(data);
+                if (!os.readAll(fd, data)) return error.BadHeadPatch;
+                try names.append(gpa, e.key_ptr.*);
+                var t = e.value_ptr.*;
+                t.ty = .f16;
+                t.data = data;
+                try tensors.append(gpa, t);
+            }
+        }
+        const own = try names.toOwnedSlice(gpa);
+        errdefer gpa.free(own);
+        return .{ .names = own, .tensors = try tensors.toOwnedSlice(gpa) };
+    }
+
+    fn deinit(p: HeadPatch, gpa: std.mem.Allocator) void {
+        for (p.tensors) |t| gpa.free(@as([]align(4) const u8, @alignCast(t.data)));
+        gpa.free(p.tensors);
+        gpa.free(p.names);
+    }
+};
+
 const RepackCtx = struct {
     jobs: []const RepackJob,
     dst: []u8,
@@ -1124,6 +1175,9 @@ pub const Model = struct {
     /// that open file descriptor (`dumpForward`), for fitting the head to this trunk offline. OPENMX_HEADDUMP_W=<fd>:
     /// the output head as f16, written once at load. -1: off.
     head_dump: c_int = -1,
+    /// OPENMX_STREAMDUMP=<fd> (bench; turns the MTP head off): the trunk's streams of every prompt chunk, written to that
+    /// open file descriptor (`dumpStreams`), for training a head offline. -1: off.
+    stream_dump: c_int = -1,
     /// The head's readout input and candidates of each draft of the forward being built (`dumpDraft`).
     dump_x: []f32 = &.{},
     dump_c: [slots - 1][sample_cands]Cand = undefined,
@@ -1175,7 +1229,8 @@ pub const Model = struct {
             return error.UnsupportedModel;
         }
         var hp = try Hparams.read(&file);
-        hp.mtp = hp.mtp and mtp;
+        // OPENMX_STREAMDUMP: the head's block would write over the streams it dumps (`Builder.head`).
+        hp.mtp = hp.mtp and mtp and knob("OPENMX_STREAMDUMP") == null;
         // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
         if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         const dev = try metal.Device.init();
@@ -1237,6 +1292,7 @@ pub const Model = struct {
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
         md.cand_log = knob("OPENMX_CANDLOG") != null;
         if (knob("OPENMX_HEADDUMP")) |v| md.head_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("OPENMX_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
         md.copy_rows = tuning.copy_rows;
@@ -1279,7 +1335,9 @@ pub const Model = struct {
         loadPhase("map and touch the weights", &phase);
         if (tuning.repack) |spec| try md.repackWeights(spec);
         loadPhase("repack", &phase);
+        const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
         try md.loadParams();
+        if (patch) |p| try md.patchParams(p);
         loadPhase("params", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
@@ -1394,6 +1452,49 @@ pub const Model = struct {
         std.debug.print("repack {s}: {d} tensors, {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
             spec, starts.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
         });
+    }
+
+    /// OPENMX_HEAD_PATCH (bench): the MTP head's tensors read from file descriptor `fd` (`HeadPatch`), used in place of
+    /// the file's: its matrices quantized to OPENMX_HEAD_PATCH_TYPE (default q4_1). The norms follow in `patchParams`.
+    fn patchHead(md: *Model, fd: c_int) !HeadPatch {
+        const ty = if (knob("OPENMX_HEAD_PATCH_TYPE")) |v| std.meta.stringToEnum(quants.GgmlType, std.mem.span(v)) orelse return error.BadHeadPatch else .q4_1;
+        if (!repack.makes(ty) or !md.hp.mtp) return error.BadHeadPatch;
+        var buf_name: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&buf_name, "blk.{d}.", .{md.hp.layers});
+        const patch = try HeadPatch.read(md.gpa, fd, &md.file.tensors, mtp);
+        var jobs: std.ArrayList(RepackJob) = .empty;
+        defer jobs.deinit(md.gpa);
+        var total: usize = 0;
+        for (patch.names, patch.tensors) |name, t| {
+            if (isParam(name, t)) continue;
+            const n: usize = @intCast(t.elems());
+            if (t.dims[0] % ty.blockElems() != 0) return error.BadHeadPatch;
+            const piece: usize = 1 << 20;
+            var from: usize = 0;
+            while (from < n) : (from += piece) try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = ty, .from = from, .count = @min(piece, n - from), .at = total + from / ty.blockElems() * ty.blockBytes() });
+            total += (n / ty.blockElems() * ty.blockBytes() + 63) / 64 * 64;
+        }
+        if (jobs.items.len > 0) {
+            const buf = try md.dev.hostBuffer(total);
+            var ctx = RepackCtx{ .jobs = jobs.items, .dst = buf.bytes() };
+            os.parallelFor(jobs.items.len, &ctx, RepackCtx.work);
+            md.dev.publish(buf, 0, total);
+            for (jobs.items) |j| if (j.from == 0) try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
+        }
+        std.debug.print("head patch: {d} tensors, matrices as {s}, {d:.1} MB\n", .{ patch.names.len, @tagName(ty), @as(f64, @floatFromInt(total)) / 1e6 });
+        return patch;
+    }
+
+    /// The patch's norms over the file's, then the patch is freed.
+    fn patchParams(md: *Model, patch: HeadPatch) !void {
+        defer patch.deinit(md.gpa);
+        for (patch.names, patch.tensors) |name, t| {
+            if (!isParam(name, t)) continue;
+            const n: usize = @intCast(t.elems());
+            const at = md.param_at.get(name) orelse return error.BadHeadPatch;
+            try quants.dequantize(t.ty, t.data, md.params.as(f32)[at / 4 ..][0..n]);
+            md.dev.publish(md.params, at, n * 4);
+        }
     }
 
     fn loadParams(md: *Model) !void {
@@ -2491,6 +2592,7 @@ pub const Model = struct {
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
         try md.run(which, st, pos, ids.len, logits, out);
+        if (bench and md.stream_dump >= 0 and which.chunked() and out == 0) try md.dumpStreams(pos, ids);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
@@ -2515,6 +2617,23 @@ pub const Model = struct {
                 for (h[i * out.k ..][0..out.k], f) |*d, v| d.* = @floatCast(v);
             }
             os.writeAll(fd, std.mem.sliceAsBytes(h[0 .. n * out.k]));
+        }
+    }
+
+    /// OPENMX_STREAMDUMP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("SDP1"), u32 n,
+    /// u32 pos, u32 ids[n], then the streams the last block left, f16 [n][hc * dim], before the output's own read.
+    fn dumpStreams(md: *Model, pos: usize, ids: []const u32) !void {
+        const width = md.hp.hc * md.hp.dim;
+        os.writeAll(md.stream_dump, std.mem.asBytes(&[3]u32{ 0x31504453, @intCast(ids.len), @intCast(pos) }));
+        os.writeAll(md.stream_dump, std.mem.sliceAsBytes(ids));
+        const h = md.scratch.h.as(f32)[0 .. ids.len * width];
+        const half = try md.gpa.alloc(f16, width * 64);
+        defer md.gpa.free(half);
+        var at: usize = 0;
+        while (at < h.len) : (at += half.len) {
+            const part = h[at..@min(at + half.len, h.len)];
+            for (half[0..part.len], part) |*d, v| d.* = @floatCast(v);
+            os.writeAll(md.stream_dump, std.mem.sliceAsBytes(half[0..part.len]));
         }
     }
 
@@ -3188,6 +3307,43 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "a head patch: the head's tensors by name, other names and other sizes refused" {
+    const gpa = std.testing.allocator;
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    defer known.deinit(gpa);
+    var t: gguf.Tensor = undefined;
+    t.ty = .q4_k;
+    t.n_dims = 2;
+    t.dims = @splat(1);
+    t.dims[0] = 4;
+    t.data = &.{};
+    try known.put(gpa, "blk.40.attn_q.weight", t);
+    const Case = struct { magic: u32 = 0x31545048, name: []const u8 = "attn_q.weight", n: u32 = 4, cut: usize = 0, ok: bool = false };
+    for ([_]Case{ .{ .ok = true }, .{ .magic = 1 }, .{ .name = "attn_x.weight" }, .{ .n = 5 }, .{ .cut = 1 } }) |c| {
+        var file: std.ArrayList(u8) = .empty;
+        defer file.deinit(gpa);
+        try file.appendSlice(gpa, std.mem.asBytes(&[3]u32{ c.magic, 1, @intCast(c.name.len) }));
+        try file.appendSlice(gpa, c.name);
+        try file.appendSlice(gpa, std.mem.asBytes(&c.n));
+        try file.appendSlice(gpa, std.mem.sliceAsBytes(&[4]f16{ 1, -2, 0.5, 3 }));
+        var fds: [2]c_int = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        os.writeAll(fds[1], file.items[0 .. file.items.len - c.cut]);
+        _ = std.c.close(fds[1]);
+        defer _ = std.c.close(fds[0]);
+        if (!c.ok) {
+            try std.testing.expectError(error.BadHeadPatch, HeadPatch.read(gpa, fds[0], &known, "blk.40."));
+            continue;
+        }
+        const patch = try HeadPatch.read(gpa, fds[0], &known, "blk.40.");
+        defer patch.deinit(gpa);
+        try std.testing.expectEqualStrings("blk.40.attn_q.weight", patch.names[0]);
+        var got: [4]f32 = undefined;
+        try quants.dequantize(patch.tensors[0].ty, patch.tensors[0].data, &got);
+        try std.testing.expectEqualSlices(f32, &.{ 1, -2, 0.5, 3 }, &got);
+    }
 }
 
 test "a head dump record: header, each draft's readout input and candidates, each row's candidates" {
