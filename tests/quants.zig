@@ -883,6 +883,96 @@ test "moe_route picks the largest logits, the lower index on a tie, with their s
     }
 }
 
+test "hc adds a block's output into every stream by its injection weight and RMS-norms the streams, as the CPU does: the MoE sum, float and half norms" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(43);
+    const rng = prng.random();
+    const dim = 2048;
+    const hc = 4;
+    const low = 256;
+    const xs = low + hc;
+    const picks = 8;
+    const rows = 3;
+    const h0 = try gpa.alloc(f32, rows * hc * dim);
+    defer gpa.free(h0);
+    for (h0) |*v| v.* = rng.float(f32) * 2 - 1;
+    const h = try g.dev.buffer(rows * hc * dim * 4);
+    defer h.deinit();
+    const y = try g.dev.buffer(rows * picks * dim * 4);
+    defer y.deinit();
+    const yv = y.as(f32)[0 .. rows * picks * dim];
+    for (yv) |*v| v.* = rng.float(f32) - 0.5;
+    const lowb = try g.dev.buffer(rows * xs * 4);
+    defer lowb.deinit();
+    for (lowb.as(f32)[0 .. rows * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+    const w = try g.dev.buffer(hc * dim * 4);
+    defer w.deinit();
+    for (w.as(f32)[0 .. hc * dim]) |*v| v.* = rng.float(f32) + 0.5;
+    const hn = try g.dev.buffer(rows * hc * dim * 4);
+    defer hn.deinit();
+    const shared = try g.dev.buffer(rows * dim * 4);
+    defer shared.deinit();
+    for (shared.as(f32)[0 .. rows * dim]) |*v| v.* = rng.float(f32) - 0.5;
+    const sgate = try g.dev.buffer(rows * 4);
+    defer sgate.deinit();
+    for (sgate.as(f32)[0..rows]) |*v| v.* = rng.float(f32);
+    const Way = struct { add: bool, norm: bool, moe: bool, half: bool, threads: usize };
+    const ways = [_]Way{
+        .{ .add = true, .norm = false, .moe = false, .half = false, .threads = 512 },
+        .{ .add = false, .norm = true, .moe = false, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = false, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = true, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = false, .half = true, .threads = 128 },
+    };
+    const want_h = try gpa.alloc(f64, dim);
+    defer gpa.free(want_h);
+    for (ways) |way| {
+        @memcpy(h.as(f32)[0 .. rows * hc * dim], h0);
+        @memset(hn.bytes()[0 .. rows * hc * dim * 4], 0xff);
+        const macros = [_]kernels.Macro{
+            .{ .name = "DIM", .value = dim },                     .{ .name = "HC", .value = hc },                       .{ .name = "ADD", .value = @intFromBool(way.add) },
+            .{ .name = "NORM", .value = @intFromBool(way.norm) }, .{ .name = "XS", .value = xs },                       .{ .name = "LOW", .value = low },
+            .{ .name = "HALF", .value = @intFromBool(way.half) }, .{ .name = "THREADS", .value = @intCast(way.threads) }, .{ .name = "MOE", .value = @intFromBool(way.moe) },
+            .{ .name = "PICKS", .value = picks },
+        };
+        const l = kernels.Launch{ .pipeline = try g.ks.get("hc", &macros), .groups = .{ hc, rows, 1 }, .group = .{ way.threads, 1, 1 } };
+        try g.run(l, &.{ h, y, lowb, w, hn, shared, sgate }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+        for (0..rows) |m| for (0..hc) |st| {
+            const inj: f64 = lowb.as(f32)[m * xs + low + st];
+            var sq: f64 = 0;
+            for (0..dim, want_h) |i, *wh| {
+                var add: f64 = 0;
+                if (way.moe) {
+                    add = @as(f64, sgate.as(f32)[m]) * shared.as(f32)[m * dim + i];
+                    for (0..picks) |e| add += yv[(m * picks + e) * dim + i];
+                } else if (way.add) add = yv[m * dim + i];
+                wh.* = @as(f64, h0[(m * hc + st) * dim + i]) + (if (way.add) add * inj else 0);
+                sq += wh.* * wh.*;
+                const got: f64 = h.as(f32)[(m * hc + st) * dim + i];
+                if (!(@abs(got - wh.*) <= 1e-6 * (1 + @abs(wh.*)))) {
+                    std.debug.print("hc {}: row {d} stream {d} at {d}: h gpu {d} cpu {d}\n", .{ way, m, st, i, got, wh.* });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            if (!way.norm) continue;
+            const scale = 1 / @sqrt(sq / dim + 1e-6);
+            for (0..dim, want_h) |i, wh| {
+                const want = wh * scale * w.as(f32)[st * dim + i];
+                const at = (m * hc + st) * dim + i;
+                const got: f64 = if (way.half) hn.as(f16)[at] else hn.as(f32)[at];
+                const tol: f64 = if (way.half) 1e-3 * @abs(want) + 1e-6 else 1e-5 * (1 + @abs(want));
+                if (!(@abs(got - want) <= tol)) {
+                    std.debug.print("hc {}: row {d} stream {d} at {d}: hn gpu {d} cpu {d}\n", .{ way, m, st, i, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    }
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
