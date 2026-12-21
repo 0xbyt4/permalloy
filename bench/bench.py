@@ -366,6 +366,25 @@ def workloads(long_records, seed, context_records=0):
     ]
 
 
+def prompt_workloads(path):
+    """Workloads from a JSON file (OPENMX_BENCH_PROMPTS): a list of {"content", "max_tokens"}, each a user message the
+    model answers thinking, named prompts.<index>. `--workloads prompts` runs them all, in order. None: no file."""
+    if not path:
+        return []
+    with open(path) as f:
+        items = json.load(f)
+    return [
+        {
+            "name": f"prompts.{i}",
+            "messages": [{"role": "user", "content": it["content"]}],
+            "extra": {},
+            "max_tokens": int(it.get("max_tokens", 1024)),
+            "thinking": True,
+        }
+        for i, it in enumerate(items)
+    ]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # One streamed request.
 
@@ -1360,6 +1379,11 @@ def main(argv=None):
             args.model = listed[0] if listed else None
         chosen = args.workloads.split(",")
         all_workloads = {w["name"]: w for w in workloads(args.long_records, args.seed, args.context_records)}
+        extra = prompt_workloads(os.environ.get("OPENMX_BENCH_PROMPTS"))
+        all_workloads.update({w["name"]: w for w in extra})
+        if "prompts" in chosen:
+            at = chosen.index("prompts")
+            chosen[at : at + 1] = [w["name"] for w in extra]
         unknown = [n for n in chosen if n not in all_workloads]
         if unknown:
             log(f"error: unknown workloads: {', '.join(unknown)} (known: {', '.join(all_workloads)})")

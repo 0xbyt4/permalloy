@@ -329,6 +329,7 @@ pub const Slot = struct {
             if (drawn) {
                 var cands: [sample.max_cands]model.Cand = undefined;
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
+                if (comptime @TypeOf(md) == *model.Model) if (model.bench and md.head_dump >= 0) md.dumpDraft(i - 1, cands[0..got]);
                 self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[0..i] }, &self.proposals[i - 1]);
                 if (self.proposals[i - 1].n == 0) {
                     n = i;
@@ -375,6 +376,7 @@ pub const Slot = struct {
         const t0 = @TypeOf(md.*).nowMs();
         try md.forward(st, ids[0..n], 0, true);
         average(&self.forward_ms[n - 1], @floatCast(@TypeOf(md.*).nowMs() - t0));
+        if (comptime @TypeOf(md) == *model.Model) if (model.bench and md.head_dump >= 0 and drawn and !self.copying and !stepwise and n > 1) md.dumpForward(st, ids[0..n]);
         if (twin) self.twinCompare(md, st.ids.items.len - 2);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));

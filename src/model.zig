@@ -1120,6 +1120,14 @@ pub const Model = struct {
     short_check: bool = false,
     /// OPENMX_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
     cand_log: bool = false,
+    /// OPENMX_HEADDUMP=<fd> (bench): a binary record per decode forward whose drafts are the MTP head's, written to
+    /// that open file descriptor (`dumpForward`), for fitting the head to this trunk offline. OPENMX_HEADDUMP_W=<fd>:
+    /// the output head as f16, written once at load. -1: off.
+    head_dump: c_int = -1,
+    /// The head's readout input and candidates of each draft of the forward being built (`dumpDraft`).
+    dump_x: []f32 = &.{},
+    dump_c: [slots - 1][sample_cands]Cand = undefined,
+    dump_n: [slots - 1]usize = @splat(0),
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): OPENMX_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
@@ -1228,6 +1236,7 @@ pub const Model = struct {
         md.pq_log = knob("OPENMX_PQLOG") != null;
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
         md.cand_log = knob("OPENMX_CANDLOG") != null;
+        if (knob("OPENMX_HEADDUMP")) |v| md.head_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
         md.copy_rows = tuning.copy_rows;
@@ -1280,6 +1289,8 @@ pub const Model = struct {
         md.fit = fit;
         try md.allocScratch();
         loadPhase("scratch", &phase);
+        if (md.head_dump >= 0) md.dump_x = try gpa.alloc(f32, (slots - 1) * hp.dim);
+        if (knob("OPENMX_HEADDUMP_W")) |v| try md.dumpReadout(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadDumpFd);
         if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
@@ -2484,6 +2495,74 @@ pub const Model = struct {
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
 
+    /// OPENMX_HEADDUMP_W (bench): the output head the readout uses (repacked or the file's), as f16 rows of `dim`, to
+    /// file descriptor `fd`: a header of u32 rows and u32 dim, then the rows.
+    fn dumpReadout(md: *Model, fd: c_int) !void {
+        const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+        const row_bytes = kernels.rowBytes(out.ty, out.k);
+        const src = out.buf.bytes()[out.off..][0 .. out.rows * row_bytes];
+        const f = try md.gpa.alloc(f32, out.k);
+        defer md.gpa.free(f);
+        const h = try md.gpa.alloc(f16, out.k * 256);
+        defer md.gpa.free(h);
+        const head = [2]u32{ @intCast(out.rows), @intCast(out.k) };
+        os.writeAll(fd, std.mem.sliceAsBytes(&head));
+        var r: usize = 0;
+        while (r < out.rows) : (r += 256) {
+            const n = @min(256, out.rows - r);
+            for (0..n) |i| {
+                try quants.dequantize(out.ty, src[(r + i) * row_bytes ..][0..row_bytes], f);
+                for (h[i * out.k ..][0..out.k], f) |*d, v| d.* = @floatCast(v);
+            }
+            os.writeAll(fd, std.mem.sliceAsBytes(h[0 .. n * out.k]));
+        }
+    }
+
+    /// OPENMX_HEADDUMP (bench): keeps the readout input and the candidates of the head's pass just run, the draft at
+    /// place `i` of the forward being built (0: the first draft).
+    pub fn dumpDraft(md: *Model, i: usize, cands: []const Cand) void {
+        const dim = md.hp.dim;
+        @memcpy(md.dump_x[i * dim ..][0..dim], md.scratch.x.as(f32)[0..dim]);
+        md.dump_n[i] = cands.len;
+        @memcpy(md.dump_c[i][0..cands.len], cands);
+    }
+
+    /// OPENMX_HEADDUMP (bench): one record (`headRecord`) for the forward just run over `ids` (the token and the
+    /// head's drafts, kept by `dumpDraft`), to the dump's file descriptor.
+    pub fn dumpForward(md: *Model, st: *const State, ids: []const u32) void {
+        var rows: [slots]Row = undefined;
+        for (rows[0..ids.len], 0..) |*r, row| r.lse = md.top(row, &r.cands);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(md.gpa);
+        headRecord(md.gpa, &buf, @intCast(st.ids.items.len - ids.len), ids, md.dump_x, md.dump_c[0 .. ids.len - 1], md.dump_n[0 .. ids.len - 1], rows[0..ids.len]) catch return;
+        os.writeAll(md.head_dump, buf.items);
+    }
+
+    /// A row of a forward's logits as `top` reads it: its log-sum-exp and best candidates.
+    pub const Row = struct { lse: f32, cands: [sample_cands]Cand };
+
+    /// An OPENMX_HEADDUMP record, little-endian: u32 magic ("HDP1"), u32 n (rows), u32 position of ids[0], u32 ids[n];
+    /// per draft (n - 1): f32 x[dim] (the head's readout input), u32 count, then `sample_cands` pairs (u32 id, f32
+    /// logit) of the head's candidates, best first, the unused ones (0, -inf); per row (n): f32 log-sum-exp, then
+    /// `sample_cands` pairs of the row's candidates, best first.
+    pub fn headRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), pos: u32, ids: []const u32, xs: []const f32, cands: []const [sample_cands]Cand, counts: []const usize, rows: []const Row) !void {
+        const dim = xs.len / (slots - 1);
+        try out.appendSlice(gpa, std.mem.asBytes(&[3]u32{ 0x31504448, @intCast(ids.len), pos }));
+        try out.appendSlice(gpa, std.mem.sliceAsBytes(ids));
+        var c: [sample_cands]Cand = undefined;
+        for (cands, counts, 0..) |cs, n, i| {
+            try out.appendSlice(gpa, std.mem.sliceAsBytes(xs[i * dim ..][0..dim]));
+            try out.appendSlice(gpa, std.mem.asBytes(&@as(u32, @intCast(n))));
+            @memset(&c, .{ .id = 0, .logit = -std.math.inf(f32) });
+            @memcpy(c[0..n], cs[0..n]);
+            try out.appendSlice(gpa, std.mem.sliceAsBytes(&c));
+        }
+        for (rows) |r| {
+            try out.appendSlice(gpa, std.mem.asBytes(&r.lse));
+            try out.appendSlice(gpa, std.mem.sliceAsBytes(&r.cands));
+        }
+    }
+
     /// The MTP head's candidates for the token after `token` (as `draft`), best first, into `out`: how many. Over
     /// the shortlist where `draft` would use it (no log-sum-exp then: a draft's chances are among its candidates).
     pub fn draftCands(md: *Model, st: *State, token: u32, ahead: usize, out: []Cand) !usize {
@@ -3109,6 +3188,46 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "a head dump record: header, each draft's readout input and candidates, each row's candidates" {
+    const gpa = std.testing.allocator;
+    const dim = 4;
+    var xs: [(slots - 1) * dim]f32 = undefined;
+    for (&xs, 0..) |*x, i| x.* = @floatFromInt(i);
+    var cands: [2][sample_cands]Cand = undefined;
+    cands[0][0] = .{ .id = 7, .logit = 1.5 };
+    cands[1][0] = .{ .id = 8, .logit = 2.5 };
+    cands[1][1] = .{ .id = 9, .logit = 0.5 };
+    var rows: [3]Model.Row = undefined;
+    for (&rows, 0..) |*r, i| {
+        r.lse = @floatFromInt(10 + i);
+        for (&r.cands, 0..) |*c, j| c.* = .{ .id = @intCast(100 * i + j), .logit = -@as(f32, @floatFromInt(j)) };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try Model.headRecord(gpa, &out, 42, &.{ 1, 2, 3 }, &xs, &cands, &.{ 1, 2 }, &rows);
+    const pair = 8;
+    try std.testing.expectEqual(12 + 3 * 4 + 2 * (dim * 4 + 4 + sample_cands * pair) + 3 * (4 + sample_cands * pair), out.items.len);
+    const u = struct {
+        fn at(b: []const u8, off: usize) u32 {
+            return std.mem.readInt(u32, b[off..][0..4], .little);
+        }
+    }.at;
+    try std.testing.expectEqual(@as(u32, 0x31504448), u(out.items, 0));
+    try std.testing.expectEqual(@as(u32, 3), u(out.items, 4));
+    try std.testing.expectEqual(@as(u32, 42), u(out.items, 8));
+    try std.testing.expectEqual(@as(u32, 3), u(out.items, 20));
+    // The second draft: x from its own place, two candidates, then the unused ones.
+    const second = 24 + (dim * 4 + 4 + sample_cands * pair);
+    try std.testing.expectEqual(@as(f32, 4), @as(f32, @bitCast(u(out.items, second))));
+    try std.testing.expectEqual(@as(u32, 2), u(out.items, second + dim * 4));
+    try std.testing.expectEqual(@as(u32, 9), u(out.items, second + dim * 4 + 4 + pair));
+    try std.testing.expect(std.math.isNegativeInf(@as(f32, @bitCast(u(out.items, second + dim * 4 + 4 + 2 * pair + 4)))));
+    // The last row: its log-sum-exp and its first candidate.
+    const last = out.items.len - (4 + sample_cands * pair);
+    try std.testing.expectEqual(@as(f32, 12), @as(f32, @bitCast(u(out.items, last))));
+    try std.testing.expectEqual(@as(u32, 200), u(out.items, last + 4));
 }
 
 test "compress ratios that are not integers are refused, not read" {

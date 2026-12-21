@@ -237,6 +237,24 @@ class BenchTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     bench.parse_args(bad)
 
+    def test_prompts_file_runs_each_prompt_thinking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "prompts.json")
+            with open(path, "w") as f:
+                json.dump([{"content": "First task.", "max_tokens": 32}, {"content": "Second task."}], f)
+            os.environ["OPENMX_BENCH_PROMPTS"] = path
+            try:
+                code, out, err = run(["--url", self.url, "--runs", "1", "--warmup", "0", "--workloads", "prompts"])
+            finally:
+                del os.environ["OPENMX_BENCH_PROMPTS"]
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(json.loads(out)["workloads"]), {"prompts.0", "prompts.1"})
+        # Each run sends a one-token probe of the prompt first, then the measured request.
+        full = [b for b in self.server.requests if b["max_tokens"] != 1]
+        self.assertEqual([b["messages"][-1]["content"] for b in full], ["First task.", "Second task."])
+        self.assertEqual([b["max_tokens"] for b in full], [32, 1024])
+        self.assertTrue(all(b["chat_template_kwargs"] == {"enable_thinking": True} for b in self.server.requests))
+
     def test_unknown_workload(self):
         code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
         self.assertEqual(code, 2)
