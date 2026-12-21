@@ -28,7 +28,7 @@ ZIG=/path/to/zig-0.17.1/zig ./build.sh
 |---|---|---|
 | `./build.sh` | Product build, with the speed profile built in (`src/speed.zig`) | `out/mote` |
 | `./build.sh bench` | Bench build, which reads the `MOTE_*` settings from the environment (`src/bench.zig`) | `out/mote-bench` |
-| `./build.sh test` | Unit tests of `src/api.zig`, `src/vision.zig` and `src/state.zig`. No model and no GPU. | none |
+| `./build.sh test` | Unit tests (see [TESTING.md](TESTING.md)). No model and no GPU. | none |
 | `./build.sh kernels` | Kernel tests (`tests/quants.zig`). They run on the GPU with synthetic weights. No model. | none |
 | `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |
 | `./build.sh help` | Shows the list of targets | none |
