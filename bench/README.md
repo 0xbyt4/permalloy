@@ -221,7 +221,7 @@ The plan is a JSON file. The top of `sweep.py` shows its fields. In short:
 Rules that the runner applies:
 
 1. Every launch runs under `sandbox/server.sb` with `--no-warm --slots 1`.
-2. The server gets only the plan's `OPENMX_*` and `MOTE_*` settings. The runner drops the ones in its own
+2. The server gets only the plan's `OPENMX_*` settings. The runner drops the ones in its own
    environment.
 3. Before anything starts, the runner looks for every setting name in the binary. If one is missing, it
    stops: a build without the setting ignores it and measures the default.

@@ -22,7 +22,7 @@ Each configuration is started `launches` times, in turn (A B A B), so that a slo
 all of them. Every launch is a fresh server under sandbox/server.sb with --no-warm and --slots 1.
 The runner waits for the model to load, then `settle_s` seconds, runs bench.py, and stops the server.
 
-The server gets only the plan's OPENMX_* and MOTE_* settings: those in the runner's own environment are dropped.
+The server gets only the plan's OPENMX_* settings: those in the runner's own environment are dropped.
 Before anything starts, the runner looks for each setting's name in the binary and refuses to run if one is
 missing, as a build without the setting would ignore it and measure the default.
 
@@ -51,7 +51,7 @@ import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
-SETTING = re.compile(r"^(OPENMX|MOTE)_[A-Z0-9_]+$")
+SETTING = re.compile(r"^OPENMX_[A-Z0-9_]+$")
 
 
 def fail(text):
@@ -70,7 +70,7 @@ def load_plan(path):
     for c in plan["configs"]:
         for key in c.get("env", {}):
             if not SETTING.match(key):
-                raise ValueError(f"{c['name']}: `{key}` is not an OPENMX_* or MOTE_* setting")
+                raise ValueError(f"{c['name']}: `{key}` is not an OPENMX_* setting")
     if "command" not in plan and "model" not in plan:
         raise ValueError("the plan has no `model`")
     return plan

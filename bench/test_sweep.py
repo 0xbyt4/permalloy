@@ -29,7 +29,7 @@ fake = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fake)
 port = int(sys.argv[2])
 print("profile " + sys.argv[3])
-print("settings " + " ".join(sorted(k for k in os.environ if k.startswith(("OPENMX_", "MOTE_")))))
+print("settings " + " ".join(sorted(k for k in os.environ if k.startswith("OPENMX_"))))
 print("request 3: 110 prompt tokens (0 cached) at 949 tok/s, 512 generated at 102.7 tok/s, 271 of 422 drafts came")
 print("request 5: 139 prompt tokens (12 cached) at 949 tok/s, 512 generated at 102.7 tok/s, 271 of 422 drafts came")
 print("timing drafts by phase: thought 30 of 40, text 5 of 10, tool call 9 of 10")
@@ -163,7 +163,7 @@ class SweepTest(unittest.TestCase):
         self.assertIn(f"port {self.port} is in use", err)
 
     def test_refuses_a_plan_without_names_or_with_other_variables(self):
-        for configs in ([{"env": {}}], [{"name": "A"}, {"name": "A"}], [{"name": "A", "env": {"PATH": "/"}}]):
+        for configs in ([{"env": {}}], [{"name": "A"}, {"name": "A"}], [{"name": "A", "env": {"PATH": "/"}}], [{"name": "A", "env": {"ENGINE_SPIN": "1"}}]):
             code, out, err = self.run_sweep([str(self.plan(configs)), "--out-dir", str(self.dir / "out")])
             self.assertEqual(code, 2, configs)
             self.assertIn("cannot read the plan", err)
