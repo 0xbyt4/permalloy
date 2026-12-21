@@ -694,3 +694,55 @@ test "real tensors: one of each type in the pack, rows sampled through the no-co
         for ([_]usize{ 1, 8 }) |m| try checkMatvec(g, t.ty, k, n, m, shard, @intCast(t.offset + row0 * rb), ref, prng.random());
     }
 }
+
+/// The distinct experts among the first `n * picks` picks, as `kernels/moe_share.metal` counts them.
+fn distinctPicks(ids: []const u32) usize {
+    var distinct: usize = 0;
+    for (ids, 0..) |id, i| {
+        if (std.mem.indexOfScalar(u32, ids[0..i], id) == null) distinct += 1;
+    }
+    return distinct;
+}
+
+test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-6 rows, no, some and full sharing" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const picks = 8;
+    const rows = openmx.model.slots;
+    const p = try g.ks.get("moe_share", &.{.{ .name = "PICKS", .value = picks }});
+    const pick = try g.dev.buffer(rows * picks * 8);
+    defer pick.deinit();
+    const counts = try g.dev.buffer((rows + 1) * 64 * 4);
+    defer counts.deinit();
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    defer ctl.deinit();
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+    var want: [(rows + 1) * 64]u32 = @splat(0);
+    @memset(counts.bytes(), 0);
+    // Each row picks 8 different experts out of a pool: a pool of 8 makes every row pick the same ones, 256 makes
+    // shared picks rare.
+    for ([_]u32{ 8, 12, 24, 64, 256 }) |pool_size| for (1..rows + 1) |n| for (0..3) |_| {
+        var ids: [rows * picks]u32 = undefined;
+        var all: [256]u32 = undefined;
+        for (0..n) |t| {
+            for (all[0..pool_size], 0..) |*e, i| e.* = @intCast(i);
+            rng.shuffle(u32, all[0..pool_size]);
+            for (0..picks) |i| {
+                ids[t * picks + i] = all[i];
+                pick.as(u32)[2 * (t * picks + i)] = all[i];
+                pick.as(f32)[2 * (t * picks + i) + 1] = rng.float(f32);
+            }
+        }
+        // Picks past row n are not the forward's: they must not count.
+        for (n * picks..rows * picks) |z| pick.as(u32)[2 * z] = 1000 + @as(u32, @intCast(z));
+        ctl.as(u32)[1] = @intCast(n);
+        want[n * 64 + distinctPicks(ids[0 .. n * picks])] += 1;
+        try g.run(.{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &.{ pick, counts, ctl }, &.{ 0, 0, 0 });
+    };
+    try std.testing.expectEqualSlices(u32, &want, counts.as(u32)[0..want.len]);
+    // The pool of 8 made full sharing happen for every row count: 8 distinct experts, 3 times each at least.
+    for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
+}

@@ -2176,7 +2176,9 @@ pub const Model = struct {
                     sum += @as(u64, counts[m * 64 + u]) * u;
                 }
                 if (layers == 0) continue;
-                std.debug.print("timing share rows {d}: {d} layer-forwards, {d:.2} distinct experts of {d} picks; histogram", .{ m, layers, per(sum, layers), m * md.hp.picks });
+                // f: the share of picks that go to an expert an earlier row of the same forward picked.
+                const f = 1 - per(sum, layers) / @as(f64, @floatFromInt(m * md.hp.picks));
+                std.debug.print("timing share rows {d}: {d} layer-forwards, {d:.2} distinct experts of {d} picks, f {d:.3}; histogram", .{ m, layers, per(sum, layers), m * md.hp.picks, f });
                 for (0..64) |u| if (counts[m * 64 + u] != 0) std.debug.print(" {d}:{d}", .{ u, counts[m * 64 + u] });
                 std.debug.print("\n", .{});
             }
