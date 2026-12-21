@@ -45,12 +45,12 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 1. Part 2 of the weights. If `...-00002-of-00002.gguf` is not beside part 1, the engine searches for a shared
    n-gram table. It looks in the directory of part 1, then one directory up. In each directory it tries
    `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`, `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the same two names without
-   `ngram/`, and then any `.gguf` file under `ngram/` whose name contains `ngram`. When several files match
-   this last rule, the engine takes the first one that the directory listing gives. This order is not sorted.
+   `ngram/`, and then the `.gguf` file under `ngram/` whose name contains `ngram`. If several files match this
+   last rule, the engine does not choose. It lists them and stops.
 2. To name the table yourself, use `--ple <path to the table>`.
-3. The vision tower. The engine uses the first `mmproj*.gguf` file that the directory listing gives, in the
-   directory of the weights, then one directory up. This order is not sorted. If a folder holds more than one
-   `mmproj*.gguf` file, use `--mmproj <path>` to name the right one.
+3. The vision tower. The engine uses the `mmproj*.gguf` file in the directory of the weights, or else one
+   directory up. If one directory holds more than one `mmproj*.gguf` file, the engine lists them and stops.
+   To name the tower yourself, use `--mmproj <path>`.
 
 Start the engine with the path of part 1:
 

@@ -261,19 +261,15 @@ pub const File = struct {
                 const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, rel }, 0);
                 if (os.statSize(full) != null) return full;
             }
-            const ngram_dir = try std.fmt.allocPrintSentinel(a, "{s}/ngram", .{dir}, 0);
-            if (std.c.opendir(ngram_dir)) |d| {
-                defer _ = std.c.closedir(d);
-                while (std.c.readdir(d)) |entry| {
-                    const name = std.mem.sliceTo(&entry.name, 0);
-                    if (std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null) {
-                        return try std.fmt.allocPrint(a, "{s}/ngram/{s}", .{ dir, name });
-                    }
-                }
-            }
+            const ngram_dir = try std.fmt.allocPrint(a, "{s}/ngram", .{dir});
+            if (try os.onlyFile(a, ngram_dir, isTable, "--ple")) |found| return found;
             dir = std.fs.path.dirname(dir) orelse return null;
         }
         return null;
+    }
+
+    fn isTable(name: []const u8) bool {
+        return std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null;
     }
 
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {

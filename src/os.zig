@@ -59,6 +59,37 @@ pub fn fileSize(path: []const u8) usize {
     return @intCast(statSize(z) orelse 0);
 }
 
+/// The path of the one file in the directory `dir` whose name `match` takes. Null: no such file, or no such
+/// directory. When several files match, a directory listing gives no order to choose by: they are printed to
+/// stderr with `flag`, the option that names the right one, and the result is error.SeveralFiles.
+pub fn onlyFile(a: std.mem.Allocator, dir: []const u8, comptime match: fn ([]const u8) bool, flag: []const u8) !?[]const u8 {
+    const z = try a.dupeSentinel(u8, dir, 0);
+    defer a.free(z);
+    const d = std.c.opendir(z) orelse return null;
+    defer _ = std.c.closedir(d);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    while (std.c.readdir(d)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (match(name)) try names.append(a, try a.dupe(u8, name));
+    }
+    if (names.items.len == 0) return null;
+    if (names.items.len > 1) {
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.less);
+        std.debug.print("{d} files in {s} could be the one to load; name it with {s}:\n", .{ names.items.len, dir, flag });
+        for (names.items) |name| std.debug.print("  {s}/{s}\n", .{ dir, name });
+        return error.SeveralFiles;
+    }
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, names.items[0] });
+}
+
 /// The whole file at `path`, caller frees.
 pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -222,6 +253,45 @@ const Pool = struct {
 };
 
 var pool: Pool = .{};
+
+test "onlyFile takes the one match, none, or refuses to choose among several" {
+    const a = std.testing.allocator;
+    const c = struct {
+        extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+        extern "c" fn rmdir(path: [*:0]const u8) c_int;
+    };
+    const isTower = struct {
+        fn f(name: []const u8) bool {
+            return std.mem.startsWith(u8, name, "mmproj") and std.mem.endsWith(u8, name, ".gguf");
+        }
+    }.f;
+    var template = "/tmp/openmx-onlyfile-XXXXXX".*;
+    const dir = std.mem.span(c.mkdtemp(&template) orelse return error.SkipZigTest);
+    defer _ = c.rmdir(dir.ptr);
+    try std.testing.expect(try onlyFile(a, "/nonexistent-openmx-dir", isTower, "--mmproj") == null);
+    try std.testing.expect(try onlyFile(a, dir, isTower, "--mmproj") == null);
+    var paths: [3][std.fs.max_path_bytes]u8 = undefined;
+    const names = [_][]const u8{ "notes.txt", "mmproj-b.gguf", "mmproj-a.gguf" };
+    var made: [3][:0]const u8 = undefined;
+    for (names, &paths, &made) |name, *buf, *path| {
+        path.* = try std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0);
+    }
+    defer for (made) |path| {
+        _ = std.c.unlink(path);
+    };
+    for (made[0..2]) |path| {
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        _ = std.c.close(fd);
+    }
+    const one = (try onlyFile(a, dir, isTower, "--mmproj")).?;
+    defer a.free(one);
+    try std.testing.expectEqualStrings(made[1], one);
+    const fd = std.c.open(made[2], .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    try std.testing.expectError(error.SeveralFiles, onlyFile(a, dir, isTower, "--mmproj"));
+}
 
 test "a setting is read under its OPENMX_ name first, else under its older MOTE_ name" {
     const c = struct {
