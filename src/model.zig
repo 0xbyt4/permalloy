@@ -327,6 +327,8 @@ pub const max_chunk_rows = 8192;
 const min_chunk_rows = 512;
 /// The places of a text OPENMX_LAYERDUMP covers, from its first.
 const dump_rows = 128;
+/// The rows of a chunk OPENMX_LAYERTAP writes, from its first.
+const tap_most = 2048;
 /// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
 const nax_small_chunk_rows = 768;
@@ -1533,6 +1535,11 @@ pub const Model = struct {
     /// OPENMX_LAYERDUMP (bench): the file descriptor `dumpLayers` writes to (-1: none), and what `keep_rows` fills.
     layer_dump: c_int = -1,
     layer_rows: ?Buf = null,
+    /// OPENMX_LAYERTAP (bench): `<fd>:<layer>,<layer>...`, where `dumpTaps` writes those layers' states for a prompt.
+    tap_dump: c_int = -1,
+    taps: [8]usize = @splat(0),
+    tap_count: usize = 0,
+    tap_rows: ?Buf = null,
     /// OPENMX_NUDGE (bench, breaks the output): `<layer>:<parts per million>`, by which that layer's attention or GDN
     /// output is larger in every forward: how far the model carries a small difference.
     nudge: ?struct { layer: usize, ppm: usize } = null,
@@ -1656,6 +1663,14 @@ pub const Model = struct {
         if (knob("OPENMX_HEADDUMP")) |v| md.head_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_LAYERDUMP")) |v| md.layer_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("OPENMX_LAYERTAP")) |v| {
+            var it = std.mem.splitAny(u8, std.mem.span(v), ":,");
+            md.tap_dump = std.fmt.parseInt(c_int, it.first(), 10) catch return error.BadSetting;
+            while (it.next()) |l| : (md.tap_count += 1) {
+                if (md.tap_count == md.taps.len) return error.BadSetting;
+                md.taps[md.tap_count] = std.fmt.parseInt(usize, l, 10) catch return error.BadSetting;
+            }
+        }
         if (knob("OPENMX_NUDGE")) |v| {
             var it = std.mem.splitScalar(u8, std.mem.span(v), ':');
             const layer = std.fmt.parseInt(usize, it.first(), 10) catch return error.BadSetting;
@@ -1709,6 +1724,7 @@ pub const Model = struct {
         loadPhase("repack", &phase);
         const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
         if (md.layer_dump >= 0) md.layer_rows = try md.dev.buffer(md.hp.layers * dump_rows * md.hp.layerDump() * 4);
+        if (md.tap_count != 0) md.tap_rows = try md.dev.buffer(md.tap_count * 2 * tap_most * md.hp.dim * 4);
         try md.loadParams();
         if (patch) |p| try md.patchParams(p);
         loadPhase("params", &phase);
@@ -2185,6 +2201,19 @@ pub const Model = struct {
         fn keepRows(b: *Builder, layer: usize, from: Buf, n: usize, at: usize) !void {
             const to = b.md.layer_rows orelse return;
             try b.kernel("keep_rows", &.{ mac("XS", n), mac("STRIDE", b.md.hp.layerDump()), mac("AT", layer * dump_rows * b.md.hp.layerDump() + at), mac("ROWS", dump_rows) }, .{ (n + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, from), fx(1, to) });
+        }
+
+        /// OPENMX_LAYERTAP: the mean of the streams a chunk has at `layer`'s MoE block, and that block's input.
+        fn tapRows(b: *Builder, layer: usize) !void {
+            const md = b.md;
+            const to = md.tap_rows orelse return;
+            if (b.m <= max_rows) return;
+            const dim = md.hp.dim;
+            for (md.taps[0..md.tap_count], 0..) |tap, i| if (tap == layer) {
+                for ([_]Buf{ md.scratch.h, md.scratch.x }, [_]usize{ md.hp.hc, 1 }, 0..) |from, streams_n, k| {
+                    try b.kernel("tap_rows", &.{ mac("DIM", dim), mac("STREAMS", streams_n), mac("AT", (i * 2 + k) * tap_most * dim), mac("ROWS", tap_most) }, .{ (dim + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, from), fx(1, to) });
+                }
+            };
         }
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
@@ -3226,6 +3255,7 @@ pub const Model = struct {
             b.nudge = 0;
             try b.keepRows(layer, s.h, hp.hc * hp.dim, hp.dim);
             try b.keepRows(layer, s.x, hp.dim, (1 + hp.hc) * hp.dim);
+            try b.tapRows(layer);
             try b.moe();
             try b.keepRows(layer, s.pick, 2 * hp.picks, (2 + hp.hc) * hp.dim);
         }
@@ -3373,6 +3403,7 @@ pub const Model = struct {
         const dumped = bench and md.stream_dump >= 0 and which.chunked() and out == 0;
         try md.run(which, st, pos, ids.len, logits or dumped, out);
         if (dumped) try md.dumpStreams(pos, ids);
+        if (md.tap_rows != null and which.chunked()) try md.dumpTaps(pos, ids);
         if (md.layer_rows != null and pos + ids.len <= dump_rows) md.dumpLayers(pos, ids);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
@@ -3400,6 +3431,22 @@ pub const Model = struct {
                 for (h[i * out.k ..][0..out.k], f) |*d, v| d.* = @floatCast(v);
             }
             os.writeAll(fd, std.mem.sliceAsBytes(h[0 .. n * out.k]));
+        }
+    }
+
+    /// OPENMX_LAYERTAP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("TDP1"), u32 rows (at
+    /// most `tap_most`), u32 pos, u32 layers, u32 ids[rows], then per layer, in the order asked for, f16 [rows][dim] of
+    /// the streams' mean and f16 [rows][dim] of the MoE block's input.
+    fn dumpTaps(md: *Model, pos: usize, ids: []const u32) !void {
+        const n = @min(ids.len, tap_most);
+        const dim = md.hp.dim;
+        os.writeAll(md.tap_dump, std.mem.asBytes(&[4]u32{ 0x31504454, @intCast(n), @intCast(pos), @intCast(md.tap_count) }));
+        os.writeAll(md.tap_dump, std.mem.sliceAsBytes(ids[0..n]));
+        const half = try md.gpa.alloc(f16, n * dim);
+        defer md.gpa.free(half);
+        for (0..md.tap_count * 2) |k| {
+            for (half, md.tap_rows.?.as(f32)[k * tap_most * dim ..][0..half.len]) |*d, v| d.* = @floatCast(v);
+            os.writeAll(md.tap_dump, std.mem.sliceAsBytes(half));
         }
     }
 
