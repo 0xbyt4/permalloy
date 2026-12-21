@@ -1083,6 +1083,108 @@ test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 
     };
 }
 
+test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU's token by token: ragged blocks, a keep inside a block, the kept state" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.dev.matrixUnits()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(53);
+    const rng = prng.random();
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const ch = (2 * nk + nv) * dk;
+    const c = 64;
+    const most = 192;
+    const gin = try g.dev.buffer(most * ch * 2);
+    defer gin.deinit();
+    const gv = gin.as(f16)[0 .. most * ch];
+    // q and k l2-normed (q also / sqrt(DK)), as gdn_prep leaves them; v as it comes.
+    for (0..most) |m| for (0..2 * nk + nv) |h| {
+        const head = gv[m * ch + h * dk ..][0..dk];
+        var sq: f32 = 0;
+        var raw: [dk]f32 = undefined;
+        for (&raw) |*v| {
+            v.* = rng.float(f32) * 2 - 1;
+            sq += v.* * v.*;
+        }
+        const scale: f32 = if (h < nk) 1 / @sqrt(sq) / @sqrt(@as(f32, dk)) else if (h < 2 * nk) 1 / @sqrt(sq) else 1;
+        for (head, raw) |*to, v| to.* = @floatCast(v * scale);
+    };
+    const gb = try g.dev.buffer(most * 2 * nv * 4);
+    defer gb.deinit();
+    for (0..most) |m| for (0..nv) |t| {
+        gb.as(f32)[m * 2 * nv + t] = -rng.float(f32) * 0.5;
+        gb.as(f32)[m * 2 * nv + nv + t] = rng.float(f32);
+    };
+    const state = try g.dev.buffer(nv * dk * dk * 4);
+    defer state.deinit();
+    const kept = try g.dev.buffer(nv * dk * dk * 4);
+    defer kept.deinit();
+    const s0 = try gpa.alloc(f32, nv * dk * dk);
+    defer gpa.free(s0);
+    for (s0) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const out = try g.dev.buffer(most * nv * dk * 4);
+    defer out.deinit();
+    const work = try g.dev.buffer(nv * (dk + 2 * c) * dk * 2 + nv * 4 * c * 32 * 4);
+    defer work.deinit();
+    const st = try gpa.alloc(f64, dk * dk);
+    defer gpa.free(st);
+    const macros = [_]kernels.Macro{ .{ .name = "NK", .value = nk }, .{ .name = "NV", .value = nv }, .{ .name = "DK", .value = dk }, .{ .name = "CH", .value = ch }, g.ks.run() };
+    const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_scan", &macros), .groups = .{ dk / 32, nv, 1 }, .group = .{ 256, 1, 1 } };
+    // The outputs are about 0.03 at most and come within 1e-5 of the CPU's (the state goes through halfs); 1e-4
+    // still catches a strength 1% off.
+    // [rows, keep]: one row, part of a block, a whole one, blocks and a rest; a keep inside a block and on its edge.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 37, 37 }, .{ 64, 64 }, .{ 150, 150 }, .{ 150, 37 }, .{ 150, 64 }, .{ 100, 99 } }) |nk_| {
+        const n = nk_[0];
+        const keep = nk_[1];
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].keep = keep;
+        @memcpy(state.as(f32)[0 .. nv * dk * dk], s0);
+        @memset(kept.bytes()[0 .. nv * dk * dk * 4], 0xff);
+        @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
+        try g.run(l, &.{ gin, gb, state, out, ctl, kept, work }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+        for (0..nv) |t| {
+            for (st, 0..) |*v, i| v.* = s0[t * dk * dk + i];
+            for (0..n) |m| {
+                if (m == keep) for (st, kept.as(f32)[t * dk * dk ..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-3)) {
+                    std.debug.print("gdn_scan n={d} keep={d}: head {d} kept {d}: gpu {d} cpu {d}\n", .{ n, keep, t, i, got, want });
+                    return error.TestUnexpectedResult;
+                };
+                const q = gv[m * ch + (t % nk) * dk ..][0..dk];
+                const k = gv[m * ch + (nk + t % nk) * dk ..][0..dk];
+                const decay = @exp(@as(f64, gb.as(f32)[m * 2 * nv + t]));
+                const b: f64 = gb.as(f32)[m * 2 * nv + nv + t];
+                for (0..dk) |j| {
+                    const row = st[j * dk ..][0..dk];
+                    var sk: f64 = 0;
+                    for (row, k) |*sv, ki| {
+                        sv.* *= decay;
+                        sk += sv.* * @as(f64, ki);
+                    }
+                    const u = b * (@as(f64, gv[m * ch + (2 * nk + t) * dk + j]) - sk);
+                    var o: f64 = 0;
+                    for (row, k, q) |*sv, ki, qi| {
+                        sv.* += u * @as(f64, ki);
+                        o += sv.* * @as(f64, qi);
+                    }
+                    const got: f64 = out.as(f32)[(m * nv + t) * dk + j];
+                    if (!(@abs(got - o) <= 1e-4)) {
+                        std.debug.print("gdn_scan n={d} keep={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ n, keep, m, t, j, got, o });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+            for (st, state.as(f32)[t * dk * dk ..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-3)) {
+                std.debug.print("gdn_scan n={d} keep={d}: head {d} state {d}: gpu {d} cpu {d}\n", .{ n, keep, t, i, got, want });
+                return error.TestUnexpectedResult;
+            };
+        }
+    }
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
