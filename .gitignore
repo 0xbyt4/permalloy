@@ -1,4 +1,4 @@
-/mote
-# The pinned Zig, downloaded by build.sh
-/.zig-toolchain
+# Build output and Zig caches (./build.sh)
+/out
+/.zig-cache
 .DS_Store
