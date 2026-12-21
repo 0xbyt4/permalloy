@@ -917,6 +917,9 @@ pub const Model = struct {
     /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
     /// of a forward is what the leaf costs inside the forward (`twice`).
     twice: ?[]const u8 = null,
+    /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
+    /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
+    attn_splits: usize = 0,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -1147,6 +1150,7 @@ pub const Model = struct {
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
+        if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         try md.wrapShards();
         if (tuning.repack) |spec| try md.repackWeights(spec);
@@ -1796,7 +1800,7 @@ pub const Model = struct {
             // A KV head's keys are read once for all its query heads, a simdgroup of a threadgroup each; `splits`
             // threadgroups a (KV head, row) share its keys, and a combine merges their partial softmaxes.
             const by_cores = std.math.floorPowerOfTwo(usize, @max(md.cores / hp.kv, 1));
-            const splits = std.math.clamp(by_cores, 2, attn_splits_max);
+            const splits = std.math.clamp(if (md.attn_splits != 0) md.attn_splits else by_cores, 2, attn_splits_max);
             const part = [_]Macro{mac("SPLITS", splits)};
             try b.kernel("attn_decode", &(macros ++ part), .{ hp.kv, 0, splits }, .{ 32, hp.heads / hp.kv, 1 }, &.{
                 fx(0, s.q), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.attn_part), fx(4, b.ctl), fx(5, s.sel),
