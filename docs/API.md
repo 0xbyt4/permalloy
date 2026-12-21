@@ -65,6 +65,11 @@ After the load, errors have the OpenAI shape:
 - `code` is `null`, except for a prompt that is too long for the context:
   `context_length_exceeded` on `/v1/chat/completions` and `exceed_context_size_error` on `/completion`.
 - A `500` carries the internal error name as `message` (for example `OutOfMemory`).
+- A `503` with the message `server busy: too many requests at once` means that the server was at its
+  connection limit or body budget (see [Connection rules](#connection-rules)). It is not the `Loading model`
+  reply. Send the request again later. The connection limit applies also while the model loads.
+- A `408` with the message `the request did not arrive in time` means that the request head and body took
+  more than 60 seconds to arrive.
 - If the error happens after a stream has started, the server sends the same JSON object as one SSE event
   (`data: {...}`). The HTTP status is then already `200`.
 
