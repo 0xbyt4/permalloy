@@ -56,7 +56,7 @@ Caching, no matrix units).
 | Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:48-49, src/model.zig:1322 | Off | Off | verified on M5 Pro only |
 | Wide copy rounds (`OPENMX_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1062-1065 | Off | Off | verified on M5 Pro only |
 
-Every speed constant in the `fast` profile (src/model.zig:45-69) and the per-path tunings above were chosen by
+Every speed constant in the `fast` profile (src/model.zig:45-75) and the per-path tunings above were chosen by
 measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 
 ### Memory
