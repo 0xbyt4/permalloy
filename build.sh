@@ -43,7 +43,8 @@ if [ "$TARGET" = check ]; then
     for step in build bench test kernels; do
         steps=$((steps + 1))
         echo "== ./build.sh $step"
-        "$0" "$step" || failed="$failed $step"
+        # The script runs from its own folder (the cd above), so $0 may no longer resolve: call it by name here.
+        "./$(basename "$0")" "$step" || failed="$failed $step"
     done
     for py in bench/test_*.py tests/test_*.py; do
         [ -e "$py" ] || continue
