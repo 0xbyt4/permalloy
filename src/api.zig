@@ -231,7 +231,7 @@ pub const Server = struct {
         if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
         const messages = field(root, "messages") orelse return fail(conn, a, 400, null, "`messages` is required");
         if (messages != .array) return fail(conn, a, 400, null, "`messages` must be an array");
-        // What Mote does not do is refused, not ignored: several choices, and output constrained to JSON.
+        // What openmx does not do is refused, not ignored: several choices, and output constrained to JSON.
         if ((number(field(root, "n")) orelse 1) != 1) return fail(conn, a, 400, null, "`n` must be 1");
         if (string(field(field(root, "response_format") orelse .null, "type"))) |format| {
             if (!std.mem.eql(u8, format, "text")) return fail(conn, a, 400, null, "`response_format` is not supported");
@@ -334,7 +334,7 @@ pub const Server = struct {
             }
             id.* = @intCast(v.integer);
         }
-        // What Mote does not do is refused, not ignored.
+        // What openmx does not do is refused, not ignored.
         if (field(root, "json_schema") != null or nonEmpty(field(root, "grammar"))) return fail(conn, a, 400, null, "`json_schema` and `grammar` are not supported");
         if (nonEmpty(field(root, "stop"))) return fail(conn, a, 400, null, "`stop` words are not supported");
         if ((number(field(root, "n_probs")) orelse 0) > 0) return fail(conn, a, 400, null, "`n_probs` is not supported");
@@ -347,7 +347,7 @@ pub const Server = struct {
         const n_predict = number(field(root, "n_predict")) orelse -1;
         const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else whole(n_predict, std.math.maxInt(usize));
 
-        // The sampler chain. Without `samplers`, llama-server's default one less what Mote has not.
+        // The sampler chain. Without `samplers`, llama-server's default one less what openmx has not.
         var order: std.ArrayList(sample.Stage) = .empty;
         var penalties = field(root, "samplers") == null;
         if (field(root, "samplers")) |names| {

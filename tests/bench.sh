@@ -1,5 +1,5 @@
 #!/bin/sh
-# llmprobe's benchmark against Mote and mlx-serve serving the same GGUF, one after the other: one rung, one run.
+# llmprobe's benchmark against openmx and mlx-serve serving the same GGUF, one after the other: one rung, one run.
 #
 #   tests/bench.sh <model.gguf> [engine...] [-- llmprobe options]
 #
