@@ -169,6 +169,30 @@ pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque,
     dispatch_apply_f(count, null, ctx, work);
 }
 
+/// Work started on GCD's shared queue and waited for later: `start` it, `wait` before reading what it wrote.
+pub const Group = struct {
+    g: ?*anyopaque = null,
+    pending: bool = false,
+
+    pub fn start(self: *Group, ctx: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void {
+        if (self.g == null) self.g = dispatch_group_create();
+        dispatch_group_async_f(self.g, dispatch_get_global_queue(qos_user_interactive, 0), ctx, work);
+        self.pending = true;
+    }
+
+    /// Waits for every piece started since the last wait; nothing to wait for is a no-op.
+    pub fn wait(self: *Group) void {
+        if (!self.pending) return;
+        _ = dispatch_group_wait(self.g, std.math.maxInt(u64));
+        self.pending = false;
+    }
+};
+
+const qos_user_interactive: isize = 0x21;
+extern "c" fn dispatch_group_create() ?*anyopaque;
+extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
+extern "c" fn dispatch_group_async_f(group: ?*anyopaque, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
+extern "c" fn dispatch_group_wait(group: ?*anyopaque, timeout: u64) isize;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
 

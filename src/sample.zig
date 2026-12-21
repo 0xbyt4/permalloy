@@ -1,6 +1,7 @@
 //! Sampling, on the CPU over the best candidates of the GPU's logits: temperature, top-k, top-p, min-p, seed.
 const std = @import("std");
 const Cand = @import("model.zig").Cand;
+const Pick = @import("model.zig").Pick;
 const isImage = @import("model.zig").isImage;
 const knob = @import("model.zig").knob;
 const fast = @import("model.zig").fast;
@@ -164,6 +165,22 @@ pub const Sampler = struct {
             if (left < 0) return id;
         }
         return last;
+    }
+
+    /// The chain as kernels/draft_pick.metal takes it, null where a draft's logits are changed first (a bias, a
+    /// penalty), the draw is none (temperature 0) or the chain is longer than its four stages.
+    pub fn forGpu(self: *const Sampler) ?Pick {
+        const p = self.penalty;
+        if (self.temperature <= 0 or self.order.len > 4 or self.bias.len != 0) return null;
+        if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return null;
+        var stages: u32 = 0;
+        for (self.order, 0..) |stage, i| stages |= @as(u32, switch (stage) {
+            .top_k => 1,
+            .top_p => 2,
+            .min_p => 3,
+            .temperature => 4,
+        }) << @intCast(4 * i);
+        return .{ .stages = stages, .top_k = @intCast(@min(self.top_k, max_cands)), .top_p = self.top_p, .min_p = self.min_p, .temperature = self.temperature };
     }
 
     /// `raw` (best first) after the penalties and the bias, best first again, banned ones left out, into `buf`.

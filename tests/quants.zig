@@ -670,7 +670,11 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
         const ref = try gpa.alloc(f32, low * hc * dim);
         defer gpa.free(ref);
         try makeWeight(ty, rng, low, hc * dim, w.bytes(), ref);
-        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| {
+        const has_mx = g.ks.packs(ty, low);
+        const pw = if (has_mx) try mxPacked(g, ty, low, hc * dim, w) else w;
+        defer if (pw.key() != w.key()) pw.deinit();
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| for ([_]bool{ false, true }) |mx| {
+            if (mx and !has_mx) continue;
             const a = try g.dev.buffer(m * xs * 4);
             defer a.deinit();
             for (a.as(f32)[0 .. m * xs]) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
@@ -680,7 +684,7 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
             const out = try g.dev.buffer(m * dim * 4);
             defer out.deinit();
             @memset(out.bytes()[0 .. m * dim * 4], 0xff);
-            try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
+            if (mx) try g.run(try g.ks.mxHc(ty, low, dim, hc, m, xs), &.{ pw, a, hn, out }, &.{ 0, 0, 0, 0 }) else try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
             for (0..m) |mi| for (0..dim) |i| {
                 var want: f64 = 0;
                 var tol: f64 = 0;
@@ -699,11 +703,11 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
                 }
                 const got: f64 = out.as(f32)[mi * dim + i];
                 if (!(@abs(want - got) <= tol)) {
-                    std.debug.print("hc_mix {s} m={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mi, i, got, want });
+                    std.debug.print("hc_mix {s} m={d} mx {}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mx, mi, i, got, want });
                     return error.TestUnexpectedResult;
                 }
             };
-        }
+        };
     }
 }
 
@@ -1558,6 +1562,178 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
     }
 }
 
+/// `w` (n rows of k) packed for the matrix units, or itself where the kernels read the file's rows.
+fn mxPacked(g: *Gpu, ty: GgmlType, k: usize, n: usize, w: metal.Buffer) !metal.Buffer {
+    const size = kernels.Kernels.packedBytes(ty, k, n);
+    if (size == 0) return w;
+    const out = try g.dev.buffer(size);
+    @memset(out.bytes(), 0xff);
+    try g.run(try g.ks.mxPack(ty, k, n), &.{ w, out }, &.{ 0, 0 });
+    return out;
+}
+
+const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16 };
+
+test "mx_matvec off a packed weight equals a CPU dot product and gives a row the same bits whatever the rows beside it: every packed type, 1-8 rows, ragged outputs, a SwiGLU's pair" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(77);
+    const rng = prng.random();
+    inline for (packed_types) |ty| {
+        for ([_][2]usize{ .{ 2048, 4100 }, .{ 8192, 260 }, .{ 512, 2048 }, .{ 256, 37 } }) |shape| {
+            const k = shape[0];
+            // The file's own rows are read by whole groups.
+            const n = if (ty == .bf16) std.mem.alignBackward(usize, shape[1], 32) else shape[1];
+            var w: [2]metal.Buffer = undefined;
+            var pw: [2]metal.Buffer = undefined;
+            var ref: [2][]f32 = undefined;
+            for (0..2) |i| {
+                w[i] = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+                ref[i] = try gpa.alloc(f32, k * n);
+                try makeWeight(ty, rng, k, n, w[i].bytes(), ref[i]);
+                pw[i] = try mxPacked(g, ty, k, n, w[i]);
+            }
+            defer for (0..2) |i| {
+                gpa.free(ref[i]);
+                if (pw[i].key() != w[i].key()) pw[i].deinit();
+                w[i].deinit();
+            };
+            const x = try g.dev.buffer(8 * k * 4);
+            defer x.deinit();
+            const xv = x.as(f32);
+            for (xv[0 .. 8 * k]) |*v| v.* = rng.floatNorm(f32);
+            const first = try gpa.alloc(f32, 8 * n);
+            defer gpa.free(first);
+            const o = try g.dev.buffer(8 * n * 4);
+            defer o.deinit();
+            for ([_]bool{ false, true }) |pair| for ([_]usize{ 8, 1, 2, 3, 5 }) |m| {
+                @memset(o.bytes(), 0xff);
+                const l = try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = m, .pair = pair });
+                try g.run(l, &.{ pw[0], x, o, pw[1] }, &.{ 0, 0, 0, 0 });
+                const got = o.as(f32)[0 .. m * n];
+                if (m == 8) @memcpy(first, got) else {
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first[0 .. m * n]), std.mem.sliceAsBytes(got));
+                    continue;
+                }
+                for (0..m) |mi| for (0..n) |r| {
+                    var sum = [2]f64{ 0, 0 };
+                    var scale = [2]f64{ 0, 0 };
+                    for (0..2) |half| for (xv[mi * k ..][0..k], ref[half][r * k ..][0..k]) |a, b| {
+                        sum[half] += @as(f64, a) * b;
+                        scale[half] += @abs(@as(f64, a) * b);
+                    };
+                    const want = if (pair) silu(sum[0]) * sum[1] else sum[0];
+                    const tol = 1e-5 * (if (pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0]) + 1e-30;
+                    if (!(@abs(want - got[mi * n + r]) <= tol)) {
+                        std.debug.print("mx {s} k={d} n={d} pair {}: row {d} out {d}: gpu {d} cpu {d} tol {d}\n", .{ @tagName(ty), k, n, pair, mi, r, got[mi * n + r], want, tol });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            };
+        }
+    }
+}
+
+test "mx_matvec's own outputs equal the CPU's: GatedDeltaNet's conv with its state, fewer tokens than rows, and the hyper-connection's low rank and injection" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(78);
+    const rng = prng.random();
+    // Channels of the conv end inside a group of 32 rows; outputs past them are plain.
+    const k = 2048;
+    const n = 300;
+    const ch = 200;
+    const taps = 4;
+    const state_slots = 3;
+    const slot = ch * (taps - 1) + 8;
+    const cur = 1;
+    const cw = try g.dev.buffer(ch * taps * 4);
+    defer cw.deinit();
+    for (cw.as(f32)[0 .. ch * taps]) |*v| v.* = rng.float(f32) - 0.5;
+    const cs = try g.dev.buffer(state_slots * slot * 4);
+    defer cs.deinit();
+    const x = try g.dev.buffer(5 * k * 4);
+    defer x.deinit();
+    for (x.as(f32)[0 .. 5 * k]) |*v| v.* = (rng.float(f32) - 0.5) * 0.1;
+    const o = try g.dev.buffer(5 * n * 4);
+    defer o.deinit();
+    inline for (packed_types) |ty| if (ty != .bf16) {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        const pw = try mxPacked(g, ty, k, n, w);
+        defer pw.deinit();
+        for ([_][2]usize{ .{ 1, 1 }, .{ 2, 2 }, .{ 5, 5 }, .{ 5, 2 } }) |rows| {
+            const m = rows[0];
+            const ctl = try control(g, 0, @intCast(rows[1]));
+            defer ctl.deinit();
+            ctl.as(openmx.model.Ctl)[0].cur = cur;
+            const before = try gpa.alloc(f32, state_slots * slot);
+            defer gpa.free(before);
+            for (before) |*v| v.* = rng.float(f32) - 0.5;
+            @memcpy(cs.as(f32)[0..before.len], before);
+            try g.run(try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = m, .act = .conv, .conv = .{ .ch = ch, .taps = taps, .slots = state_slots, .slot = slot } }), &.{ pw, x, o, cw, cs, ctl }, &.{ 0, 0, 0, 0, 0, 0 });
+            for (0..n) |r| {
+                // The taps' window: the state's inputs, then the tokens'; an input's error follows its sum's magnitudes.
+                var window: [taps - 1 + 5]f64 = undefined;
+                var err: [taps - 1 + 5]f64 = @splat(0);
+                if (r < ch) for (0..taps - 1) |t| {
+                    window[t] = before[cur * slot + r * (taps - 1) + t];
+                };
+                for (0..rows[1]) |mi| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (x.as(f32)[mi * k ..][0..k], ref[r * k ..][0..k]) |a, b| {
+                        sum += @as(f64, a) * b;
+                        scale += @abs(@as(f64, a) * b);
+                    }
+                    window[taps - 1 + mi] = sum;
+                    err[taps - 1 + mi] = 1e-5 * scale + 1e-30;
+                    var want = sum;
+                    var tol = err[taps - 1 + mi];
+                    if (r < ch) {
+                        want = 0;
+                        tol = 1e-6;
+                        for (0..taps) |t| {
+                            const c: f64 = cw.as(f32)[r * taps + t];
+                            want += c * window[mi + t];
+                            tol += 1.1 * @abs(c) * (err[mi + t] + 1e-6 * @abs(window[mi + t]));
+                        }
+                        want = silu(want);
+                    }
+                    try std.testing.expectApproxEqAbs(want, @as(f64, o.as(f32)[mi * n + r]), tol);
+                    // A token leaves its window in its slot, the last slot taking every later one.
+                    if (r < ch and (mi < state_slots - 1 or mi + 1 == rows[1])) for (0..taps - 1) |t| {
+                        const kept: f64 = cs.as(f32)[@as(usize, @min(mi, state_slots - 1)) * slot + r * (taps - 1) + t];
+                        try std.testing.expectApproxEqAbs(window[mi + 1 + t], kept, err[mi + 1 + t] + 1e-6 * @abs(kept));
+                    };
+                }
+            }
+        }
+        const low = 260;
+        const hc = 4;
+        try g.run(try g.ks.mxMatvec(.{ .ty = ty, .k = k, .n = n, .m = 3, .act = .hc, .hc = hc, .low = low }), &.{ pw, x, o }, &.{ 0, 0, 0 });
+        for (0..3) |mi| for (0..n) |r| {
+            var sum: f64 = 0;
+            var scale: f64 = 0;
+            for (x.as(f32)[mi * k ..][0..k], ref[r * k ..][0..k]) |a, b| {
+                sum += @as(f64, a) * b;
+                scale += @abs(@as(f64, a) * b);
+            }
+            const want = if (r < low) silu(sum / hc) else 2 / (1 + @exp(-sum / hc));
+            try std.testing.expectApproxEqAbs(want, @as(f64, o.as(f32)[mi * n + r]), 1e-5 * scale + 1e-6 * @abs(want) + 1e-6);
+        };
+    };
+}
+
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
     const path = std.mem.span(openmx.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
@@ -1637,4 +1813,126 @@ test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-
     try std.testing.expectEqualSlices(u32, &want, counts.as(u32)[0..want.len]);
     // The pool of 8 made full sharing happen for every row count: 8 distinct experts, 3 times each at least.
     for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
+}
+
+test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, as the CPU does, and hands the next pass its token row and its grids or none" {
+    const model = openmx.model;
+    const sample = openmx.sample;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(71);
+    const rng = prng.random();
+    const below = 3000;
+    const specials = 20;
+    const special_from = 9000;
+    const far_n = 37;
+    const places = below + specials + far_n;
+    const dim = 8;
+    const steps = 5;
+    const pipe = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = sample.max_cands } });
+    const logits = try g.dev.buffer(places * 4);
+    const far = try g.dev.buffer(far_n * 4);
+    const pick = try g.dev.buffer(@sizeOf(model.Pick));
+    const drawn = try g.dev.buffer(2 * @sizeOf(model.Drawn));
+    const embd = try g.dev.buffer((below + specials) * dim * 2);
+    const far_embd = try g.dev.buffer(far_n * dim * 2);
+    const row = try g.dev.buffer(dim * 2);
+    const plan = try g.dev.buffer(steps * 12);
+    const grids = try g.dev.buffer(steps * 12);
+    const bufs = [_]metal.Buffer{ logits, far, pick, drawn, drawn, embd, far_embd, row, plan, grids };
+    defer for (bufs, 0..) |b, i| if (i != 4) b.deinit();
+    for (far.as(u32), 0..) |*id, i| id.* = @intCast(4000 + 7 * i);
+    for (embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 31);
+    for (far_embd.as(u16), 0..) |*v, i| v.* = @truncate(i *% 57 + 5);
+    for (plan.as(u32), 0..) |*v, i| v.* = @intCast(i + 1);
+    const orders = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &.{ .top_k, .temperature, .top_p }, &.{ .min_p, .temperature }, &.{ .top_k, .top_p, .min_p, .temperature } };
+    for (0..60) |trial| {
+        // Whole and half steps, so that ties are common.
+        for (logits.as(f32)) |*v| v.* = @round(rng.floatNorm(f32) * 4) / 2;
+        // A clear winner now and then, in each part of the list.
+        if (trial % 4 == 1) logits.as(f32)[rng.uintLessThan(usize, below)] = 30;
+        if (trial % 4 == 2) logits.as(f32)[below + rng.uintLessThan(usize, specials)] = 30;
+        if (trial % 4 == 3) logits.as(f32)[below + specials + rng.uintLessThan(usize, far_n)] = 30;
+        const sp = sample.Sampler{ .temperature = 0.7 + 0.1 * @as(f32, @floatFromInt(trial % 5)), .top_k = if (trial % 3 == 0) 0 else 20, .top_p = 0.9, .min_p = 0.05, .rng = .init(1), .order = orders[trial % orders.len] };
+        const o = &pick.as(model.Pick)[0];
+        o.* = sp.forGpu().?;
+        o.places = places;
+        o.below = below;
+        o.special_from = special_from;
+        o.specials = specials;
+        o.keep = sample.max_cands;
+        o.chain = 0.4;
+        o.least = if (trial % 2 == 0) 0 else 0.35;
+        o.u = rng.float(f32);
+        o.last = @intFromBool(trial % 7 == 6);
+        drawn.as(model.Drawn)[0].run = 0.9;
+        @memset(grids.as(u32), 99);
+        try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &bufs, &.{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0 });
+
+        // The CPU's: the places sorted best first, the lower place on a tie, then the sampler's own `propose`.
+        var order: [places]u32 = undefined;
+        for (&order, 0..) |*p, i| p.* = @intCast(i);
+        std.mem.sort(u32, &order, logits.as(f32), struct {
+            fn better(l: []f32, a: u32, b: u32) bool {
+                return l[a] > l[b] or (l[a] == l[b] and a < b);
+            }
+        }.better);
+        var cands: [sample.max_cands]model.Cand = undefined;
+        for (&cands, order[0..sample.max_cands]) |*c, p| c.* = .{ .id = if (p < below) p else if (p < below + specials) special_from + p - below else far.as(u32)[p - below - specials], .logit = logits.as(f32)[p] };
+        var q: sample.Proposal = .{};
+        sp.propose(&cands, &q);
+        const d = &drawn.as(model.Drawn)[1];
+        try std.testing.expectEqual(q.n, d.n);
+        try std.testing.expectEqualSlices(u32, q.ids[0..q.n], d.ids[0..q.n]);
+        for (q.p[0..q.n], d.p[0..q.n]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+        // The draw: the first candidate the chances up to it exceed `u`.
+        var sum: f64 = 0;
+        const at = for (d.p[0..q.n], 0..) |p, i| {
+            sum += p;
+            if (sum > o.u + 1e-6) break i;
+        } else q.n - 1;
+        if (@abs(sum - o.u) > 1e-5 and @abs(sum - d.p[at] - o.u) > 1e-5) try std.testing.expectEqual(d.ids[at], d.id);
+        const own = std.mem.indexOfScalar(u32, d.ids[0..q.n], d.id).?;
+        try std.testing.expectApproxEqAbs(0.9 * d.p[own], d.run, 1e-5);
+        const worth = 0.9 * d.p[0] >= o.least;
+        try std.testing.expectEqual(@as(u32, @intFromBool(worth)), d.kept);
+        const more = worth and o.last == 0 and d.run >= o.chain;
+        try std.testing.expectEqual(@as(u32, @intFromBool(more)), d.more);
+        for (grids.as(u32), plan.as(u32)) |a, b| try std.testing.expectEqual(if (more) b else 0, a);
+        const p = order[own];
+        const want = if (p < below + specials) embd.as(u16)[p * dim ..][0..dim] else far_embd.as(u16)[(p - below - specials) * dim ..][0..dim];
+        try std.testing.expectEqualSlices(u16, want, row.as(u16)[0..dim]);
+    }
+}
+
+test "a token's rows through one matvec (OPENMX_PER_ONCE) leave the outputs of a matvec a row, bit for bit: every type, 4 and 8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(83);
+    const rng = prng.random();
+    const k = 4096;
+    const n = 64;
+    inline for (all_types) |ty| {
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        for ([_]usize{ 4, 8 }) |m| {
+            const x = try g.dev.buffer(m * k * 4);
+            defer x.deinit();
+            for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+            const together = try g.dev.buffer(m * n * 4);
+            defer together.deinit();
+            const apart = try g.dev.buffer(m * n * 4);
+            defer apart.deinit();
+            try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, together }, &.{ 0, 0, 0 });
+            for (0..m) |i| try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n }), &.{ w, x, apart }, &.{ 0, i * k * 4, i * n * 4 });
+            try std.testing.expectEqualSlices(u32, apart.as(u32), together.as(u32));
+        }
+    }
 }
