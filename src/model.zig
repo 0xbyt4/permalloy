@@ -57,7 +57,7 @@ pub const speed_profile = struct {
     /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
     pub const copy_rows = true;
     /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
-    /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
+    /// long before). Outside `fast`: `default_copy_window`.
     pub const copy_window: usize = 1 << 20;
     /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
     pub const draft_below: usize = 32768;
