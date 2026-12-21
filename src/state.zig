@@ -1670,6 +1670,68 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
     }
 }
 
+test "copied drafts past the draft rows keep the sequences' distribution" {
+    // The copy toy under the fixed policy (no set rows, no wide rounds) with OPENMX_COPY_MAX: the copy's rates start
+    // high every reply, so forwards of 3 and more rows run and their later drafts are verified.
+    const Case = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32 };
+    const cases = [_]Case{
+        .{ .name = "copy_max 6 T1.0", .temperature = 1.0, .top_k = 0, .top_p = 1 },
+        .{ .name = "copy_max 6 T0.8 top_p0.9", .temperature = 0.8, .top_k = 0, .top_p = 0.9 },
+    };
+    const trials = 200_000;
+    for (cases, 0..) |c, ci| {
+        var fm = RH.Fake{ .slots = model.slots, .toy = .copy, .copy_max = model.slots };
+        var sl = WT.slot();
+        var s = sample.Sampler{ .temperature = c.temperature, .top_k = c.top_k, .top_p = c.top_p, .rng = .init(700 + ci) };
+        const want = WT.expected(&s);
+        var got: [WT.cells]f64 = @splat(0);
+        var deep: [model.slots]usize = @splat(0);
+        for (0..trials) |_| {
+            sl.copy_comes = @splat(@splat(0.95));
+            try WT.start(&sl, &fm);
+            var last: ?u32 = null;
+            var idx: usize = 0;
+            for (0..WT.L) |_| {
+                const t = try RH.step(&sl, &fm, &s, last);
+                deep[sl.row] += 1;
+                idx = idx * RH.V + t;
+                last = t;
+            }
+            got[idx] += 1;
+        }
+        var chi: f64 = 0;
+        var df: usize = 0;
+        var pool_e: f64 = 0;
+        var pool_g: f64 = 0;
+        for (want, got) |w, g| {
+            const e = w * @as(f64, @floatFromInt(trials));
+            if (w == 0) {
+                if (g != 0) return error.ImpossibleSequence;
+                continue;
+            }
+            if (e < 5) {
+                pool_e += e;
+                pool_g += g;
+                continue;
+            }
+            chi += (g - e) * (g - e) / e;
+            df += 1;
+        }
+        if (pool_e > 0) {
+            chi += (pool_g - pool_e) * (pool_g - pool_e) / pool_e;
+            df += 1;
+        }
+        df -= 1;
+        const d: f64 = @floatFromInt(df);
+        const a = 2.0 / (9.0 * d);
+        const crit = d * std.math.pow(f64, 1 - a + 3.09 * @sqrt(a), 3);
+        std.debug.print("copy rows [{s}]: chi {d:.1} df {d} crit(0.999) {d:.1}; tokens read at row 0..5: {any}; forwards {d}\n", .{ c.name, chi, df, crit, deep, fm.narrow_forwards });
+        try std.testing.expect(chi <= crit);
+        // Tokens read at rows 2 and 3, behind 2 and 3 drafts that stood: forwards of 3 and 4 rows ran.
+        try std.testing.expect(deep[2] > trials / 50 and deep[3] > trials / 100);
+    }
+}
+
 /// Greedy decoding of the copy toy over `len` tokens, checked token by token against `WT.greedy`. `breaks[r]`: a wide
 /// round's draft at row r did not come. `flip` (0: none): every `flip` tokens wide rounds are forced, or left to the
 /// slot's weighing, in turn.
