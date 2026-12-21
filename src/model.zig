@@ -31,7 +31,7 @@ pub const Profile = enum {
 pub const default_profile: Profile = .fast;
 
 /// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
-/// OPENMX_* knobs alone decide how it runs; `--profile fast` there fixes the knobs `speed_profile` sets.
+/// OPENMX_* knobs alone decide how it runs; with `--profile fast` there a knob that is set still wins (`Tuning`).
 pub var profile: Profile = if (bench) .exact else default_profile;
 
 /// Whether the `fast` profile runs.
@@ -80,6 +80,65 @@ pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);
 }
+
+/// The settings that `--profile` and the bench build's knobs decide at load. The profile's values come first; in the
+/// bench build a knob that is set replaces the profile's value, so `--profile fast` with a knob measures the profile
+/// with that one setting changed. OPENMX_ROWS replaces the whole list of row counts. OPENMX_COPY can only turn
+/// copied drafts on. The product build reads no knob: the profile alone decides.
+pub const Tuning = struct {
+    /// Null: the model's default shortlist (`draft_below_default`).
+    draft_below: ?usize = null,
+    draft_seen: usize = 0,
+    seen_far: usize = short_far,
+    chain: f32 = 0,
+    copy_rows: bool = false,
+    copy_window: usize = 8192,
+    force_rows: [8]u8 = @splat(0),
+    force_count: usize = 0,
+    tile: ?[]const u8 = null,
+    tile_min: usize = 1,
+    wide: usize = 0,
+    repack: ?[]const u8 = null,
+
+    pub fn resolve() Tuning {
+        var t: Tuning = .{};
+        if (fast()) {
+            t.draft_below = speed_profile.draft_below;
+            t.draft_seen = speed_profile.draft_seen;
+            t.seen_far = speed_profile.seen_far;
+            t.chain = speed_profile.chain;
+            t.copy_rows = speed_profile.copy_rows;
+            t.copy_window = speed_profile.copy_window;
+            t.force_rows[0] = speed_profile.rows;
+            t.force_count = 1;
+            t.tile = speed_profile.tile;
+            t.tile_min = speed_profile.tile_min;
+            t.wide = speed_profile.wide;
+            t.repack = speed_profile.repack;
+        }
+        if (knob("OPENMX_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
+        if (knob("OPENMX_DRAFT_SEEN")) |v| t.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("OPENMX_SEEN_FAR")) |v| t.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
+        if (knob("OPENMX_CHAIN")) |v| t.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (knob("OPENMX_COPY") != null) t.copy_rows = true;
+        if (knob("OPENMX_COPY_WINDOW")) |v| t.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch t.copy_window;
+        if (knob("OPENMX_ROWS")) |v| {
+            t.force_rows = @splat(0);
+            t.force_count = 0;
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            while (it.next()) |r| {
+                if (t.force_count == t.force_rows.len) break;
+                t.force_rows[t.force_count] = std.fmt.parseInt(u8, r, 10) catch 1;
+                t.force_count += 1;
+            }
+        }
+        if (knob("OPENMX_TILE")) |v| t.tile = std.mem.span(v);
+        if (knob("OPENMX_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        return t;
+    }
+};
 
 const Buf = metal.Buffer;
 /// The most candidates a draft reads (sample.max_cands, which imports this file).
@@ -1009,27 +1068,19 @@ pub const Model = struct {
             .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
+        const tuning = Tuning.resolve();
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
-            md.draft_below = draft_below_default;
-            if (knob("OPENMX_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
-            if (knob("OPENMX_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-            if (knob("OPENMX_SEEN_FAR")) |v| md.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
-            if (fast()) {
-                md.draft_below = speed_profile.draft_below;
-                md.draft_seen = speed_profile.draft_seen;
-                md.seen_far = speed_profile.seen_far;
-            }
+            md.draft_below = tuning.draft_below orelse draft_below_default;
+            md.draft_seen = tuning.draft_seen;
+            md.seen_far = tuning.seen_far;
             if (md.draft_below >= special_from) md.draft_below = 0;
             if (md.draft_below == 0) md.draft_seen = 0;
         }
         md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("OPENMX_SPIN") != null;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         md.rows_adapt = knob("OPENMX_ROWS_ADAPT") != null;
-        md.copy_rows = knob("OPENMX_COPY") != null;
-        if (knob("OPENMX_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
@@ -1037,19 +1088,16 @@ pub const Model = struct {
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
         md.cand_log = knob("OPENMX_CANDLOG") != null;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
-        if (fast()) {
-            md.chain = speed_profile.chain;
-            md.copy_rows = speed_profile.copy_rows;
-            md.copy_window = speed_profile.copy_window;
-            md.force_rows[0] = speed_profile.rows;
-            md.force_count = 1;
-            md.tile = speed_profile.tile;
-            md.tile_min = speed_profile.tile_min;
-        }
-        if (knob("OPENMX_WIDE")) |v| md.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        md.chain = tuning.chain;
+        md.copy_rows = tuning.copy_rows;
+        md.copy_window = tuning.copy_window;
+        md.force_rows = tuning.force_rows;
+        md.force_count = tuning.force_count;
+        md.tile = tuning.tile;
+        md.tile_min = tuning.tile_min;
+        md.wide = tuning.wide;
         if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
         md.wide_twin = knob("OPENMX_WIDE_TWIN") != null;
-        if (fast()) md.wide = speed_profile.wide;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
         if (md.wide != 0) md.wide = std.math.clamp(md.wide, slots + 1, max_wide);
@@ -1058,26 +1106,16 @@ pub const Model = struct {
             md.wide = 0;
         }
         if (md.wide != 0) md.logit_rows = @max(max_rows, (md.wide + md.wide_tm - 1) / md.wide_tm * md.wide_tm);
-        if (knob("OPENMX_ROWS")) |v| {
-            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
-            while (it.next()) |r| : (md.force_count += 1) {
-                if (md.force_count == md.force_rows.len) break;
-                md.force_rows[md.force_count] = std.fmt.parseInt(u8, r, 10) catch 1;
-            }
-        }
         clock.on = os.setting("OPENMX_TIMING") != null;
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
         if (knob("OPENMX_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
-        if (knob("OPENMX_TILE")) |v| md.tile = std.mem.span(v);
-        if (knob("OPENMX_TILE_MIN")) |v| md.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
         try md.wrapShards();
-        if (fast()) try md.repackWeights(speed_profile.repack);
-        if (knob("OPENMX_REPACK")) |v| try md.repackWeights(std.mem.span(v));
+        if (tuning.repack) |spec| try md.repackWeights(spec);
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
@@ -2756,4 +2794,52 @@ test "the bench build starts exact, so its knobs alone decide how it runs; the p
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
+}
+
+test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows" {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE" };
+    for (names) |n| _ = c.unsetenv(n);
+    defer for (names) |n| {
+        _ = c.unsetenv(n);
+    };
+    const before = profile;
+    defer profile = before;
+
+    profile = .fast;
+    const plain = Tuning.resolve();
+    try std.testing.expectEqual(@as(usize, 1), plain.force_count);
+    try std.testing.expectEqual(speed_profile.rows, plain.force_rows[0]);
+    try std.testing.expectEqualStrings(speed_profile.repack, plain.repack.?);
+    try std.testing.expectEqual(speed_profile.chain, plain.chain);
+    try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
+    try std.testing.expectEqual(speed_profile.wide, plain.wide);
+
+    _ = c.setenv("OPENMX_ROWS", "2,3", 1);
+    _ = c.setenv("OPENMX_TILE", "ffn_down", 1);
+    _ = c.setenv("OPENMX_REPACK", "out=q8_0", 1);
+    _ = c.setenv("OPENMX_CHAIN", "0", 1);
+    _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
+    _ = c.setenv("OPENMX_WIDE", "0", 1);
+    const set = Tuning.resolve();
+    try std.testing.expectEqual(@as(usize, 2), set.force_count);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0 }, set.force_rows[0..3]);
+    try std.testing.expectEqualStrings("ffn_down", set.tile.?);
+    try std.testing.expectEqualStrings("out=q8_0", set.repack.?);
+    try std.testing.expectEqual(@as(f32, 0), set.chain);
+    try std.testing.expectEqual(@as(?usize, 0), set.draft_below);
+    try std.testing.expectEqual(@as(usize, 0), set.wide);
+    // Knobs the profile does not override keep the profile's values.
+    try std.testing.expectEqual(speed_profile.copy_window, set.copy_window);
+    try std.testing.expectEqual(speed_profile.tile_min, set.tile_min);
+
+    profile = .exact;
+    for (names) |n| _ = c.unsetenv(n);
+    const exact = Tuning.resolve();
+    try std.testing.expectEqual(@as(usize, 0), exact.force_count);
+    try std.testing.expect(exact.repack == null);
+    try std.testing.expect(exact.draft_below == null);
 }
