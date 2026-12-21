@@ -15,9 +15,16 @@ pub fn bits(ty: GgmlType) f32 {
 /// Whether `quantize` makes blocks of `ty`.
 pub fn makes(ty: GgmlType) bool {
     return switch (ty) {
-        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16 => true,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16, .bf16 => true,
         else => false,
     };
+}
+
+/// The bf16 nearest to `v`, the even one of two as near: `v` itself where its low 16 bits are zeros.
+fn bf16Bits(v: f32) u16 {
+    const b: u32 = @bitCast(v);
+    if (std.math.isNan(v)) return @intCast((b >> 16) | 1);
+    return @intCast((b + 0x7FFF + ((b >> 16) & 1)) >> 16);
 }
 
 /// `src` (whole blocks of weights) as blocks of `ty` in `dst`.
@@ -27,6 +34,10 @@ pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
     std.debug.assert(makes(ty) and src.len % be == 0 and dst.len == src.len / be * bb);
     if (ty == .f16) {
         for (src, 0..) |v, i| std.mem.writeInt(u16, dst[2 * i ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+        return;
+    }
+    if (ty == .bf16) {
+        for (src, 0..) |v, i| std.mem.writeInt(u16, dst[2 * i ..][0..2], bf16Bits(v), .little);
         return;
     }
     var i: usize = 0;
@@ -204,4 +215,13 @@ test "a repacked block decodes to its weights within the type's step" {
         std.debug.print("repack {s}: relative rms error {d:.4}\n", .{ @tagName(ty), @sqrt(err / norm) });
         try std.testing.expect(@sqrt(err / norm) < bound);
     }
+}
+
+test "bf16 keeps the values it can hold and rounds the others to the nearest" {
+    var dst: [10]u8 = undefined;
+    quantize(.bf16, &.{ 1.0, -0.0116577148, 3.140625, 1.00390625, 1.01171875 }, &dst);
+    var y: [5]f32 = undefined;
+    try quants.dequantize(.bf16, &dst, &y);
+    // The last two lie halfway between 1 and 1.0078125 and between that and 1.015625: to the even one.
+    try std.testing.expectEqualSlices(f32, &.{ 1.0, -0.0116577148, 3.140625, 1.0, 1.015625 }, &y);
 }
