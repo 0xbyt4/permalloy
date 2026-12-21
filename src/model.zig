@@ -128,6 +128,7 @@ pub const Tuning = struct {
     mx: ?[]const u8 = null,
     wide: usize = 0,
     repack: ?[]const u8 = null,
+    screen: usize = 0,
     copy_max: usize = 0,
 
     pub fn resolve() Tuning {
@@ -173,6 +174,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
@@ -1106,7 +1108,8 @@ const Step = struct {
     binds: []const Bind,
     /// `sparse`: only once the context outgrows QSA's budget. `per_block`: so, and over the whole blocks so far
     /// rather than `launch.groups[0]`. `logits`: a chunk's readout, only in a forward that asks for its logits.
-    when: enum { always, sparse, per_block, logits } = .always,
+    /// `whole`, `screened`: the output head over every id, or in two stages (`Model.screen`).
+    when: enum { always, sparse, per_block, logits, whole, screened } = .always,
     /// The grid axis that counts the forward's rows, `per` of them a threadgroup: fewer rows dispatch fewer groups.
     /// `mul` grid rows a row (an MoE's pairs), and `plus` groups beyond those.
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
@@ -1212,6 +1215,21 @@ const RepackCtx = struct {
         quants.dequantize(j.t.ty, j.t.data[j.from / be * bb ..][0 .. j.count / be * bb], x) catch @panic("repack: bad tensor");
         repack.quantize(j.ty, x, self.dst[j.at..][0 .. j.count / j.ty.blockElems() * j.ty.blockBytes()]);
     }
+};
+
+/// The output head in two stages (OPENMX_SCREEN): every id scored off a copy of the head at 2 bits
+/// (kernels/mx_coarse.h), then the `keep` best ids again off the file's own rows, over their coarse scores in the
+/// logits. An id the coarse stage puts too low keeps its coarse score.
+const Screen = struct {
+    keep: usize,
+    /// output.weight at 2 bits.
+    coarse: Buf,
+    /// A forward's activations as the coarse stage reads them, its rows' listed ids, and each row's exact scores of those.
+    x: Buf,
+    /// The largest coarse score of every 32 ids.
+    most: Buf,
+    list: Buf,
+    fine: [max_rows]Buf,
 };
 
 /// A weight's place, what `Model.dense_halfs` is keyed by: its buffer and offset.
@@ -1531,6 +1549,11 @@ pub const Model = struct {
     /// wait of the host between them (`draftChain`); null: off, or no shortlist.
     links: ?Links = null,
     links_kept: ?Links = null,
+    /// OPENMX_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
+    /// (`whole_head`).
+    screen: ?Screen = null,
+    /// The next forwards' logits are all exact: a request with a bias, penalties or log-probabilities reads any of them.
+    whole_head: bool = true,
     /// `links` were made: a state keeps the embedding's rows of its own ids for them (`State.far_embd`).
     gpu_chain: bool = false,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
@@ -1756,6 +1779,8 @@ pub const Model = struct {
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
         loadPhase("pack for the matrix units", &phase);
+        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        loadPhase("the screened output head", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
@@ -2136,6 +2161,50 @@ pub const Model = struct {
         return std.mem.eql(u8, text, "1") or mxTakes(text, leaf, 1);
     }
 
+    /// `screen` for `keep` ids a row. The copy at 2 bits is made of the file's rows, a share of them at a time.
+    fn makeScreen(md: *Model, keep: usize) !void {
+        const wt = md.fileWeight("output.weight") catch return;
+        if (!md.ker.coarsens(wt.k) or keep >= wt.rows) return;
+        const start = metal.hostSeconds();
+        const d = md.dev;
+        var s = Screen{
+            .keep = keep,
+            .coarse = try d.buffer(kernels.Kernels.coarseBytes(wt.k, wt.rows)),
+            .x = try d.buffer(kernels.Kernels.coarseXBytes(wt.k)),
+            .most = try d.buffer(max_rows * ((wt.rows + 31) / 32) * 4),
+            .list = try d.buffer(max_rows * keep * 4),
+            .fine = undefined,
+        };
+        for (&s.fine) |*b| b.* = try d.buffer(keep * 4);
+        const share = 8192;
+        const floats = try d.buffer(share * wt.k * 4);
+        defer floats.deinit();
+        var row: usize = 0;
+        while (row < wt.rows) : (row += share) {
+            const n = @min(share, wt.rows - row);
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const cmds = d.commands();
+            cmds.setBuffer(wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k), 0);
+            cmds.setBuffer(floats, 0, 1);
+            cmds.launch(try md.ker.dequant(wt.ty, n * wt.k));
+            cmds.barrier();
+            cmds.setBuffer(floats, 0, 0);
+            cmds.setBuffer(s.coarse, kernels.Kernels.coarseBytes(wt.k, row), 1);
+            cmds.launch(try md.ker.coarsePack(wt.k, n));
+            cmds.commit();
+            try cmds.wait();
+        }
+        md.screen = s;
+        std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
+    }
+
+    /// The weight `name` as the file has it, whatever OPENMX_REPACK made of it.
+    fn fileWeight(md: *const Model, name: []const u8) !Weight {
+        const t = md.file.tensors.get(name) orelse return error.MissingTensor;
+        return md.windowed(name, t);
+    }
+
     fn weight(md: *const Model, name: []const u8) !Weight {
         const e = md.file.tensors.getEntry(name) orelse {
             std.debug.print("missing tensor {s}\n", .{name});
@@ -2145,6 +2214,10 @@ pub const Model = struct {
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
         if (md.repacked.get(key)) |r| if (!ownWeight(knob("OPENMX_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
+        return md.windowed(leaf, t);
+    }
+
+    fn windowed(md: *const Model, leaf: []const u8, t: gguf.Tensor) !Weight {
         const win = for (md.windows) |w| {
             if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
         } else return error.MissingTensor;
@@ -2563,8 +2636,9 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.linear(try b.w("ffn_gate_inp.weight"), s.x, s.route, .{});
-            // Issue the shared expert's gate/up right beside the router projection (both read s.x into disjoint
-            // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
+            // The shared expert waits for nothing but x, and only the next `streams` waits for it: its first half runs
+            // beside the router, its second beside the banks' gate and up (0.03 to 0.04 ms less a forward of 1 to 4 rows
+            // than beside the picks; none of the other places did better at 2 rows and more).
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
             const parts: usize = if (hp.experts == 256 and b.picks <= 8) 1 else wide / hp.experts;
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", b.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
@@ -2573,8 +2647,9 @@ pub const Model = struct {
             if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
                 try b.kernel("moe_share", &.{mac("PICKS", hp.picks)}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{ fx(0, s.pick), fx(1, counts), fx(2, b.ctl) });
             };
-            try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
+            const down_shexp = try b.w("ffn_down_shexp.weight");
             if (b.m > max_rows) {
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 const gate = try b.w("ffn_gate_exps.weight");
@@ -2591,6 +2666,7 @@ pub const Model = struct {
                 try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
+                try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
             }
             // The row family's sum is the next `streams`'s, as it adds it into the streams: a dispatch less.
@@ -2675,8 +2751,43 @@ pub const Model = struct {
                 }
                 return;
             }
+            const from = b.steps.items.len;
             try b.linear(out, s.x, s.logits, .{});
+            // The trunk's own forwards of a few rows: `add_y` is off in a chunk's, which reads out one row a prompt.
+            if (add_y and b.prefix.len == 0) if (md.screen) |sc| {
+                for (b.steps.items[from..]) |*step| step.when = .whole;
+                const rest = b.steps.items.len;
+                try b.screened(sc);
+                for (b.steps.items[rest..]) |*step| step.when = .screened;
+            };
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+        }
+
+        /// The logits off the hidden states in the scratch's `x`, in two stages (`Screen`).
+        fn screened(b: *Builder, sc: Screen) !void {
+            const md = b.md;
+            const hp = md.hp;
+            const s = &md.scratch;
+            std.debug.assert(b.m <= max_rows);
+            try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            const macros = [_]Macro{ mac("VOCAB", hp.vocab), mac("KEEP", sc.keep), mac("M", b.m) };
+            try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list), fx(2, sc.most) });
+            const own = try md.fileWeight("output.weight");
+            const fine = try md.ker.matvec(.{ .ty = own.ty, .k = own.k, .n = sc.keep, .list = true });
+            var binds: [2 + max_rows]Bind = undefined;
+            binds[0] = fx(0, s.logits);
+            binds[1] = fx(1, sc.list);
+            for (0..b.m) |m| {
+                try b.add("screen_fine", fine, &.{
+                    .{ .index = 0, .src = .{ .fixed = own.buf }, .off = own.off },
+                    .{ .index = 1, .src = .{ .fixed = s.x }, .off = m * hp.dim * 4 },
+                    fx(2, sc.fine[m]),
+                    .{ .index = 6, .src = .{ .fixed = sc.list }, .off = m * sc.keep * 4 },
+                });
+                binds[2 + m] = fx(@intCast(2 + m), sc.fine[m]);
+            }
+            try b.kernel("screen_put", &macros, .{ (sc.keep + 63) / 64, b.m, 1 }, .{ 64, 1, 1 }, binds[0 .. 2 + b.m]);
         }
 
         /// A wide round's readout (`Program.wide`): the streams of the forward's last rows (in `gv`: `last_rows`), as
@@ -3699,6 +3810,8 @@ pub const Model = struct {
         // Bench ablations, which break the output: OPENMX_DIAG_SKIP leaves out trunk steps by name (`skipped`),
         // OPENMX_DIAG_NOWAIT the trunk's barriers ("1"), or those ahead of the steps so named.
         const skip: ?[]const u8 = if (knob("OPENMX_DIAG_SKIP")) |v| std.mem.span(v) else null;
+        // OPENMX_WHOLE_HEAD (bench): the head over every id where OPENMX_SCREEN would run its two stages.
+        const whole_head = md.screen == null or md.whole_head or knob("OPENMX_WHOLE_HEAD") != null;
         const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
@@ -3729,6 +3842,8 @@ pub const Model = struct {
             var groups = step.launch.groups;
             if (step.when == .logits) {
                 if (!logits) continue;
+            } else if (step.when == .whole or step.when == .screened) {
+                if ((step.when == .whole) != whole_head) continue;
             } else if (step.when != .always and !sparse) continue;
             if (step.out_rows and step.past != 0 and out <= step.past) continue;
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
