@@ -43,7 +43,7 @@ All prompts are written for this tool and are in `bench.py`.
 | `prose` | A short story to write | 512 tokens | Plain text generation. |
 | `code` | A Python class with unit tests | 768 tokens | Code generation. |
 | `copy` | A 50-line file and a one-word rename, with a `write_file` tool | 1536 tokens | A tool call that repeats most of the prompt. Engines that draft from the prompt are fastest here. |
-| `long` | A generated ledger and one question about it | 128 tokens | Prompt read speed on a long context. |
+| `long` | A generated ledger and one question about it | 128 tokens | Prompt read speed on a long context. The reply is short, so the tool usually reports no generation speed for it (see Method). |
 
 The ledger of the `long` workload comes from a seeded random generator, so the same `--seed` and
 `--long-records` give the same text.
@@ -57,6 +57,10 @@ Each run of a workload sends two streamed requests with the same messages:
    uncached prompt tokens divided by this time.
 2. The full request asks for the workload's reply limit. The generation time is its wall time minus the
    probe's wall time. The generation speed is the reply tokens (minus the probe's token) divided by this time.
+3. If the generation time is shorter than the probe's wall time, the tool does not report the generation
+   speed. The generation time is the difference of two requests, and the prompt time varies from run to run.
+   When the reply is short, that variation is a large part of the difference. The run then has
+   `generate_tok_s: null` and a `generate_note` that says why.
 
 Token counts come from the `usage` object that the server sends at the end of the stream
 (`stream_options.include_usage`). If the server sends no usage, the token rates are `null` and the tool
@@ -103,7 +107,8 @@ reply length. The summary rounds every value to two decimals.
           "total_s": "<float>",
           "first_output_s": "<float or null>",
           "generate_s": "<float>",
-          "generate_tok_s": "<float>",
+          "generate_tok_s": "<float or null>",
+          "generate_note": "<string or null>",
           "finish_reason": "stop",
           "tool_calls": 0,
           "output_chars": "<int>"
@@ -111,7 +116,7 @@ reply length. The summary rounds every value to two decimals.
       ],
       "summary": {
         "prompt_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
-        "generate_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
+        "generate_tok_s": {"median": "<float or null>", "min": "<float or null>", "max": "<float or null>"},
         "first_output_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
         "completion_tokens": {"median": "<float>", "min": "<int>", "max": "<int>"}
       }
