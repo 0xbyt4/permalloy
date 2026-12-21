@@ -53,7 +53,7 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 5 |
 | `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
 | `OPENMX_COPY` | unset | When set, a forward with a set row count takes its drafts from the text where the text repeats. | exact | on |
-| `OPENMX_COPY_WINDOW` | 8192 | How far back, in tokens, the source of a copied draft may lie. | exact | 1048576 |
+| `OPENMX_COPY_WINDOW` | 8192 | How far back, in tokens, the source of a copied draft may lie, for every copied draft (the fixed policy's one-row copies too, not only `OPENMX_COPY` rows). | exact | 1048576 |
 | `OPENMX_DRAFT_SHORT` | 98304 | The MTP head drafts only over token ids below this value (and the special tokens). 0: over every id. | exact | 32768 |
 | `OPENMX_DRAFT_SEEN` | 0 | The draft shortlist also holds up to this many ids above `OPENMX_DRAFT_SHORT` that the conversation already has. | exact | 2048 |
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |

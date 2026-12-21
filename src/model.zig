@@ -57,7 +57,7 @@ pub const speed_profile = struct {
     /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
     pub const copy_rows = true;
     /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
-    /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
+    /// long before). Outside `fast`: `default_copy_window`.
     pub const copy_window: usize = 1 << 20;
     /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
     pub const draft_below: usize = 32768;
@@ -74,6 +74,9 @@ pub const speed_profile = struct {
     /// loses more rows).
     pub const wide: usize = 64;
 };
+
+/// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
+pub const default_copy_window: usize = 8192;
 
 /// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
 pub const exact_profile = struct {
@@ -103,7 +106,7 @@ pub const Tuning = struct {
     seen_far: usize = short_far,
     chain: f32 = 0,
     copy_rows: bool = false,
-    copy_window: usize = 8192,
+    copy_window: usize = default_copy_window,
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     tile: ?[]const u8 = null,
@@ -1082,8 +1085,8 @@ pub const Model = struct {
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
-    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
-    copy_window: usize = 8192,
+    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a copied draft's source may lie, in tokens.
+    copy_window: usize = default_copy_window,
     /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
     /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
     chain: f32 = 0,
