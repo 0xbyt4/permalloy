@@ -112,6 +112,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
 | `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
 | `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
+| `OPENMX_TWICE` | unset | Parts of weight names, separated by commas; a part that starts with a block (`blk.3.ffn_gate_exps`) names that layer's weight only. In decode and draft forwards, the matvec or `dense_tile` of these weights is dispatched a second time with the same inputs and output. The extra GPU time of a forward (`OPENMX_TIMING`) is what these weights cost inside the forward, unlike `OPENMX_PROFILE`, which runs each dispatch alone. | no output effect (a second store of the same values) |
 | `OPENMX_SHARE` | unset | Counts on the GPU how many distinct experts the rows of a decode forward pick in each layer. | no output effect |
 
 ### Sampling

@@ -908,6 +908,10 @@ pub const Model = struct {
     tile_tm: usize = tile_rows,
     /// OPENMX_TILE_LO: a tile's rows twice, the halfs and what they left out.
     tile_lo: bool = false,
+    /// OPENMX_TWICE (bench evidence): leaves (parts of their names, by commas) whose row-family matvec or tile is
+    /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
+    /// of a forward is what the leaf costs inside the forward (`twice`).
+    twice: ?[]const u8 = null,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -1114,6 +1118,7 @@ pub const Model = struct {
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
+        if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         try md.wrapShards();
         if (tuning.repack) |spec| try md.repackWeights(spec);
         try md.loadParams();
@@ -1349,6 +1354,18 @@ pub const Model = struct {
         return false;
     }
 
+    /// OPENMX_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
+    /// that starts with the block names that block's only: "blk.3.ssm_out" one layer's, "ssm_out" every layer's.
+    fn twiceOf(md: *const Model, prefix: []const u8, leaf: []const u8) bool {
+        const list = md.twice orelse return false;
+        var it = std.mem.tokenizeScalar(u8, list, ',');
+        while (it.next()) |part| {
+            const rest = if (std.mem.startsWith(u8, part, "blk.")) (if (prefix.len > 0 and std.mem.startsWith(u8, part, prefix)) part[prefix.len..] else continue) else part;
+            if (std.mem.indexOf(u8, leaf, rest) != null) return true;
+        }
+        return false;
+    }
+
     fn weight(md: *const Model, name: []const u8) !Weight {
         const e = md.file.tensors.getEntry(name) orelse {
             std.debug.print("missing tensor {s}\n", .{name});
@@ -1440,6 +1457,7 @@ pub const Model = struct {
                 const same = if (b.halved) |h| h == x.key() + wt.k else false;
                 if (!same) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k), mac("LO", if (b.md.tile_lo) b.m else 0) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, s.ah), fx(2, b.ctl) });
                 try b.add(wt.leaf, try b.md.ker.denseTile(wt.ty, wt.k, wt.rows, b.m, b.md.tile_tm, b.md.tile_lo), &.{ fx(0, s.ah), .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(2, out) });
+                try b.again(wt.leaf, out, x);
                 b.halved = x.key() + wt.k;
                 return;
             }
@@ -1488,6 +1506,17 @@ pub const Model = struct {
                 nb += 1;
             }
             try b.add(wt.leaf, launch, binds[0..nb]);
+            try b.again(wt.leaf, out, x);
+        }
+
+        /// OPENMX_TWICE: the step just added once more, when `leaf` is listed. Only for a step that writes `out` from
+        /// inputs it does not write: a matvec's or a tile's output is a plain store (kernels/matvec.metal), so the
+        /// second dispatch leaves the same bytes. The conv's matvec, which moves the conv state, is not built here.
+        fn again(b: *Builder, leaf: []const u8, out: Buf, x: Buf) !void {
+            if (!b.md.twiceOf(b.prefix, leaf) or out.key() == x.key()) return;
+            var step = b.last().*;
+            step.binds = try b.md.gpa.dupe(Bind, step.binds);
+            try b.steps.append(b.md.gpa, step);
         }
 
         /// out = silu(x gate^T) * (x up^T), a SwiGLU's first half: one kernel over a few rows where the two weights are
@@ -2783,4 +2812,19 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(@as(usize, 0), exact.force_count);
     try std.testing.expect(exact.repack == null);
     try std.testing.expect(exact.draft_below == null);
+}
+
+test "OPENMX_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {
+    var md: Model = undefined;
+    md.twice = null;
+    try std.testing.expect(!md.twiceOf("", "output.weight"));
+    md.twice = "ssm_out,output.weight";
+    try std.testing.expect(md.twiceOf("blk.7.", "ssm_out.weight"));
+    try std.testing.expect(md.twiceOf("", "output.weight"));
+    try std.testing.expect(!md.twiceOf("blk.7.", "attn_qkv_gate.weight"));
+    md.twice = "blk.3.ffn_gate_exps";
+    try std.testing.expect(md.twiceOf("blk.3.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
+    try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
 }
