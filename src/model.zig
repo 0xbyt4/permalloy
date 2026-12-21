@@ -1494,7 +1494,7 @@ pub const Model = struct {
         loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
         loadPhase("map and touch the weights", &phase);
-        if (tuning.repack) |spec| try md.repackWeights(spec);
+        try md.repackWeights(tuning.repack orelse "");
         loadPhase("repack", &phase);
         try md.loadParams();
         loadPhase("params", &phase);
@@ -1552,7 +1552,9 @@ pub const Model = struct {
 
     /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
     /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
-    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it).
+    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
+    /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
+    /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
     fn repackWeights(md: *Model, spec: []const u8) !void {
         const Class = struct { name: []const u8, leaves: []const []const u8 };
         const classes = [_]Class{
@@ -1601,6 +1603,21 @@ pub const Model = struct {
                 before += t.data.len;
             }
         }
+        var exact: usize = 0;
+        if (!turnedOff("OPENMX_ROUTER_BF16")) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!std.mem.startsWith(u8, name, "blk.") or !std.mem.endsWith(u8, name, ".ffn_gate_inp.weight") or t.ty != .f32) continue;
+            if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
+            const named = for (starts.items) |s| {
+                if (std.mem.eql(u8, s.name, name)) break true;
+            } else false;
+            if (named or !repack.fitsBf16(t.data)) continue;
+            const n: usize = @intCast(t.elems());
+            try jobs.append(md.gpa, .{ .name = name, .t = t, .ty = .bf16, .from = 0, .count = n, .at = total });
+            try starts.append(md.gpa, .{ .name = name, .at = total, .ty = .bf16 });
+            total += (2 * n + 63) / 64 * 64;
+            before += t.data.len;
+            exact += 1;
+        };
         if (jobs.items.len == 0) return;
         const t0 = os.nowNs();
         const buf = try md.dev.hostBuffer(total);
@@ -1608,8 +1625,8 @@ pub const Model = struct {
         os.parallelFor(jobs.items.len, &ctx, RepackCtx.work);
         md.dev.publish(buf, 0, total);
         for (starts.items) |j| try md.repacked.put(md.gpa, j.name, .{ .buf = buf, .off = j.at, .ty = j.ty });
-        std.debug.print("repack {s}: {d} tensors, {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
-            spec, starts.items.len, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
+        std.debug.print("repack {s}: {d} tensors ({d} routers as bf16, their values the same), {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
+            if (spec.len != 0) spec else "-", starts.items.len, exact, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
         });
     }
 

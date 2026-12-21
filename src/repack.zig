@@ -27,6 +27,16 @@ fn bf16Bits(v: f32) u16 {
     return @intCast((b + 0x7FFF + ((b >> 16) & 1)) >> 16);
 }
 
+/// Whether every f32 of `data` (little-endian) is the same bits after a bf16.
+pub fn fitsBf16(data: []const u8) bool {
+    var i: usize = 0;
+    while (i + 4 <= data.len) : (i += 4) {
+        const b = std.mem.readInt(u32, data[i..][0..4], .little);
+        if (@as(u32, bf16Bits(@bitCast(b))) << 16 != b) return false;
+    }
+    return true;
+}
+
 /// `src` (whole blocks of weights) as blocks of `ty` in `dst`.
 pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
     const be = ty.blockElems();
@@ -215,6 +225,19 @@ test "a repacked block decodes to its weights within the type's step" {
         std.debug.print("repack {s}: relative rms error {d:.4}\n", .{ @tagName(ty), @sqrt(err / norm) });
         try std.testing.expect(@sqrt(err / norm) < bound);
     }
+}
+
+test "a weight fits bf16 only if each of its values comes back the same bits" {
+    const f = struct {
+        fn bytes(x: []const u32) []const u8 {
+            return std.mem.sliceAsBytes(x);
+        }
+    }.bytes;
+    // 1, -0, infinity, a subnormal bf16.
+    try std.testing.expect(fitsBf16(f(&.{ 0x3F800000, 0x80000000, 0x7F800000, 0x00010000 })));
+    try std.testing.expect(!fitsBf16(f(&.{ 0x3F800000, 0x3F800001 })));
+    // A NaN whose bits `bf16Bits` would change.
+    try std.testing.expect(!fitsBf16(f(&.{0x7FC00000})));
 }
 
 test "bf16 keeps the values it can hold and rounds the others to the nearest" {
