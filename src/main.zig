@@ -16,7 +16,7 @@ pub const api = @import("api.zig");
 pub const model = @import("model.zig");
 pub const state = @import("state.zig");
 pub const sample = @import("sample.zig");
-pub const vision = if (metal.is_cuda) @import("vision_none.zig") else @import("vision.zig");
+pub const vision = @import("vision.zig");
 const models = @import("models.zig");
 const out = os.out;
 

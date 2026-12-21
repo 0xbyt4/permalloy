@@ -2,7 +2,6 @@
 //! plain responses and server-sent events. Zig 0.17 has no `std.net`; its replacement wants the Io runtime, and a
 //! local single-model server needs nothing beyond accept / recv / send / poll.
 const std = @import("std");
-const builtin = @import("builtin");
 const os = @import("os.zig");
 const c = std.c;
 
@@ -147,7 +146,7 @@ pub const Conn = struct {
     pub fn send(self: *Conn, bytes: []const u8) void {
         var done: usize = 0;
         while (!self.dead and done < bytes.len) {
-            const n = c.send(self.fd, bytes.ptr + done, bytes.len - done, if (builtin.os.tag == .macos) 0 else c.MSG.NOSIGNAL);
+            const n = c.send(self.fd, bytes.ptr + done, bytes.len - done, 0);
             if (n <= 0) {
                 self.dead = true;
                 return;
@@ -278,7 +277,7 @@ pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Con
     while (true) {
         const client = c.accept(fd, null, null);
         if (client < 0) continue;
-        if (builtin.os.tag == .macos) _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
         // A client that stops reading without hanging up must not hold the engine: its send fails instead.
         const patience = c.timeval{ .sec = 30, .usec = 0 };
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));

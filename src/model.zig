@@ -166,10 +166,6 @@ const chunk_step = 256;
 /// stay under: past it the machine swaps.
 const scratch_row_bytes = 585 << 10;
 pub const working_set_share = 0.8;
-/// Bytes of the scratch's `xq`: the most rows of activations an integer matvec reads, quantized.
-const xq_bytes = 256 << 10;
-/// The marks a conversation is given room for on a card: the two near the end of its prompt and a few periodic ones.
-const cuda_marks = 4;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
 /// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
@@ -657,9 +653,6 @@ const Bind = struct {
     off: usize = 0,
 };
 
-/// Activation rows as the scratch's `xq` holds them: whose, and their shape.
-const Quantized = struct { x: usize, k: usize, xs: usize, rows: usize };
-
 const Step = struct {
     name: []const u8,
     launch: kernels.Launch,
@@ -849,12 +842,6 @@ const Scratch = struct {
     sel: Buf,
     route: Buf,
     pick: Buf,
-    /// CUDA: the activations of the integer matvecs, quantized (`Builder.activations`).
-    xq: Buf,
-    /// CUDA: a chunk's rows (the widest a gemm reads: the streams) and its pairs' hidden rows, quantized for the integer
-    /// gemms and MoE banks.
-    qx: Buf,
-    qh: Buf,
     shared_gate: Buf,
     sh_gate: Buf,
     sh_hidden: Buf,
@@ -1261,12 +1248,7 @@ pub const Model = struct {
 
     /// The share of the GPU's working set the load aims to stay under, less what is allocated and `fit.extra`.
     fn free(md: *const Model, fit: Fit) usize {
-        // A card's memory has nowhere to spill: it keeps the whole of it, less the marks (`state.zig`) its conversations
-        // will take, copies of the recurrent state made as requests come.
-        const budget: usize = if (metal.is_cuda)
-            md.dev.recommendedMaxWorkingSetSize() -| fit.conversations * cuda_marks * (md.hp.gdnState() + md.hp.histBytes())
-        else
-            @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
+        const budget: usize = @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
         return budget -| md.dev.currentAllocatedSize() -| fit.extra;
     }
 
@@ -1324,9 +1306,6 @@ pub const Model = struct {
             .sel = try f(d, r * (hp.budget / hp.compress)),
             .route = try f(d, r * hp.experts),
             .pick = try f(d, r * hp.picks * 2),
-            .xq = try d.buffer(xq_bytes),
-            .qx = try d.buffer(if (metal.is_cuda) r * (streams / 32) * 48 else 16),
-            .qh = try d.buffer(if (metal.is_cuda) r * hp.picks * (hp.ffn / 32) * 48 else 16),
             .shared_gate = try f(d, r),
             .sh_gate = try f(d, r * hp.shared_ffn),
             .sh_hidden = try f(d, r * hp.shared_ffn),
@@ -1401,8 +1380,6 @@ pub const Model = struct {
         /// The last block was a row family's MoE, whose output the next `streams` sums from its parts.
         moe_y: bool = false,
         steps: std.ArrayList(Step) = .empty,
-        /// CUDA: what `xq` holds as the last step left it, to be used again by a matvec of the same activations.
-        quant: ?Quantized = null,
         /// OPENMX_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
         halved: ?usize = null,
         /// "blk.<layer>." while a block is being built.
@@ -1412,21 +1389,7 @@ pub const Model = struct {
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
-            b.quant = null;
             b.halved = null;
-        }
-
-        /// A matvec of `mat` over `x`: the bind of its argument 1. Where the integer kernel runs it, that is the
-        /// activations quantized, a step of their own unless the last matvec's are those (`mat` is marked for them).
-        fn activations(b: *Builder, mat: *kernels.Mat, x: Buf) !Bind {
-            if (!kernels.Kernels.dp4a(mat.*)) return fx(1, x);
-            const want = Quantized{ .x = x.key(), .k = mat.k, .xs = if (mat.xs == 0) mat.k else mat.xs, .rows = kernels.Kernels.quantRows(mat.*) };
-            if (!std.meta.eql(b.quant, want)) {
-                try b.add("quant_x", try b.md.ker.quantX(want.k, want.xs, want.rows, false), &.{ fx(0, x), fx(1, b.md.scratch.xq) });
-                b.quant = want;
-            }
-            mat.quantized = true;
-            return fx(1, b.md.scratch.xq);
         }
 
         /// The step just added.
@@ -1485,7 +1448,7 @@ pub const Model = struct {
                 .{ .index = 1, .src = .{ .fixed = x }, .off = i * wt.k * 4 },
                 .{ .index = 2, .src = .{ .fixed = out }, .off = i * n * 4 },
             });
-            var mat = kernels.Mat{
+            const mat = kernels.Mat{
                 .ty = wt.ty,
                 .k = wt.k,
                 .n = n,
@@ -1500,8 +1463,7 @@ pub const Model = struct {
                 .pair = o.pair != null,
                 .list = o.list,
             };
-            const x_bind = try b.activations(&mat, x);
-            const quantized = b.quant;
+            const x_bind = fx(1, x);
             const launch = try b.md.ker.matvec(mat);
             var binds: [6]Bind = undefined;
             var nb: usize = 3;
@@ -1524,7 +1486,6 @@ pub const Model = struct {
                 nb += 1;
             }
             try b.add(wt.leaf, launch, binds[0..nb]);
-            b.quant = quantized;
         }
 
         /// out = silu(x gate^T) * (x up^T), a SwiGLU's first half: one kernel over a few rows where the two weights are
@@ -1542,24 +1503,6 @@ pub const Model = struct {
             const md = b.md;
             const s = &md.scratch;
             const direct = b.small and !md.nax and wt.k % 64 == 0;
-            if (kernels.Kernels.intMma(wt.ty) and wt.k % kernels.INT_K == 0) {
-                // In integers: the rows quantized (once for the gemms that read the same), the weight as it is.
-                const half_in = o.halfs or x.id == s.x.id or x.id == s.hn.id;
-                const src = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else x;
-                try b.quantize(src, s.qx, wt.k, o.per, half_in);
-                const quantized = b.quant;
-                var ibinds: [5]Bind = .{ fx(0, s.qx), .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(2, out), undefined, undefined };
-                var inb: usize = 3;
-                if (o.gate) |g| {
-                    ibinds[inb] = fx(3, g);
-                    inb += 1;
-                }
-                ibinds[inb] = fx(4, b.ctl);
-                try b.add(wt.leaf, try md.ker.gemmInt(wt.ty, wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), ibinds[0 .. inb + 1]);
-                b.last().rows = .{ .axis = 1, .per = kernels.GEMM_INT_ROWS, .mul = o.per };
-                b.quant = quantized;
-                return;
-            }
             if (!direct) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
@@ -1582,7 +1525,7 @@ pub const Model = struct {
                 return;
             }
             // On short NAX chunks, small-N / large-K projections leave most GPU cores idle: split K into s.ex_out.
-            if (b.small and md.nax and !metal.is_cuda and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
+            if (b.small and md.nax and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
                 const cfg: ?struct { sk: usize, tm: usize, tn: usize, sgs: usize } =
                     if (wt.k >= 8192 and wt.rows <= 512) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 2 }
                     else if (wt.k >= 2048 and wt.rows <= 256) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 1 }
@@ -1680,13 +1623,11 @@ pub const Model = struct {
             // every token of a row: not on M1 / M2, whose matvecs split the tokens.
             const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching() and !md.tiles(qkvz.leaf, b.m);
             if (conv_in_matvec) {
-                var mat = kernels.Mat{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } };
-                const x_bind = try b.activations(&mat, s.x);
-                const quantized = b.quant;
+                const mat = kernels.Mat{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } };
+                const x_bind = fx(1, s.x);
                 try b.add(qkvz.leaf, try md.ker.matvec(mat), &.{
                     .{ .index = 0, .src = .{ .fixed = qkvz.buf }, .off = qkvz.off }, x_bind, fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
                 });
-                b.quant = quantized;
             } else try b.linear(qkvz, s.x, s.qkvz, .{ .half_out = true });
             try b.linear(try b.w("ssm_beta_alpha.weight"), s.x, s.ba, .{});
             if (b.m > max_rows) {
@@ -1757,7 +1698,7 @@ pub const Model = struct {
             if (b.m > max_rows) {
                 // Scores, softmax and output in one pass: queries in and output out as halfs.
                 const binds = [_]Bind{ fx(0, s.ah), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.qg), fx(4, s.attn_out), fx(5, b.ctl), fx(6, s.sel) };
-                if (md.nax and !metal.is_cuda) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else if (metal.is_cuda and hp.heads / hp.kv == 8 and hp.compress == 4 and hp.hd % 64 == 0) try b.kernel("attn_mma", &macros, .{ 0, hp.kv, 1 }, .{ 32, 1, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
+                if (md.nax) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
                 return b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{ .halfs = true });
             }
             // A KV head's keys are read once for all its query heads, a simdgroup of a threadgroup each; `splits`
@@ -1794,23 +1735,15 @@ pub const Model = struct {
                 const gate = try b.w("ffn_gate_exps.weight");
                 const up = try b.w("ffn_up_exps.weight");
                 const down = try b.w("ffn_down_exps.weight");
-                if (gate.ty == up.ty and kernels.Kernels.intMma(gate.ty) and kernels.Kernels.intMma(down.ty)) {
-                    // In integers: the tokens' rows once, and the hidden rows, quantized, the banks read as they are.
-                    try b.quantize(s.xh, s.qx, hp.dim, 1, true);
-                    try b.gather(gate, up, s.qx, s.ex_hidden, .swiglu, null, hp.picks);
-                    try b.quantize(s.ex_hidden, s.qh, hp.ffn, hp.picks, true);
-                    try b.gather(down, null, s.qh, s.ex_out, .weigh, null, 0);
+                try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
+                b.last().rows.?.mul = hp.picks;
+                if (gate.ty == up.ty) {
+                    try b.gather(gate, up, s.xg, s.ex_hidden, .swiglu, null);
                 } else {
-                    try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
-                    b.last().rows.?.mul = hp.picks;
-                    if (gate.ty == up.ty) {
-                        try b.gather(gate, up, s.xg, s.ex_hidden, .swiglu, null, 0);
-                    } else {
-                        try b.gather(gate, null, s.xg, s.ex_gate, .none, null, 0);
-                        try b.gather(up, null, s.xg, s.ex_hidden, .swiglu, s.ex_gate, 0);
-                    }
-                    try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null, 0);
+                    try b.gather(gate, null, s.xg, s.ex_gate, .none, null);
+                    try b.gather(up, null, s.xg, s.ex_hidden, .swiglu, s.ex_gate);
                 }
+                try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
@@ -1825,20 +1758,10 @@ pub const Model = struct {
             });
         }
 
-        /// A chunk's `per_token` rows of `k` halfs (or, not `half_in`, floats) a token, from `x`, as `quantX`'s records in
-        /// `out`: not again where the last matvec or gemm left those of the same.
-        fn quantize(b: *Builder, x: Buf, out: Buf, k: usize, per_token: usize, half_in: bool) !void {
-            const want = Quantized{ .x = x.key(), .k = k, .xs = if (half_in) 1 else 0, .rows = per_token };
-            if (std.meta.eql(b.quant, want)) return;
-            try b.add("quant_x", try b.md.ker.quantX(k, k, b.m * per_token, half_in), &.{ fx(0, x), fx(1, out) });
-            b.last().rows = .{ .axis = 0, .per = 16, .mul = per_token * (k / 32) };
-            b.quant = want;
-        }
-
         /// An MoE bank over a chunk's sorted pairs (kernels/moe_gather.metal): `.swiglu` leaves the hidden rows as
         /// halfs, already times their routing weights, from the gate rows or, wt a gate bank, from it and its `up`
         /// bank at once; `.weigh` puts each pair's output at its own row.
-        fn gather(b: *Builder, wt: Weight, up: ?Weight, x: Buf, out: Buf, act: kernels.Act, gate: ?Buf, xt: usize) !void {
+        fn gather(b: *Builder, wt: Weight, up: ?Weight, x: Buf, out: Buf, act: kernels.Act, gate: ?Buf) !void {
             const hp = b.md.hp;
             const s = &b.md.scratch;
             var binds: [7]Bind = undefined;
@@ -1856,7 +1779,7 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, xt), binds[0 .. nb + 3]);
+            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
@@ -2104,7 +2027,7 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
-        const tile: usize = if (metal.is_cuda and small) kernels.MOE_CUDA_SMALL_TILE_ROWS else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
