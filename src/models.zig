@@ -2,7 +2,6 @@
 //! GSQ-RCO packs, downloaded. A pack named (`openmx UD-IQ2_XXS`) is the one on this Mac, or downloaded; `openmx models`
 //! lists them all.
 const std = @import("std");
-const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const metal = @import("gpu.zig");
 const model = @import("model.zig");
@@ -283,7 +282,7 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     }
     for (files.items) |file| os.makeDirs(file.path);
     var disk: Statfs = undefined;
-    if ((if (builtin.os.tag == .macos) statfs(dir, &disk) else statvfs(dir, &disk)) == 0 and disk.free() < missing) {
+    if (statfs(dir, &disk) == 0 and disk.free() < missing) {
         os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.openmx/models a link to a larger disk.\n", .{ dir, disk.free() >> 30, (missing + (1 << 29)) >> 30 });
         std.process.exit(1);
     }
@@ -319,9 +318,8 @@ fn size(path: [*:0]const u8) ?u64 {
     return os.statSize(path);
 }
 
-/// The file system's free space: macOS's `struct statfs` (as far as the space; the rest is its names) or Linux's
-/// `struct statvfs`.
-const Statfs = if (builtin.os.tag == .macos) extern struct {
+/// The file system's free space: macOS's `struct statfs`, as far as the space; the rest is its names.
+const Statfs = extern struct {
     bsize: u32,
     iosize: i32,
     blocks: u64,
@@ -331,16 +329,5 @@ const Statfs = if (builtin.os.tag == .macos) extern struct {
     fn free(self: Statfs) u64 {
         return self.bavail * self.bsize;
     }
-} else extern struct {
-    bsize: u64,
-    frsize: u64,
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
-    rest: [256]u8,
-    fn free(self: Statfs) u64 {
-        return self.bavail * self.frsize;
-    }
 };
 extern "c" fn statfs(path: [*:0]const u8, buf: *Statfs) c_int;
-extern "c" fn statvfs(path: [*:0]const u8, buf: *Statfs) c_int;

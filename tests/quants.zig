@@ -373,7 +373,7 @@ fn expertGather(comptime tr: usize) !void {
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired, tr, 0);
+                }, mode == .paired, tr);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
                 try g.run(l, &.{ x, banks[0], out, banks[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
