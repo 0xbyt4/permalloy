@@ -70,10 +70,11 @@ Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO pack
 ## Where to get the files
 
 The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hugging Face repository
-`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `97be0ad8caca2bdc547333da095d8551bc8019c2`.
+`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `38e9fe264223145a2c0b52e77d569da0a1161e9f`.
 
-- Hub repository and revision: TO VERIFY. The project has not checked that this repository and revision hold
-  the files measured above.
+- Hub repository and revision: the weights file at this revision is the measured file (same SHA-256). An
+  earlier revision, `97be0ad8caca2bdc547333da095d8551bc8019c2`, holds a different weights file of the same size.
+  The n-gram tables, the vision tower and the other GSQ-RCO packs at this revision: TO VERIFY.
 - Licence of the weights, of the n-gram table and of the vision tower: TO VERIFY. Read the licence on the model
   card before you use the files.
 
