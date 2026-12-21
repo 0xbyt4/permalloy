@@ -237,6 +237,7 @@ fn reason(status: u16) []const u8 {
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         else => "Internal Server Error",
     };
@@ -462,6 +463,22 @@ test "a body past what the budget has left is read, dropped and refused as busy"
     // The body is gone from the socket: nothing is left to reset the connection on close.
     var byte: u8 = 0;
     try std.testing.expect(c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT) < 0);
+}
+
+test "a head past 64 KiB is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    // A send buffer that holds the whole head, so the sends return before the read starts.
+    const room: c_int = 256 << 10;
+    try std.testing.expectEqual(0, c.setsockopt(p.client, c.SOL.SOCKET, c.SO.SNDBUF, &room, @sizeOf(c_int)));
+    const start = "GET /health HTTP/1.1\r\nX-Long: ";
+    const long: [80 << 10]u8 = @splat('a');
+    try std.testing.expectEqual(@as(isize, start.len), c.send(p.client, start, start.len, 0));
+    try std.testing.expectEqual(@as(isize, long.len), c.send(p.client, &long, long.len, 0));
+    try std.testing.expectError(error.HeaderTooLarge, p.conn.read(arena.allocator()));
 }
 
 test "a declared body past the limit is refused" {

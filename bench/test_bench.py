@@ -386,6 +386,15 @@ class EdgeTest(unittest.TestCase):
             self.assertEqual(result["samplers"], ["top_p", "top_k", "temperature"])
             self.assertTrue(all(b["samplers"] == ["top_p", "top_k", "temperature"] for b in server.requests))
             r = result["workloads"]["prose"]["runs"][0]
+            self.assertIn(f"tok/s (server {r['server_generate_tok_s']})", err)
+            # A reply shorter than its prompt's read: no client rate, and the progress line and the note point to
+            # the server's clock.
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", "long", "--model", "m", "--warmup", "0"])
+            self.assertEqual(code, 0, err)
+            lr = json.loads(out)["workloads"]["long"]["runs"][0]
+            self.assertIsNone(lr["generate_tok_s"])
+            self.assertTrue(lr["generate_note"].endswith("; use server_generate_tok_s"))
+            self.assertIn(f"at {lr['server_generate_tok_s']} tok/s by the server's clock (client rate not reported: short reply)", err)
             # The server's clock leaves out HTTP and the client, so it is at least the client's rate, and below
             # the nominal 100 tok/s (each sleep runs a little long).
             self.assertLessEqual(r["server_generate_tok_s"], 100 * 1.01)
