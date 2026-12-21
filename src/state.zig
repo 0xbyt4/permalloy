@@ -1708,6 +1708,34 @@ test "copied drafts past the draft rows give the same greedy tokens in fewer for
     try std.testing.expect(forwards[1] < forwards[0]);
 }
 
+test "the product and the bench build decode the same tokens in the same forwards, under both profiles" {
+    // Run in both builds (`./build.sh test` runs this file under each): the digests are constants, so a build whose
+    // decode differs fails here. Greedy and drawn, the fast profile's sampling and the exact one, copied drafts on.
+    const before = model.profile;
+    defer model.profile = before;
+    var digest = std.hash.Wyhash.init(0);
+    for ([_]model.Profile{ .exact, .fast }) |p| for ([_]f32{ 0, 1 }) |temperature| {
+        model.profile = p;
+        var fm = RH.Fake{ .slots = model.slots, .copy_max = model.slots };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        var s = sample.Sampler{ .temperature = temperature, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
+        var last: ?u32 = null;
+        var tokens: [400]u32 = undefined;
+        for (&tokens) |*t| {
+            t.* = try RH.step(&slot, &fm, &s, last);
+            last = t.*;
+        }
+        const counts = [_]usize{ fm.narrow_forwards, slot.made, slot.came };
+        std.debug.print("parity {s} T{d}: forwards {d}, drafts made {d} came {d}\n", .{ @tagName(p), temperature, counts[0], counts[1], counts[2] });
+        digest.update(std.mem.sliceAsBytes(&tokens));
+        digest.update(std.mem.sliceAsBytes(&counts));
+    };
+    try std.testing.expectEqual(@as(u64, 11745675889930187090), digest.final());
+}
+
 test "a token's place among the head's candidates" {
     var q = sample.Proposal{ .n = 3 };
     q.ids[0..3].* = .{ 7, 4, 9 };

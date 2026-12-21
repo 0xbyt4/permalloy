@@ -34,9 +34,15 @@ The script builds three test binaries:
 | `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `chat.zig`: the chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, and control-token text in every data field. `gguf.zig`: the model file reader refuses malformed tensor tables. `http.zig`: the Host, Origin and Content-Type checks. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `tokenizer.zig`: the pre-tokenizer split, merges, control tokens, long pieces, and text that is not UTF-8. `vision.zig`: picture size limits. |
 | `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
+| `src/product_tests.zig` | The tests of `api.zig`, `state.zig`, `sample.zig`, `model.zig`, `vision.zig` and `repack.zig` (and the files they reach), built as the product build: its runner, `tests/product_runner.zig`, is the binary's root and sets `bench_build = false`. In every other test binary the root is Zig's own runner, so `model.bench` is true there. |
 
 The tests in `state.zig` run the real slot loop over a fake model, so they run no kernel. The tests of
 `forget` (`forgetModel` in `state.zig`) open the Metal device and make small buffers for the recurrent state.
+`state.zig`'s test "the product and the bench build decode the same tokens in the same forwards" runs a fake
+model's decode under both profiles, greedy and drawn, and checks a digest of the tokens and the forward and
+draft counts against a constant. It runs in the bench build's binary and in the product build's, so the two
+builds decode alike for the same profile.
+
 So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
 
 ### `./build.sh kernels`

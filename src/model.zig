@@ -30,9 +30,11 @@ pub const Profile = enum {
 /// The profile of the product build when `--profile` is not given.
 pub const default_profile: Profile = .fast;
 
-/// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
-/// OPENMX_* knobs alone decide how it runs; with `--profile fast` there a knob that is set still wins (`Tuning`).
-pub var profile: Profile = if (bench) .exact else default_profile;
+/// The run profile, set once before `Model.load` and read only after: `main` sets it in both builds (the product
+/// build to `default_profile`, the bench build to `exact`, so that its OPENMX_* knobs alone decide how it runs; with
+/// `--profile fast` there a knob that is set still wins, `Tuning`). Until then, and in the unit tests of both builds,
+/// it is `exact`.
+pub var profile: Profile = .exact;
 
 /// Whether the `fast` profile runs.
 pub fn fast() bool {
@@ -3016,14 +3018,13 @@ test "a run profile is named exactly: exact or fast, nothing else" {
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("fast "));
 }
 
-test "the bench build starts exact, so its knobs alone decide how it runs; the product build's default is fast" {
-    try std.testing.expect(bench);
+test "the profile is exact until main sets it, in both builds; the product build's default is fast" {
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
 }
 
-test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows" {
+test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -3054,6 +3055,12 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
     _ = c.setenv("OPENMX_WIDE", "0", 1);
     const set = Tuning.resolve();
+    if (!bench) {
+        // The product build: the same settings as with no knob set.
+        try std.testing.expectEqualDeep(plain, set);
+        try std.testing.expect(knob("OPENMX_ROWS") == null);
+        return;
+    }
     try std.testing.expectEqual(@as(usize, 2), set.force_count);
     try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0 }, set.force_rows[0..3]);
     try std.testing.expectEqualStrings("ffn_down", set.tile.?);
