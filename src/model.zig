@@ -128,6 +128,7 @@ pub const Tuning = struct {
     mx: ?[]const u8 = null,
     wide: usize = 0,
     repack: ?[]const u8 = null,
+    screen: usize = 0,
     copy_max: usize = 0,
 
     pub fn resolve() Tuning {
@@ -173,6 +174,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
@@ -1089,54 +1091,19 @@ const RepackCtx = struct {
     }
 };
 
-/// The output head in two stages (OPENMX_SCREEN): every id scored coarsely, off the row's hidden state on `r` directions,
-/// then the `keep` best ids again off the file's own rows of the head, over their coarse scores in the logits. An id the
-/// coarse stage puts too low keeps its coarse score. The directions come from a file: the head's rows and the hidden
-/// states' covariance decide which `r` keep the scores best.
+/// The output head in two stages (OPENMX_SCREEN): every id scored off a copy of the head at 2 bits
+/// (kernels/mx_coarse.h), then the `keep` best ids again off the file's own rows, over their coarse scores in the
+/// logits. An id the coarse stage puts too low keeps its coarse score.
 const Screen = struct {
-    const default_keep = 1024;
-    /// The file: this, `r`, the hidden size, `project` [r, dim] and `expand` [dim, r], all little-endian f32.
-    const magic = "OMXSCRN1";
-    r: usize,
     keep: usize,
-    /// [r, dim] f32: a hidden state's place on the directions.
-    project: Buf,
-    /// output.weight times `expand`: [vocab, r], q4_1, packed for the matrix units (kernels/mx_walk.h).
+    /// output.weight at 2 bits.
     coarse: Buf,
-    /// A forward's rows on the directions, their listed ids, and each row's exact scores of those.
+    /// A forward's activations as the coarse stage reads them, its rows' listed ids, and each row's exact scores of those.
     x: Buf,
+    /// The largest coarse score of every 32 ids.
+    most: Buf,
     list: Buf,
     fine: [max_rows]Buf,
-};
-
-/// `Model.makeScreen`: columns `from` to `from + n` of the coarse head as the GPU made them ([n, vocab] floats), into
-/// `to` ([vocab, r] halfs) a share of the ids at a time; then the rows quantized.
-const ScreenJob = struct {
-    const share = 4096;
-    from: usize = 0,
-    n: usize = 0,
-    r: usize,
-    vocab: usize,
-    columns: []const f32,
-    to: []f16,
-    blocks: []u8,
-
-    fn turn(ctx: ?*anyopaque, i: usize) callconv(.c) void {
-        const j: *ScreenJob = @ptrCast(@alignCast(ctx.?));
-        for (i * share..@min((i + 1) * share, j.vocab)) |id| {
-            for (j.to[id * j.r + j.from ..][0..j.n], 0..) |*v, c| v.* = @floatCast(j.columns[c * j.vocab + id]);
-        }
-    }
-
-    fn quantize(ctx: ?*anyopaque, i: usize) callconv(.c) void {
-        const j: *ScreenJob = @ptrCast(@alignCast(ctx.?));
-        const row = kernels.rowBytes(.q4_1, j.r);
-        var x: [2048]f32 = undefined;
-        for (i * share..@min((i + 1) * share, j.vocab)) |id| {
-            for (x[0..j.r], j.to[id * j.r ..][0..j.r]) |*v, h| v.* = h;
-            repack.quantize(.q4_1, x[0..j.r], j.blocks[id * row ..][0..row]);
-        }
-    }
 };
 
 /// A weight's place, what `Model.dense_halfs` is keyed by: its buffer and offset.
@@ -1456,7 +1423,7 @@ pub const Model = struct {
     /// wait of the host between them (`draftChain`); null: off, or no shortlist.
     links: ?Links = null,
     links_kept: ?Links = null,
-    /// OPENMX_SCREEN=<file> (bench): the trunk's output head in two stages, in forwards that do not ask for every logit
+    /// OPENMX_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
     /// (`whole_head`).
     screen: ?Screen = null,
     /// The next forwards' logits are all exact: a request with a bias, penalties or log-probabilities reads any of them.
@@ -1683,7 +1650,7 @@ pub const Model = struct {
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
         loadPhase("pack for the matrix units", &phase);
-        if (knob("OPENMX_SCREEN")) |path_| try md.makeScreen(std.mem.span(path_));
+        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
         loadPhase("the screened output head", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
@@ -2062,73 +2029,42 @@ pub const Model = struct {
         return std.mem.eql(u8, text, "1") or mxTakes(text, leaf, 1);
     }
 
-    /// `screen` off the directions in `file`.
-    fn makeScreen(md: *Model, file: []const u8) !void {
-        const hp = md.hp;
-        const raw = try os.readFile(md.gpa, file);
-        defer md.gpa.free(raw);
-        if (raw.len < 16 or !std.mem.eql(u8, raw[0..8], Screen.magic)) return error.BadScreen;
-        const r = std.mem.readInt(u32, raw[8..12], .little);
-        const floats = @as(usize, r) * hp.dim;
-        if (std.mem.readInt(u32, raw[12..16], .little) != hp.dim or r == 0 or r > 2048 or r % 32 != 0 or raw.len != 16 + 8 * floats) return error.BadScreen;
-        if (!md.ker.packs(.q4_1, r)) return std.debug.print("a screened output head needs matrix units: off\n", .{});
+    /// `screen` for `keep` ids a row. The copy at 2 bits is made of the file's rows, a share of them at a time.
+    fn makeScreen(md: *Model, keep: usize) !void {
+        const wt = md.fileWeight("output.weight") catch return;
+        if (!md.ker.coarsens(wt.k) or keep >= wt.rows) return;
         const start = metal.hostSeconds();
-        const keep = if (knob("OPENMX_SCREEN_KEEP")) |v| std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch Screen.default_keep, 64, 8192) else Screen.default_keep;
         const d = md.dev;
         var s = Screen{
-            .r = r,
             .keep = keep,
-            .project = try d.hostBuffer(floats * 4),
-            .coarse = try d.buffer(kernels.Kernels.packedBytes(.q4_1, r, hp.vocab)),
-            .x = try d.buffer(max_rows * r * 4),
+            .coarse = try d.buffer(kernels.Kernels.coarseBytes(wt.k, wt.rows)),
+            .x = try d.buffer(kernels.Kernels.coarseXBytes(wt.k)),
+            .most = try d.buffer(max_rows * ((wt.rows + 31) / 32) * 4),
             .list = try d.buffer(max_rows * keep * 4),
             .fine = undefined,
         };
         for (&s.fine) |*b| b.* = try d.buffer(keep * 4);
-        @memcpy(s.project.bytes()[0 .. floats * 4], raw[16..][0 .. floats * 4]);
-
-        // The coarse head: the file's own head times each direction, `max_rows` of them a matvec.
-        const wt = try md.fileWeight("output.weight");
-        const step = max_rows;
-        const directions = try d.hostBuffer(step * hp.dim * 4);
-        defer directions.deinit();
-        const columns = try d.hostBuffer(step * hp.vocab * 4);
-        defer columns.deinit();
-        const blocks = try d.hostBuffer(kernels.rowBytes(.q4_1, r) * hp.vocab);
-        defer blocks.deinit();
-        const halfs = try md.gpa.alloc(f16, hp.vocab * r);
-        defer md.gpa.free(halfs);
-        var job = ScreenJob{ .r = r, .vocab = hp.vocab, .columns = columns.as(f32), .to = halfs, .blocks = blocks.bytes() };
-        const shares = (hp.vocab + ScreenJob.share - 1) / ScreenJob.share;
-        const expand = raw[16 + floats * 4 ..];
-        const launch = try md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = wt.rows, .m = step });
-        while (job.from < r) : (job.from += step) {
-            job.n = @min(step, r - job.from);
-            for (0..step) |c| for (0..hp.dim) |k| {
-                directions.as(f32)[c * hp.dim + k] = if (c < job.n) @bitCast(std.mem.readInt(u32, expand[(k * r + job.from + c) * 4 ..][0..4], .little)) else 0;
-            };
+        const share = 8192;
+        const floats = try d.buffer(share * wt.k * 4);
+        defer floats.deinit();
+        var row: usize = 0;
+        while (row < wt.rows) : (row += share) {
+            const n = @min(share, wt.rows - row);
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = d.commands();
-            cmds.setBuffer(wt.buf, wt.off, 0);
-            cmds.setBuffer(directions, 0, 1);
-            cmds.setBuffer(columns, 0, 2);
-            cmds.launch(launch);
+            cmds.setBuffer(wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k), 0);
+            cmds.setBuffer(floats, 0, 1);
+            cmds.launch(try md.ker.dequant(wt.ty, n * wt.k));
+            cmds.barrier();
+            cmds.setBuffer(floats, 0, 0);
+            cmds.setBuffer(s.coarse, kernels.Kernels.coarseBytes(wt.k, row), 1);
+            cmds.launch(try md.ker.coarsePack(wt.k, n));
             cmds.commit();
             try cmds.wait();
-            os.parallelFor(shares, &job, ScreenJob.turn);
         }
-        os.parallelFor(shares, &job, ScreenJob.quantize);
-        const pool = metal.Pool.open();
-        defer pool.close();
-        const cmds = d.commands();
-        cmds.setBuffer(blocks, 0, 0);
-        cmds.setBuffer(s.coarse, 0, 1);
-        cmds.launch(try md.ker.mxPack(.q4_1, r, hp.vocab));
-        cmds.commit();
-        try cmds.wait();
         md.screen = s;
-        std.debug.print("screened output head: {d} directions, {d} ids scored again, {d:.0} MB, {d:.2} s\n", .{ r, keep, @as(f64, @floatFromInt(s.coarse.len())) / 1e6, metal.hostSeconds() - start });
+        std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
     }
 
     /// The weight `name` as the file has it, whatever OPENMX_REPACK made of it.
@@ -2696,10 +2632,10 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             std.debug.assert(b.m <= max_rows);
-            try b.add("screen_project", try md.ker.matvec(.{ .ty = .f32, .k = hp.dim, .n = sc.r, .m = b.m }), &.{ fx(0, sc.project), fx(1, s.x), fx(2, sc.x) });
-            try b.add("screen_coarse", try md.ker.mxMatvec(.{ .ty = .q4_1, .k = sc.r, .n = hp.vocab, .m = b.m }), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits) });
+            try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
             const macros = [_]Macro{ mac("VOCAB", hp.vocab), mac("KEEP", sc.keep), mac("M", b.m) };
-            try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list) });
+            try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list), fx(2, sc.most) });
             const own = try md.fileWeight("output.weight");
             const fine = try md.ker.matvec(.{ .ty = own.ty, .k = own.k, .n = sc.keep, .list = true });
             var binds: [2 + max_rows]Bind = undefined;
