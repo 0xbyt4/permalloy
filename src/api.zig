@@ -335,6 +335,7 @@ pub const Server = struct {
         }
         try parser.finish();
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
+        if (os.setting("OPENMX_RESIDENT_TRACE") != null) std.debug.print("trace request ends at {d:.3}\n", .{@import("metal.zig").hostSeconds()});
         std.debug.print("request {d}: ", .{self.requests});
         run.log();
 

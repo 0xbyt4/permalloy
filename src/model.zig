@@ -1044,6 +1044,14 @@ pub const Model = struct {
     slots: usize,
     /// Where `stageNgrams` keeps the table rows it reads.
     ngram_rows: []u64,
+    /// The copies of a forward's n-gram rows, under way on other threads while the forward is encoded and its first
+    /// steps run (`run` waits for them before it commits the step that reads them, `ngram_step`), and how many rows.
+    /// OPENMX_STAGE_SERIAL (bench): copied before the forward is encoded, as before.
+    staging: os.Group = .{},
+    staging_rows: usize = 0,
+    stage_serial: bool = false,
+    /// By program: the first of its steps that reads the n-gram rows (none: the step count).
+    ngram_step: [Program.count]usize = @splat(0),
     /// OPENMX_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
     /// buffer of its own, and the forwards counted.
     profile: ?[Program.count]std.StringArrayHashMapUnmanaged(Timing) = null,
@@ -1218,6 +1226,7 @@ pub const Model = struct {
         md.spin = knob("OPENMX_SPIN") != null;
         if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
+        md.stage_serial = knob("OPENMX_STAGE_SERIAL") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
@@ -2390,6 +2399,12 @@ pub const Model = struct {
             for (b.steps.items[from..]) |*step| step.out_rows = true;
         }
         markWaits(b.steps.items);
+        md.ngram_step[@intFromEnum(which)] = outer: for (b.steps.items, 0..) |step, i| {
+            for (step.binds) |bind| switch (bind.src) {
+                .fixed => |buf| if (buf.key() == s.ngrams.key()) break :outer i,
+                .slot => {},
+            };
+        } else b.steps.items.len;
         md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
         return md.programs[@intFromEnum(which)].?;
     }
@@ -2464,7 +2479,8 @@ pub const Model = struct {
             }
         }
         const t_ng = os.nowNs();
-        md.stageNgrams(st.ids.items, ids);
+        md.ngramRows(st.ids.items, ids);
+        if (md.stage_serial) md.copyNgrams(ids.len) else md.startNgrams(ids.len);
         const t_em = os.nowNs();
         md.stageEmbd(ids, false);
         if (clock.on) {
@@ -2695,14 +2711,17 @@ pub const Model = struct {
         var first: ?metal.Commands = null;
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
+        // The steps ahead of the first that reads the n-gram rows go first, while the rows are still being copied.
+        const early = if (md.staging.pending) @min(md.early_steps, md.ngram_step[@intFromEnum(which)]) else md.early_steps;
         for (steps, 0..) |step, i| {
             if (which == .wide and clock.on and md.profile == null and i == md.wide_readout_at) {
+                md.waitNgrams(which);
                 cmds.commit();
                 trunk = cmds;
                 cmds = md.dev.concurrent();
             }
             // A draft's few dispatches go in one command buffer: a second one only adds its commit and wait.
-            if (md.early_steps != 0 and i == md.early_steps and md.profile == null and !which.drafting()) {
+            if (early != 0 and i == early and md.profile == null and !which.drafting()) {
                 commit_first = metal.hostSeconds();
                 cmds.commit();
                 first = cmds;
@@ -2730,6 +2749,7 @@ pub const Model = struct {
             cmds.dispatch(groups, step.launch.group);
             dispatched += 1;
             if (md.profile) |*tables| {
+                md.waitNgrams(which);
                 cmds.commit();
                 try cmds.wait();
                 const timing = try tables[@intFromEnum(which)].getOrPutValue(md.gpa, step.name, .{});
@@ -2742,6 +2762,7 @@ pub const Model = struct {
         const out_rows: usize = if (which == .wide) out else if (which.chunked()) @intFromBool(logits) else n;
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
+        md.waitNgrams(which);
         const commit_last = metal.hostSeconds();
         cmds.commit();
         const t_commit = os.nowNs();
@@ -2798,8 +2819,8 @@ pub const Model = struct {
             if (extra > 1_000_000) clock.slow[k] += 1;
             if (md.stall_ms != 0 and extra >= md.stall_ms * 1_000_000) {
                 const d = Paging.now().since(paged);
-                std.debug.print("stall {s}: {d} rows, waited {d:.1} ms past its {d:.3} ms of GPU (sched {d:.1}, driver {d:.1}); while waiting: system page-ins {d}, swap-ins {d}, decompressions {d}; this process's major faults {d}\n", .{
-                    Clock.names[k], n, @as(f64, @floatFromInt(extra)) / 1e6, gpu * 1e3, (head.gpu_start - (if (first != null) commit_first else commit_last)) * 1e3, (head.gpu_start - head.kernel_start) * 1e3, d.pageins, d.swapins, d.decompressions, d.majflt,
+                std.debug.print("stall at {d:.3} {s}: {d} rows, waited {d:.1} ms past its {d:.3} ms of GPU (sched {d:.1}, driver {d:.1}); while waiting: system page-ins {d}, swap-ins {d}, decompressions {d}; this process's major faults {d}\n", .{
+                    commit_last, Clock.names[k], n, @as(f64, @floatFromInt(extra)) / 1e6, gpu * 1e3, (head.gpu_start - (if (first != null) commit_first else commit_last)) * 1e3, (head.gpu_start - head.kernel_start) * 1e3, d.pageins, d.swapins, d.decompressions, d.majflt,
                 });
             }
             clock.worst_ns[k] = @max(clock.worst_ns[k], extra);
@@ -2880,11 +2901,10 @@ pub const Model = struct {
         st.cur = 0;
     }
 
-    /// The n-gram table rows of `ids` (which follow `past`) into the staging buffer, a row per hash head: head h of
-    /// order n hashes the token with its n - 1 predecessors. Predecessors stop at the sequence start and behind an
-    /// end-of-text, reading as end-of-text from there back. The rows are copied in parallel: each is a random page
-    /// of the table's mapping, and one `warmTable` has not reached yet is a fault, or a disk round trip.
-    fn stageNgrams(md: *Model, past: []const u32, ids: []const u32) void {
+    /// The n-gram table rows of `ids` (which follow `past`), a row per hash head, into `ngram_rows`: head h of order n
+    /// hashes the token with its n - 1 predecessors. Predecessors stop at the sequence start and behind an
+    /// end-of-text, reading as end-of-text from there back. `copyNgrams` or `startNgrams` then stages them.
+    fn ngramRows(md: *Model, past: []const u32, ids: []const u32) void {
         const hp = md.hp;
         const per_order = hp.ple_heads / (hp.ngram - 1);
         for (ids, 0..) |id, m| {
@@ -2901,6 +2921,13 @@ pub const Model = struct {
                 }
             }
         }
+    }
+
+    /// The table rows `ngramRows` chose for `n` tokens, copied from the table into the staging buffer, in parallel:
+    /// each is a random page of the table's mapping, and one `warmTable` has not reached yet is a fault, or a disk
+    /// round trip.
+    fn copyNgrams(md: *Model, n: usize) void {
+        const hp = md.hp;
         const Ctx = struct {
             dst: [*]u8,
             src: [*]const u8,
@@ -2915,7 +2942,7 @@ pub const Model = struct {
             .row = kernels.rowBytes(md.table.ty, hp.ple_row),
             .heads = hp.ple_heads,
         };
-        if (ids.len <= 8) {
+        if (n <= 8) {
             const row = struct {
                 fn work(p: ?*anyopaque, i: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
@@ -2925,10 +2952,10 @@ pub const Model = struct {
             // In parallel even for a decode step's 16 rows: a row is a random page of a table far larger than the
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
             // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
-            os.parallelFor(ids.len * hp.ple_heads, &ctx, row);
+            os.parallelFor(n * hp.ple_heads, &ctx, row);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
-            os.parallelFor(ids.len, &ctx, struct {
+            os.parallelFor(n, &ctx, struct {
                 fn work(p: ?*anyopaque, m: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
                     const base = m * c.heads;
@@ -2939,7 +2966,28 @@ pub const Model = struct {
                 }
             }.work);
         }
-        md.dev.publish(md.scratch.ngrams, 0, ids.len * hp.ple_heads * ctx.row);
+        md.dev.publish(md.scratch.ngrams, 0, n * hp.ple_heads * ctx.row);
+    }
+
+    /// `copyNgrams` on other threads: `run` waits for it (`waitNgrams`) before it commits the first step that reads
+    /// the rows. The forward's first steps are encoded, and run, meanwhile.
+    fn startNgrams(md: *Model, n: usize) void {
+        md.staging.wait();
+        md.staging_rows = n;
+        md.staging.start(md, struct {
+            fn work(p: ?*anyopaque) callconv(.c) void {
+                const m: *Model = @ptrCast(@alignCast(p));
+                m.copyNgrams(m.staging_rows);
+            }
+        }.work);
+    }
+
+    /// Waits for `startNgrams`'s copies, the time on the clock's n-gram line of program `which`.
+    fn waitNgrams(md: *Model, which: Program) void {
+        if (!md.staging.pending) return;
+        const t0 = os.nowNs();
+        md.staging.wait();
+        if (clock.on) clock.ngrams_ns[Clock.kind(which)] += os.nowNs() - t0;
     }
 
     /// The token embedding's rows of `ids` into the staging buffer, the MTP head's half of it if `head`: an image's
