@@ -13,7 +13,13 @@ Build commands and the Zig version are in [BUILD.md](BUILD.md).
 ```sh
 ./build.sh test      # unit tests: no kernel runs
 ./build.sh kernels   # kernel tests on the GPU
+./build.sh check     # both, the two builds, and the Python tests below
 ```
+
+`./build.sh check` runs `build`, `bench`, `test` and `kernels`, then `python3 -I -B` on every `bench/test_*.py`
+and `tests/test_*.py`. Every step runs, also after one fails. The last line names the failed steps, and the
+exit status is 1 if a step failed. It needs only `python3` beyond Zig. It takes a few minutes, most of them in
+the bench tests. It uses the GPU, so do not run it while you measure speed.
 
 ### `./build.sh test`
 

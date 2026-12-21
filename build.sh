@@ -5,6 +5,7 @@
 #   ./build.sh bench      bench build (reads the OPENMX_* knobs)   -> out/openmx-bench
 #   ./build.sh test       unit tests (no model; no kernel runs, but some tests open the Metal device)
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
+#   ./build.sh check      all of build, bench, test and kernels, then the Python tests; one summary line
 #   ./build.sh clean      remove out/ and .zig-cache/
 #
 # Set ZIG=/path/to/zig to choose a Zig that is not first on PATH. See docs/BUILD.md.
@@ -17,12 +18,12 @@ OUT=out
 FW="-lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 
 usage() {
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 TARGET="${1:-build}"
 case "$TARGET" in
-build | bench | test | kernels | clean) ;;
+build | bench | test | kernels | check | clean) ;;
 -h | --help | help)
     usage
     exit 0
@@ -33,6 +34,30 @@ build | bench | test | kernels | clean) ;;
     exit 2
     ;;
 esac
+
+# Every step runs, also after one fails; the last line names the failed steps, and the exit status is 1 if any.
+# The Python tests need only python3 (-I: no site packages or environment; -B: no __pycache__ in the tree).
+if [ "$TARGET" = check ]; then
+    failed=""
+    steps=0
+    for step in build bench test kernels; do
+        steps=$((steps + 1))
+        echo "== ./build.sh $step"
+        "$0" "$step" || failed="$failed $step"
+    done
+    for py in bench/test_*.py tests/test_*.py; do
+        [ -e "$py" ] || continue
+        steps=$((steps + 1))
+        echo "== python3 -I -B $py"
+        python3 -I -B "$py" || failed="$failed $py"
+    done
+    if [ -n "$failed" ]; then
+        echo "check: FAILED:$failed ($steps steps)"
+        exit 1
+    fi
+    echo "check: all $steps steps passed"
+    exit 0
+fi
 
 if [ "$TARGET" = clean ]; then
     rm -rf "$OUT" .zig-cache
