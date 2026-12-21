@@ -753,6 +753,11 @@ const RepackCtx = struct {
     }
 };
 
+/// A weight's place, what `Model.dense_halfs` is keyed by: its buffer and offset.
+const HalfKey = struct { buf: usize, off: usize };
+/// A dense weight decoded to halfs once (OPENMX_DENSE_HALF), `buf` from `Model.keepDenseHalfs` on.
+const DenseHalf = struct { wt: Weight, buf: ?Buf = null };
+
 /// A weight as the kernels bind it.
 const Weight = struct {
     /// The tensor's name past its block: what a profile lists its matvec as.
@@ -958,6 +963,15 @@ pub const Model = struct {
     spin: bool = false,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
+    /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
+    /// once in `warm`, by the same kernel, and kept (`dense_halfs`), if they fit the working set.
+    dense_half: bool = false,
+    /// While `warm` builds the forwards: `collect` lists the weights a forward would decode (`halfOf`), `use` binds
+    /// their kept halfs in place of the decode.
+    halfs_mode: enum { off, collect, use } = .off,
+    dense_halfs: std.AutoArrayHashMapUnmanaged(HalfKey, DenseHalf) = .empty,
+    /// What the load was fitted to: the room the conversations' states will take once they are made.
+    fit: Fit = .{},
     /// How a decode step chooses its draft count (`Policy`). The product build always runs `.fixed`; the bench
     /// build's OPENMX_POLICY=stepwise selects the other. OPENMX_DRAFTLOG: a line per verified draft of the head
     /// (its place, its chance under the head, the head's best chance, whether it came), for the calibration of those
@@ -1084,6 +1098,7 @@ pub const Model = struct {
         }
         md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("OPENMX_SPIN") != null;
+        md.dense_half = knob("OPENMX_DENSE_HALF") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
@@ -1126,8 +1141,12 @@ pub const Model = struct {
         try md.wrapShards();
         if (tuning.repack) |spec| try md.repackWeights(spec);
         try md.loadParams();
-        if (ctx == null) md.fitCtx(fit);
-        md.fitChunkRows(fit);
+        // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
+        var fitted = fit;
+        if (md.dense_half) fitted.extra += md.denseHalfBound();
+        if (ctx == null) md.fitCtx(fitted);
+        md.fitChunkRows(fitted);
+        md.fit = fit;
         try md.allocScratch();
         if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
@@ -1538,14 +1557,16 @@ pub const Model = struct {
             const md = b.md;
             const s = &md.scratch;
             const direct = b.small and !md.nax and wt.k % 64 == 0;
-            if (!direct) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
+            const halfs = if (direct) null else try md.halfOf(wt);
+            const wh = halfs orelse s.wh;
+            if (!direct and halfs == null) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
             if (!o.halfs and a.id == s.ah.id) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, a), fx(2, b.ctl) });
             var binds: [5]Bind = undefined;
             var nb: usize = 3;
             binds[0] = fx(0, a);
-            binds[1] = if (direct) .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off } else fx(1, s.wh);
+            binds[1] = if (direct) .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off } else fx(1, wh);
             binds[2] = fx(2, out);
             if (o.gate) |g| {
                 binds[nb] = fx(3, g);
@@ -1568,7 +1589,7 @@ pub const Model = struct {
                     else if (wt.k >= 4096 and wt.rows <= 2048) .{ .sk = 4, .tm = 32, .tn = 64, .sgs = 2 }
                     else null;
                 if (cfg) |c| if (wt.k % (c.sk * 64) == 0 and c.sk * nax_small_chunk_rows * wt.rows * 4 <= s.ex_out.len()) {
-                    try b.add(wt.leaf, try md.ker.gemmSplitK(wt.k, wt.rows, c.tm, c.tn, c.sgs, c.sk, o.per), &.{ fx(0, a), fx(1, s.wh), fx(2, s.ex_out), fx(4, b.ctl) });
+                    try b.add(wt.leaf, try md.ker.gemmSplitK(wt.k, wt.rows, c.tm, c.tn, c.sgs, c.sk, o.per), &.{ fx(0, a), fx(1, wh), fx(2, s.ex_out), fx(4, b.ctl) });
                     b.last().rows = .{ .axis = 1, .per = c.tm, .mul = o.per };
                     var rbinds: [4]Bind = undefined;
                     var rnb: usize = 2;
@@ -1599,10 +1620,11 @@ pub const Model = struct {
             try b.linear(dn, s.hn, s.low, .{ .act = .hc });
             const u = try b.w(up);
             if (b.m > max_rows) {
-                try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
+                const halfs = try md.halfOf(u);
+                if (halfs == null) try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
                 try b.kernel("to_half", &.{ mac("K", hp.low), mac("XS", dn.rows) }, .{ (hp.low / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.low), fx(1, s.ah), fx(2, b.ctl) });
                 try b.kernel("hc_tile", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("LOW", hp.low), md.ker.run() }, .{ hp.dim / 64, 0, 1 }, .{ 128, 1, 1 }, &.{
-                    fx(0, s.ah), fx(1, s.wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
+                    fx(0, s.ah), fx(1, halfs orelse s.wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
                 });
                 b.last().rows.?.per = 64;
                 return;
@@ -2047,12 +2069,85 @@ pub const Model = struct {
 
     /// Builds the forwards now rather than in the first request.
     pub fn warm(md: *Model) !void {
+        if (md.dense_half) md.halfs_mode = .collect;
+        try md.buildAll();
+        if (md.halfs_mode == .collect) try md.keepDenseHalfs();
+    }
+
+    fn buildAll(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if (p.drafting() and !md.hp.mtp) continue;
             if ((p == .draft_short or p == .chain_short) and md.draft_below == 0) continue;
             if (p == .wide and md.wide == 0) continue;
             _ = try md.program(p);
+        }
+    }
+
+    /// OPENMX_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
+    /// (`dequantHalf`, so the halfs are the same bits), then the forwards built again to read them. If they do not
+    /// fit the working set, the forwards stay as built and decode as before.
+    fn keepDenseHalfs(md: *Model) !void {
+        md.halfs_mode = .off;
+        var bytes: usize = 0;
+        for (md.dense_halfs.values()) |h| bytes += h.wt.k * h.wt.rows * 2;
+        const mb = bytes >> 20;
+        // The conversations' states are made after `warm`: their room stays theirs. `md.fit` is without the
+        // reserve `load` made for these halfs (`denseHalfBound`), so that reserve counts as free here.
+        const room = md.free(md.fit) -| md.fit.conversations * State.bytes(md);
+        if (bytes > room) {
+            std.debug.print("dense halfs: {d} weights, {d} MB, do not fit ({d} MB free): off\n", .{ md.dense_halfs.count(), mb, room >> 20 });
+            md.dense_halfs.clearAndFree(md.gpa);
+            return;
+        }
+        const pool = metal.Pool.open();
+        defer pool.close();
+        var cmds = md.dev.concurrent();
+        for (md.dense_halfs.values()) |*h| {
+            h.buf = try md.dev.buffer(h.wt.k * h.wt.rows * 2);
+            const l = try md.ker.dequantHalf(h.wt.ty, h.wt.k * h.wt.rows);
+            cmds.setPipeline(l.pipeline);
+            cmds.setBuffer(h.wt.buf, h.wt.off, 0);
+            cmds.setBuffer(h.buf.?, 0, 1);
+            cmds.dispatch(l.groups, l.group);
+        }
+        cmds.commit();
+        try cmds.wait();
+        for (&md.programs) |*slot| if (slot.*) |steps| {
+            for (steps) |step| md.gpa.free(step.binds);
+            md.gpa.free(steps);
+            slot.* = null;
+        };
+        md.halfs_mode = .use;
+        try md.buildAll();
+        md.halfs_mode = .off;
+        std.debug.print("dense halfs: {d} weights, {d} MB, decoded once\n", .{ md.dense_halfs.count(), mb });
+    }
+
+    /// What the kept halfs can take at most: every dense weight of a block (not an expert bank, not a conv kernel) as
+    /// halfs. The forwards decode a subset of these, so the load reserves this much and `keepDenseHalfs` checks
+    /// the real sum.
+    fn denseHalfBound(md: *const Model) usize {
+        var bytes: usize = 0;
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or !std.mem.startsWith(u8, name, "blk.") or isParam(name, t)) continue;
+            if (std.mem.indexOf(u8, name, "_exps") != null) continue;
+            bytes += @as(usize, @intCast(t.elems())) * 2;
+        }
+        return bytes;
+    }
+
+    /// The kept halfs of `wt` for a chunk or wide forward's matrix units (OPENMX_DENSE_HALF), else null: the
+    /// forward decodes it into the scratch each time. While collecting, it lists `wt` and gives null.
+    fn halfOf(md: *Model, wt: Weight) !?Buf {
+        switch (md.halfs_mode) {
+            .off => return null,
+            .collect => {
+                const gop = try md.dense_halfs.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off });
+                if (!gop.found_existing) gop.value_ptr.* = .{ .wt = wt };
+                return null;
+            },
+            .use => return (md.dense_halfs.get(.{ .buf = wt.buf.key(), .off = wt.off }) orelse return null).buf,
         }
     }
 
