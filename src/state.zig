@@ -173,7 +173,7 @@ pub const Slot = struct {
         try md.forward(&self.st, prompt[at..end], keep, end == prompt.len);
         if (keep != 0) try self.mark(md, false, at + keep, md.kept());
         if (end == last or end == stop or end % interval == 0) {
-            try self.mark(md, end % interval == 0 and end != last and end != stop, end, self.st.recurrent(md, self.st.cur));
+            try self.mark(md, end % interval == 0 and end != last and end != stop, end, null);
         }
         return true;
     }
@@ -620,7 +620,7 @@ pub const Slot = struct {
         if (self.wide_twin_rows.len == 0) self.wide_twin_rows = try gpa.alloc(f32, model.max_wide * vocab);
         const pos = st.ids.items.len;
         const cur = st.cur;
-        md.copyRecurrent(self.twin_save.?, st.recurrent(md, cur));
+        try md.copyState(self.twin_save.?, st);
         const piece = @min(5, md.slots);
         const first = ids.len - out;
         var at: usize = 0;
@@ -631,8 +631,7 @@ pub const Slot = struct {
             at += n;
         }
         st.ids.shrinkRetainingCapacity(pos);
-        md.copyRecurrent(st.recurrent(md, cur), self.twin_save.?);
-        st.cur = cur;
+        md.putState(st, cur, self.twin_save.?);
     }
 
     /// OPENMX_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
@@ -693,14 +692,13 @@ pub const Slot = struct {
         }
         const pos = st.ids.items.len;
         const cur = st.cur;
-        md.copyRecurrent(self.twin_save.?, st.recurrent(md, cur));
+        try md.copyState(self.twin_save.?, st);
         for (ids, 0..) |id, m| {
             try md.forward(st, &.{id}, 0, true);
             @memcpy(self.twin_rows[m * vocab ..][0..vocab], md.logitsRow(0));
         }
         st.ids.shrinkRetainingCapacity(pos);
-        md.copyRecurrent(st.recurrent(md, cur), self.twin_save.?);
-        st.cur = cur;
+        md.putState(st, cur, self.twin_save.?);
     }
 
     /// OPENMX_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
@@ -968,8 +966,8 @@ pub const Slot = struct {
         return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3, .run = best, .from = from };
     }
 
-    /// Keeps `state`, the recurrent state after `pos` tokens.
-    fn mark(self: *Slot, md: *model.Model, periodic: bool, pos: usize, state: model.Recurrent) !void {
+    /// Keeps `state`, the recurrent state after `pos` tokens (null: the slot's own).
+    pub fn mark(self: *Slot, md: *model.Model, periodic: bool, pos: usize, state: ?model.Recurrent) !void {
         if (self.marks.items.len > 0 and self.marks.getLast().pos == pos) return;
         // The marks near the end of the prompt before have served: the older one's memory goes to this one.
         var near: usize = 0;
@@ -981,13 +979,13 @@ pub const Slot = struct {
             .gdn = try md.dev.buffer(md.hp.gdnState()),
             .hist = try md.dev.buffer(md.hp.histBytes()),
         } };
-        md.copyRecurrent(m.state, state);
+        if (state) |from| md.copyRecurrent(m.state, from) else try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
     }
 
     /// Keeps the recurrent state after the tokens the slot holds, a reply's: the oldest of two such marks gives its
     /// memory to this one.
-    fn markReply(self: *Slot, md: *model.Model) !void {
+    pub fn markReply(self: *Slot, md: *model.Model) !void {
         const pos = self.st.ids.items.len;
         var replies: usize = 0;
         for (self.marks.items) |m| replies += @intFromBool(m.reply);
@@ -999,7 +997,7 @@ pub const Slot = struct {
             .gdn = try md.dev.buffer(md.hp.gdnState()),
             .hist = try md.dev.buffer(md.hp.histBytes()),
         } };
-        md.copyRecurrent(m.state, self.st.recurrent(md, self.st.cur));
+        try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
         self.reply_mark = pos;
     }
@@ -1034,7 +1032,7 @@ pub const Slot = struct {
     }
 
     /// Cuts the slot back to its last state at or before `keep` tokens, unless it holds no more than that.
-    fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
+    pub fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
         self.dropPending(md);
         while (self.marks.items.len > 0 and self.marks.getLast().pos > keep) {
             const m = self.marks.pop().?;
