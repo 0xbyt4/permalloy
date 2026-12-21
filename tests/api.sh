@@ -9,12 +9,12 @@ model=$1
 port=8794
 ctx=16384
 
-./build.sh bench
-./out/mote-bench selftest "$model" tests/fixtures/oracle.json
-./out/mote-bench "$model" --no-agent --port $port --ctx $ctx >/tmp/mote-api-test.log 2>&1 &
+./build.sh
+./out/mote selftest "$model" tests/fixtures/oracle.json
+./out/mote "$model" --profile exact --no-agent --port $port --ctx $ctx >/tmp/mote-api-test.log 2>&1 &
 main=$!
 # A second server without the MTP head, on the next port: what its drafts must not change.
-./out/mote-bench "$model" --no-agent --port $((port + 1)) --ctx $ctx --no-mtp >/tmp/mote-api-test-plain.log 2>&1 &
+./out/mote "$model" --profile exact --no-agent --port $((port + 1)) --ctx $ctx --no-mtp >/tmp/mote-api-test-plain.log 2>&1 &
 trap "kill $main $!" EXIT
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$((port + 1))/health"
