@@ -576,6 +576,137 @@ test "a matvec over listed rows leaves the plain matvec's outputs for those rows
     }
 }
 
+test "gemm and its split-K equal a CPU dot product of the same halfs: ragged rows and outputs, float and half outputs, the SwiGLU's second half" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.dev.matrixUnits()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    defer ctl.deinit();
+    const k = 2048;
+    const most = 70;
+    const a = try g.dev.buffer(most * k * 2);
+    defer a.deinit();
+    const av = a.as(f16)[0 .. most * k];
+    for (av) |*v| v.* = @floatCast(rng.float(f32) - 0.5);
+    // The hyper-connections' 260 outputs (a half-wide tile) and a weight's 512; split-K's shapes as a short chunk
+    // takes them (model.zig: K 2048, at most 512 outputs, four slices).
+    for ([_]usize{ 260, 512 }) |n| {
+        const b = try g.dev.buffer(n * k * 2);
+        defer b.deinit();
+        const bv = b.as(f16)[0 .. n * k];
+        for (bv) |*v| v.* = @floatCast(rng.float(f32) - 0.5);
+        const gate = try g.dev.buffer(most * n * 4);
+        defer gate.deinit();
+        for (gate.as(f32)[0 .. most * n]) |*v| v.* = (rng.float(f32) - 0.5) * 4;
+        const out = try g.dev.buffer(most * n * 4);
+        defer out.deinit();
+        const part = try g.dev.buffer(4 * most * n * 4);
+        defer part.deinit();
+        for ([_]usize{ 1, 7, 64, most }) |rows| {
+            ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
+            const Way = struct { act: kernels.Act, half: bool, split: bool };
+            const ways = [_]Way{ .{ .act = .none, .half = false, .split = false }, .{ .act = .none, .half = true, .split = false }, .{ .act = .swiglu, .half = false, .split = false }, .{ .act = .none, .half = false, .split = true }, .{ .act = .swiglu, .half = true, .split = true } };
+            for (ways) |way| {
+                if (way.split and n % 4 != 0) continue;
+                @memset(out.bytes()[0 .. most * n * 4], 0xff);
+                if (way.split) {
+                    var l = try g.ks.gemmSplitK(k, n, 32, 32, 2, 4, 1);
+                    l.groups[1] = (rows + 31) / 32;
+                    try g.run(l, &.{ a, b, part, part, ctl }, &.{ 0, 0, 0, 0, 0 });
+                    var r = try g.ks.gemmReduce(n, 4, way.act, 0, 0, way.half, 1);
+                    r.groups[1] = rows;
+                    try g.run(r, &.{ part, out, gate, ctl }, &.{ 0, 0, 0, 0 });
+                } else {
+                    var l = try g.ks.gemm(k, n, way.act, 0, 0, way.half, 1);
+                    l.groups[1] = (rows + kernels.GEMM_ROWS - 1) / kernels.GEMM_ROWS;
+                    try g.run(l, &.{ a, b, out, gate, ctl }, &.{ 0, 0, 0, 0, 0 });
+                }
+                for (0..rows) |m| for (0..n) |c| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (av[m * k ..][0..k], bv[c * k ..][0..k]) |x, w| {
+                        sum += @as(f64, x) * @as(f64, w);
+                        scale += @abs(@as(f64, x) * @as(f64, w));
+                    }
+                    var want = sum;
+                    var tol = 1e-5 * scale;
+                    if (way.act == .swiglu) {
+                        const gv: f64 = gate.as(f32)[m * n + c];
+                        want *= silu(gv);
+                        tol *= @abs(silu(gv));
+                    }
+                    const got: f64 = if (way.half) out.as(f16)[m * n + c] else out.as(f32)[m * n + c];
+                    if (way.half) tol += @abs(want) * 1e-3;
+                    if (!(@abs(want - got) <= tol + 1e-30)) {
+                        std.debug.print("gemm n={d} rows={d} {s} half={} split={}: row {d} out {d}: gpu {d} cpu {d}\n", .{ n, rows, @tagName(way.act), way.half, way.split, m, c, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+}
+
+test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the normed stream: every type, 1-8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(31);
+    const rng = prng.random();
+    // The model's low rank and stream count; a narrower DIM keeps it short. The low-rank rows sit XS apart, as the
+    // down projection's 260 outputs leave them.
+    const low = 256;
+    const hc = 4;
+    const dim = 512;
+    const xs = 260;
+    inline for (all_types) |ty| {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, low) * hc * dim);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, low * hc * dim);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, low, hc * dim, w.bytes(), ref);
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| {
+            const a = try g.dev.buffer(m * xs * 4);
+            defer a.deinit();
+            for (a.as(f32)[0 .. m * xs]) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+            const hn = try g.dev.buffer(m * hc * dim * 4);
+            defer hn.deinit();
+            for (hn.as(f32)[0 .. m * hc * dim]) |*v| v.* = rng.float(f32) - 0.5;
+            const out = try g.dev.buffer(m * dim * 4);
+            defer out.deinit();
+            @memset(out.bytes()[0 .. m * dim * 4], 0xff);
+            try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
+            for (0..m) |mi| for (0..dim) |i| {
+                var want: f64 = 0;
+                var tol: f64 = 0;
+                for (0..hc) |st| {
+                    var dot: f64 = 0;
+                    var scale: f64 = 0;
+                    for (a.as(f32)[mi * xs ..][0..low], ref[(st * dim + i) * low ..][0..low]) |x, wv| {
+                        dot += @as(f64, x) * wv;
+                        scale += @abs(@as(f64, x) * wv);
+                    }
+                    const h: f64 = hn.as(f32)[mi * hc * dim + st * dim + i];
+                    const sig = 1 / (1 + @exp(-dot));
+                    want += sig * h / hc;
+                    // sigmoid's slope is at most 1/4.
+                    tol += (1e-5 * scale / 4 + 1e-6) * @abs(h) / hc;
+                }
+                const got: f64 = out.as(f32)[mi * dim + i];
+                if (!(@abs(want - got) <= tol)) {
+                    std.debug.print("hc_mix {s} m={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mi, i, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            };
+        }
+    }
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
