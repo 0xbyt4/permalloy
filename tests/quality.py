@@ -2,6 +2,7 @@
 
     python3 -I tests/quality.py logits <openmx-bench> <model.gguf> <ids file> [rows]
     python3 -I tests/quality.py pq <server log>
+    python3 -I tests/quality.py rules <server log>
     python3 -I tests/quality.py widetwin <server log>
 
 `logits` runs the bench build's `logits` tool over the same token ids (teacher forcing, `rows` tokens a forward,
@@ -16,6 +17,11 @@ distribution the lenient acceptance rule actually draws from against the model's
 `speculateAt`), and their total variation distance. The exact rule gives 0, and so do copied drafts, which fast
 holds to the exact rule. No model run is needed beyond the one
 that wrote the log.
+
+`rules` reads the same log and compares acceptance rules on its rows: the exact rule, lenient 0.5, lenient with a
+bound on the distance (OPENMX_LENIENT_TV, `sample.zig` `boundedStand`) and lenient only for drafts the row gives at
+least a chance. For each: how often a draft stands, how far the row's draw is from the model's (for these rules
+the distance is exactly the chance they add), and the tokens a forward would bring against lenient 0.5's.
 
 `widetwin` reads a server log written with OPENMX_WIDE_TWIN=1 (bench build) and sums its per-row comparison of
 wide copy rounds against the row family: how often the pick differs, and the KL divergence.
@@ -129,7 +135,7 @@ def parse_pairs(words):
 
 
 def pq_rows(lines):
-    """(copied, repeat, stood, draft, p, q) for each `pq` line and the `pqd` line after it."""
+    """(copied, repeat, stood, draft, p, q, row) for each `pq` line and the `pqd` line after it."""
     last = None
     for line in lines:
         parts = line.split()
@@ -139,14 +145,14 @@ def pq_rows(lines):
             last = (int(parts[1]), int(parts[6]), int(parts[5]))
         elif parts[0] == "pqd" and last is not None and "q" in parts:
             at = parts.index("q")
-            yield last[0], last[1], last[2], int(parts[2]), parse_pairs(parts[4:at]), parse_pairs(parts[at + 1 :])
+            yield last[0], last[1], last[2], int(parts[2]), parse_pairs(parts[4:at]), parse_pairs(parts[at + 1 :]), int(parts[1])
             last = None
 
 
 def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
     rows = tv_sum = tv_max = extra = stood_sum = stand_sum = 0.0
     by_kind = {0: [0, 0.0], 1: [0, 0.0]}
-    for copied, repeat, stood, draft, p, q in pq_rows(lines):
+    for copied, repeat, stood, draft, p, q, _ in pq_rows(lines):
         # Copied drafts are held to all of q while copy rows are on, as in fast (api.zig speculateAt call); a head
         # draft that goes on with a long repeat of the text too (`sample.share`).
         held = 1.0 if copied or (repeat_run and repeat >= repeat_run) else lenient
@@ -180,6 +186,61 @@ def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
     }
 
 
+def acceptance(p, q, held, rule):
+    """The chance that a draft drawn from q stands on a row with distribution p (`speculateAt`), under `rule`:
+    ("exact",), ("lenient",), ("bound", most) as OPENMX_LENIENT_TV, or ("from", least): lenient only for a draft
+    whose p is at least `least`. Its gain over the exact rule is also the distance of the row's draw from p."""
+    exact = sum(min(p.get(t, 0.0), qt) for t, qt in q.items())
+    if held >= 1 or rule[0] == "exact":
+        return exact
+    loose = sum(min(qt, p.get(t, 0.0) / held) for t, qt in q.items())
+    if rule[0] == "lenient":
+        return loose
+    if rule[0] == "bound":
+        return exact + min(loose - exact, rule[1])
+    return sum(min(qt, p.get(t, 0.0) / held) if p.get(t, 0.0) >= rule[1] else min(qt, p.get(t, 0.0)) for t, qt in q.items())
+
+
+RULES = [("exact",), ("lenient",)] + [("bound", b) for b in (0.01, 0.02, 0.05, 0.1)] + [("from", f) for f in (0.1, 0.2, 0.3)]
+
+
+def rules_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
+    """For each rule in RULES: the mean chance that a verified draft stands, the mean distance (total variation) of
+    a verified row's draw from the model's, and the tokens a forward brings, 1 + sum over rows j of the product of
+    the mean chances of rows 1..j. A row is logged only behind drafts that stood, so its mean is the chance given it
+    was reached; the product treats the rows as independent. The forward's rows do not change with the rule, so
+    tokens a forward compare as speeds."""
+    by_row = {}
+    for copied, repeat, _, draft, p, q, row in pq_rows(lines):
+        total = sum(p.values())
+        if total <= 0:
+            continue
+        p = {t: v / total for t, v in p.items()}
+        held = 1.0 if copied or (repeat_run and repeat >= repeat_run) else lenient
+        by_row.setdefault(row, []).append((p, q, held))
+    rows = sorted(by_row)
+    count = sum(len(by_row[r]) for r in rows)
+    out = []
+    for rule in RULES:
+        chance = gap = 0.0
+        tokens, reach = 1.0, 1.0
+        for r in rows:
+            exact = [acceptance(p, q, held, ("exact",)) for p, q, held in by_row[r]]
+            mine = [acceptance(p, q, held, rule) for p, q, held in by_row[r]]
+            chance += sum(mine)
+            gap += sum(mine) - sum(exact)
+            reach *= sum(mine) / len(mine)
+            tokens += reach
+        out.append({
+            "rule": " ".join(str(x) for x in rule),
+            "rows": count,
+            "stand_chance": chance / count if count else 0.0,
+            "tv_mean": gap / count if count else 0.0,
+            "tokens_a_forward": tokens,
+        })
+    return out
+
+
 def widetwin_report(lines):
     """`widetwin <pos> <row> <same pick 0/1> <worst> <kl> <wide pick> <row pick> <gap>` lines, summed."""
     n = same = 0
@@ -209,6 +270,15 @@ def main(argv):
         exact = run_logits(binary, model, ids_path, rows, {})
         for name, env in NUMERIC:
             show(name, compare_logits(exact, run_logits(binary, model, ids_path, rows, env)))
+        return 0
+    if len(argv) == 2 and argv[0] == "rules":
+        with open(argv[1]) as f:
+            lines = f.read().splitlines()
+        results = rules_report(lines)
+        base = next(r["tokens_a_forward"] for r in results if r["rule"] == "lenient")
+        for r in results:
+            r["speed_vs_lenient"] = r["tokens_a_forward"] / base if base else 0.0
+            show(r.pop("rule"), r)
         return 0
     if len(argv) == 2 and argv[0] in ("pq", "widetwin"):
         with open(argv[1]) as f:

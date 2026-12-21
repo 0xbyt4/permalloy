@@ -56,6 +56,31 @@ class QualityTest(unittest.TestCase):
         self.assertAlmostEqual(r["stood_share"], 1 / 3)
         self.assertAlmostEqual(r["stand_chance_mean"], 0.4)
 
+    def test_lenient_moves_exactly_the_chance_it_adds(self):
+        rng = random.Random(7)
+        for _ in range(300):
+            p = normed({t: rng.random() ** 3 for t in range(12)})
+            q = normed({t: rng.random() ** 3 for t in rng.sample(range(16), 6)})
+            gain = quality.acceptance(p, q, 0.5, ("lenient",)) - quality.acceptance(p, q, 0.5, ("exact",))
+            self.assertAlmostEqual(quality.tv(quality.lenient_draw(p, q, next(iter(q)), 0.5), p), gain, places=9)
+            bounded = quality.acceptance(p, q, 0.5, ("bound", 0.02)) - quality.acceptance(p, q, 0.5, ("exact",))
+            self.assertAlmostEqual(bounded, min(gain, 0.02), places=9)
+
+    def test_rules_report(self):
+        # Row 1: a head draft (p 0.3 under q 1.0); row 2: a copied one, exact under every rule.
+        lines = [
+            "pq 0 3e-01 1e+00 3e-01 1 0",
+            "pqd 1 0 p 0:0.30000 1:0.70000 q 0:1.00000",
+            "pq 1 3e-01 1e+00 3e-01 0 0",
+            "pqd 2 0 p 0:0.30000 1:0.70000 q 0:1.00000",
+        ]
+        rules = {r["rule"]: r for r in quality.rules_report(lines)}
+        self.assertAlmostEqual(rules["exact"]["tokens_a_forward"], 1 + 0.3 + 0.3 * 0.3)
+        self.assertAlmostEqual(rules["lenient"]["tokens_a_forward"], 1 + 0.6 + 0.6 * 0.3)
+        self.assertAlmostEqual(rules["lenient"]["tv_mean"], 0.15)
+        self.assertAlmostEqual(rules["bound 0.1"]["stand_chance"], (0.4 + 0.3) / 2)
+        self.assertAlmostEqual(rules["from 0.3"]["stand_chance"], (0.6 + 0.3) / 2)
+
     def test_compare_logits(self):
         exact = quality.parse_logits("0 5 1:-0.1 2:-2.5 3:-3.0 4:-4.0 6:-5.0\n1 1 2:-0.2 1:-1.8 3:-3.0 4:-4.0 6:-5.0\nload 3 ms\n")
         same = quality.compare_logits(exact, exact)
