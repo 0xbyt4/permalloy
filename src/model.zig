@@ -1337,6 +1337,31 @@ pub const Model = struct {
             .kept_gdn = try d.buffer(hp.gdnState()),
             .kept_hist = try d.buffer(hp.histBytes()),
         };
+        if (bench) md.printScratch();
+    }
+
+    /// The scratch buffers whose size does not grow with `chunk_rows`.
+    const scratch_fixed = [_][]const u8{ "attn_part", "logits", "stats", "wh", "runs", "gdn_work", "kept_gdn", "kept_hist" };
+
+    /// Bench: the bytes the scratch took, a chunk row's and the fixed part, beside what the fit reserves a row
+    /// (`scratch_row_bytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
+    fn printScratch(md: *const Model) void {
+        comptime for (scratch_fixed) |name| {
+            if (!@hasField(Scratch, name)) @compileError("not a scratch buffer: " ++ name);
+        };
+        var fixed: usize = 0;
+        var rows: usize = 0;
+        inline for (@typeInfo(Scratch).@"struct".field_names) |field| {
+            const n = @field(md.scratch, field).len();
+            const is_fixed = comptime for (scratch_fixed) |name| {
+                if (std.mem.eql(u8, name, field)) break true;
+            } else false;
+            if (is_fixed) fixed += n else rows += n;
+        }
+        const r = md.chunk_rows;
+        std.debug.print("scratch: {d} chunk rows, {d} MB: {d} KB a row ({d} KB of it scores at ctx {d}), {d} MB fixed; the fit reserves {d} KB a row\n", .{
+            r, (fixed + rows) >> 20, rows / r >> 10, md.scratch.scores.len() / r >> 10, md.ctx, fixed >> 20, scratch_row_bytes >> 10,
+        });
     }
 
     /// OPENMX_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
