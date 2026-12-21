@@ -43,13 +43,13 @@ pub fn fast() bool {
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_ROWS=5 OPENMX_CHAIN=0.65.
+/// OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1.
 pub const speed_profile = struct {
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
     pub const tile_min: usize = 3;
-    pub const rows: u8 = 5;
+    pub const rows: u8 = 6;
     pub const chain: f32 = 0.65;
     /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
     /// chance for it, is under this (`Pick.least`).
