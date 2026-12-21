@@ -1,0 +1,55 @@
+# Building from source
+
+`build.sh` builds the engine and runs its tests with a Zig that is already on your Mac.
+The script never downloads anything.
+
+## Requirements
+
+- An Apple Silicon Mac. The engine runs on Metal; other systems are not supported.
+- Zig 0.17.1 exactly. The script checks the version and stops if it is different.
+- The Xcode Command Line Tools, for the system frameworks and the linker.
+
+## Install Zig
+
+1. Get Zig 0.17.1 for `aarch64-macos` from the official download page, https://ziglang.org/download/.
+2. Check the archive against the SHA-256 sum on that page.
+3. Unpack it, and put its folder on your `PATH`.
+4. Run `zig version`. It must print `0.17.1`.
+
+If a different Zig comes first on your `PATH`, give the script the path to 0.17.1:
+
+```sh
+ZIG=/path/to/zig-0.17.1/zig ./build.sh
+```
+
+## Targets
+
+| Command | What it does | Output |
+|---|---|---|
+| `./build.sh` | Product build, with the speed profile built in (`src/speed.zig`) | `out/mote` |
+| `./build.sh bench` | Bench build, which reads the `MOTE_*` settings from the environment (`src/bench.zig`) | `out/mote-bench` |
+| `./build.sh test` | Unit tests of `src/api.zig`, `src/vision.zig` and `src/state.zig`. No model and no GPU. | none |
+| `./build.sh kernels` | Kernel tests (`tests/quants.zig`). They run on the GPU with synthetic weights. No model. | none |
+| `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |
+| `./build.sh help` | Shows the list of targets | none |
+
+Both builds use `-O ReleaseFast`. The unit tests use `-O ReleaseSafe`.
+
+## Where the files go
+
+- The binaries go to `out/`.
+- The binary loads its Metal kernels at run time from a `kernels` folder beside it.
+  The script makes `out/kernels` a link to the `kernels` folder of the repository.
+  If you move the binary, copy or link `kernels` next to it.
+- All Zig caches go to `.zig-cache/` in the repository, not to your home folder.
+  `./build.sh clean` removes them.
+
+Git ignores `out/` and `.zig-cache/`.
+
+## Errors
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Zig 0.17.1 not found` | No `zig` on `PATH`, or `ZIG` points to a missing file | Install Zig 0.17.1, or set `ZIG` |
+| `Zig 0.17.1 is required; ... is X` | A different Zig version | Install 0.17.1, or set `ZIG` to it |
+| `this engine builds only on an Apple Silicon Mac` | Not macOS on arm64 | Build on an Apple Silicon Mac |
