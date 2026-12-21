@@ -2,9 +2,11 @@
 //! prompt. The per-token histories (attention keys and values, QSA keys) are append-only, so cutting them back is
 //! free; the recurrent state (GatedDeltaNet, the n-gram conv's window) is not, so a slot keeps marks of it (copies
 //! the GPU makes: tens of megabytes each): one
-//! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where the
-//! next turn of the same conversation (or a retry) picks up: the rendered history of a turn never matches the
-//! tokens it was generated as. The other sits `tail` tokens earlier, for the same context under another question.
+//! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where a retry
+//! picks up, or a next turn whose client changed the reply it sends back (dropped or edited the thought). A client
+//! that sends the reply back as it came, thought included, needs no mark there: through the chat endpoint the
+//! rendered turn matched the tokens it was generated as, and the next turn read none of the reply again. The other
+//! sits `tail` tokens earlier, for the same context under another question.
 //! A forward ends where a mark goes, but for one a chunk forward keeps a copy of as it passes: the tail's (up to a
 //! block of tokens earlier, and not within its first block), or else the one a token before the end, the chunk
 //! then taking the last token too.
@@ -31,6 +33,8 @@ const copy_buckets = 4;
 const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87 };
 /// Until it is timed: one row's forward, and a pass of the MTP head against it.
 const forward_prior_ms = 11.3;
+/// A head draft's rate of coming at each place of a run, until measured (`Slot.comes`).
+const comes_prior = 0.8;
 const draft_ratio = 0.11;
 /// A wide round's time until it is timed (`Slot.wideMs`): a chunk forward's fixed part and its part a row (prefill's
 /// chunks on an M5 Pro: 12 rows 69 ms, 23 rows 77 ms), and the readout's part a row read out (an estimate). The rounds
@@ -95,7 +99,7 @@ pub const Slot = struct {
     row: usize = 0,
     /// How often a draft has come when those before it did, by its place in a run: a moving average, of the MTP
     /// head's drafts and of those copied from the text. `copying`: the drafts of the last forward were copied.
-    comes: [model.slots - 1]f32 = @splat(0.8),
+    comes: [model.slots - 1]f32 = @splat(comes_prior),
     copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
     copying: bool = false,
     bucket: usize = 0,
@@ -266,16 +270,26 @@ pub const Slot = struct {
             // Every so often one more is made all the same: its chance is only known from trying.
             if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
         }
+        const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const forced = md.forcedRows();
         if (forced != 0 and md.hp.mtp) {
             n = @max(1, @min(forced, room));
             // OPENMX_ROWS_ADAPT (bench): the set rows are the most a forward takes, not the count. The head's drafts
             // fill as many rows as make the most tokens a millisecond by the slot's own rates and times (`fastest`):
-            // all of them while the drafts come, two or one while they do not. Every sixteenth run takes one row more,
-            // as the chance of a row not run is only known from trying. Every draft is still verified.
-            if (md.rows_adapt) {
+            // all of them while the drafts come, two or one while they do not. Not where the text repeats: the copy
+            // weighs its rows itself below. `greedy`: only while the drafts are not drawn, as above temperature 0 the
+            // chain's cut already shortens the runs. Every draft is still verified.
+            const adapt = switch (md.rows_adapt) {
+                .off => false,
+                .always => true,
+                .greedy => !drawn,
+            };
+            if (adapt and !(md.copy_rows and !no_copy and found != 0)) {
                 const most = n;
                 n = self.fastest(&self.comes, self.draftMs(), most).n;
+                // A row's rate is measured only when the row runs: the rows past `n` go back toward the prior, so
+                // that the plan climbs back once the drafts come again. And every sixteenth run takes one row more.
+                for (self.comes[n - 1 .. most - 1]) |*c| c.* += (comes_prior - c.*) / 16;
                 if (self.runs % 16 == 0 and n < most) n += 1;
             }
             self.copying = false;
@@ -293,7 +307,6 @@ pub const Slot = struct {
                 if (self.copying) n = by_copy.n;
             }
         }
-        const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
         // OPENMX_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
         var chain: f32 = 1;
@@ -1127,7 +1140,7 @@ const RH = struct {
         draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
         chain: f32 = 0,
-        rows_adapt: bool = false,
+        rows_adapt: model.RowsAdapt = .off,
         copy_max: usize = 0,
         copy_rows: bool = false,
         copy_window: usize = copy_window,
@@ -1147,6 +1160,7 @@ const RH = struct {
         wide_forwards: usize = 0,
         wide_rows: usize = 0,
         narrow_forwards: usize = 0,
+        narrow_rows: usize = 0,
         /// The recurrent state, as the tokens it has taken (`hashOf`): in each slot, the one kept for a forward's
         /// `keep` row, and the one `saveWide` saved. A forward must start from the state of the tokens the slot holds.
         hashes: [model.slots]u64 = @splat(0),
@@ -1155,6 +1169,10 @@ const RH = struct {
         short: usize = 4,
         /// The head's candidates are the target's own logits before the penalties (`target` over no window).
         same_head: bool = false,
+        /// The head's greedy draft is the target's greedy token, penalties and all (`draft`), and the run it is in.
+        greedy_head: bool = false,
+        run: [2 * model.max_wide]u32 = undefined,
+        run_n: usize = 0,
         prev: u32 = 0,
         /// Rows sampled with a draft behind them, and those whose token was the draft (`step`).
         verified: usize = 0,
@@ -1192,6 +1210,7 @@ const RH = struct {
             try st.ids.appendSlice(self.gpa, ids);
             st.cur = @intCast(ids.len - 1);
             self.narrow_forwards += 1;
+            self.narrow_rows += ids.len;
             now += 11.3 * row_ratio[ids.len - 1];
         }
         /// The chunk family's wide round: the last `out` rows' logits, the state after every row in slot 0 and the
@@ -1240,6 +1259,18 @@ const RH = struct {
             self.passes += 1;
             const before = if (ahead == 0) st.ids.items[st.ids.items.len - 1] else self.prev;
             self.prev = token;
+            if (self.greedy_head) {
+                // The target's own greedy token behind the slot's tokens and the run so far.
+                if (ahead == 0) self.run_n = 0;
+                self.run[self.run_n] = token;
+                self.run_n += 1;
+                var ctx: [last_n + 2 * model.max_wide]u32 = undefined;
+                const held = st.ids.items[st.ids.items.len - @min(st.ids.items.len, last_n) ..];
+                @memcpy(ctx[0..held.len], held);
+                @memcpy(ctx[held.len..][0..self.run_n], self.run[0..self.run_n]);
+                const all = ctx[0 .. held.len + self.run_n];
+                return target(before, token, window(all))[0].id;
+            }
             return head(before, token, ahead)[0].id;
         }
     };
@@ -1292,7 +1323,7 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: bool = false };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: model.RowsAdapt = .off };
 
     fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
         var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt };
@@ -1365,7 +1396,7 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
         // Set rows as the most a forward takes (OPENMX_ROWS_ADAPT).
-        .{ .name = "rows 5 adapt T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .forced = 5, .rows_adapt = true },
+        .{ .name = "rows 5 adapt T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .forced = 5, .rows_adapt = .always },
     };
     const trials = 400_000;
     var failed = false;
@@ -1451,7 +1482,7 @@ test "adapted rows give the same greedy tokens with fewer rows where the drafts 
     var ms_a_token: [2]f64 = undefined;
     var tokens: [2][600]u32 = undefined;
     for ([_]bool{ false, true }, 0..) |adapt, k| {
-        var fm = RH.Fake{ .slots = model.slots, .forced = 5, .rows_adapt = adapt, .copy_drafts = false };
+        var fm = RH.Fake{ .slots = model.slots, .forced = 5, .rows_adapt = if (adapt) .always else .off, .copy_drafts = false };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
         try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
@@ -1484,6 +1515,69 @@ test "adapted rows take all set rows while the drafts come, and two or one while
     try std.testing.expect(slot.fastest(&slot.comes, slot.draftMs(), 5).n <= 2);
     slot.comes = @splat(0.05);
     try std.testing.expectEqual(@as(usize, 1), slot.fastest(&slot.comes, slot.draftMs(), 5).n);
+}
+
+test "greedy adapted rows leave drawn drafts as the set rows run them" {
+    // OPENMX_ROWS_ADAPT=greedy at temperature 1: the same plan as without it, so the same tokens from the same draws.
+    var tokens: [2][600]u32 = undefined;
+    var forwards: [2]usize = undefined;
+    for ([_]model.RowsAdapt{ .off, .greedy }, 0..) |mode, k| {
+        var fm = RH.Fake{ .slots = model.slots, .forced = 5, .rows_adapt = mode, .chain = 0.65 };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        var s = sample.Sampler{ .temperature = 1.0, .top_k = 0, .top_p = 1, .rng = .init(9) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
+        var last: ?u32 = null;
+        for (&tokens[k]) |*t| {
+            t.* = try RH.step(&slot, &fm, &s, last);
+            last = t.*;
+        }
+        forwards[k] = fm.narrow_forwards;
+    }
+    try std.testing.expectEqualSlices(u32, &tokens[0], &tokens[1]);
+    try std.testing.expectEqual(forwards[0], forwards[1]);
+}
+
+test "adapted rows keep the set rows where the text repeats" {
+    // The copy toy with copy rows: on a stream that mostly repeats, the rows a forward takes stay as without adapting.
+    // At temperature 0 adapting always; above it in the `greedy` mode, which leaves drawn drafts alone.
+    for ([_]f32{ 0, 1.0 }, [_]model.RowsAdapt{ .always, .greedy }) |temperature, on| {
+        var per_forward: [2]f64 = undefined;
+        for ([_]model.RowsAdapt{ .off, on }, &per_forward) |mode, *rows| {
+            var fm = RH.Fake{ .slots = model.slots, .toy = .copy, .copy_rows = true, .forced = 5, .rows_adapt = mode };
+            var sl = WT.slot();
+            var s = sample.Sampler{ .temperature = temperature, .top_k = 0, .top_p = 1, .rng = .init(11) };
+            try WT.start(&sl, &fm);
+            var last: ?u32 = null;
+            for (0..600) |_| last = try RH.step(&sl, &fm, &s, last);
+            rows.* = @as(f64, @floatFromInt(fm.narrow_rows)) / @as(f64, @floatFromInt(fm.narrow_forwards));
+            std.debug.print("copy toy T{d:.1}, adapt {s}: forwards {d}, {d:.2} rows each\n", .{ temperature, @tagName(mode), fm.narrow_forwards, rows.* });
+        }
+        try std.testing.expect(per_forward[1] >= 0.9 * per_forward[0]);
+    }
+}
+
+test "adapted rows climb back once the drafts come again" {
+    // The head misses for a while (the toy's head), then gives the target's greedy tokens (`greedy_head`): the plan
+    // must go back to the set rows.
+    var fm = RH.Fake{ .slots = model.slots, .forced = 5, .rows_adapt = .always, .copy_drafts = false };
+    var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    var s = sample.Sampler{ .temperature = 0, .top_k = 0, .top_p = 1, .rng = .init(5) };
+    try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+    fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+    fm.begin(&slot);
+    var last: ?u32 = null;
+    for (0..600) |_| last = try RH.step(&slot, &fm, &s, last);
+    const low = @as(f64, @floatFromInt(fm.narrow_rows)) / @as(f64, @floatFromInt(fm.narrow_forwards));
+    fm.greedy_head = true;
+    const rows0 = fm.narrow_rows;
+    const forwards0 = fm.narrow_forwards;
+    for (0..200) |_| last = try RH.step(&slot, &fm, &s, last);
+    const high = @as(f64, @floatFromInt(fm.narrow_rows - rows0)) / @as(f64, @floatFromInt(fm.narrow_forwards - forwards0));
+    std.debug.print("adapt: {d:.2} rows a forward while the head misses, {d:.2} over the first 200 tokens once its drafts come again\n", .{ low, high });
+    try std.testing.expect(low < 3);
+    try std.testing.expect(high > 3);
 }
 
 test "copied drafts past the draft rows give the same greedy tokens in fewer forwards" {
