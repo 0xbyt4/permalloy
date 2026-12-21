@@ -2843,7 +2843,7 @@ pub const Model = struct {
         if (which.chunked()) st.stands(0) else st.logged(ctl, @intCast(ids.len));
     }
 
-    /// OPENMX_AB: a decode forward plain and under each variant, in an order that turns, each from the same state. It
+    /// OPENMX_AB: a decode forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
     fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, n: usize) !void {
         const t = &md.trial.?;
@@ -2871,9 +2871,15 @@ pub const Model = struct {
         const base = t.samples.items.len;
         var gpu: f64 = 0;
         var wall: f64 = 0;
-        // The plain forward first, for its logits, then all of them for their times.
+        // The plain forward first, for its logits, then all of them for their times. In an order drawn anew: a forward's
+        // time depends on the one before it, by up to 0.3 ms.
+        const order = try md.gpa.alloc(usize, total);
+        defer md.gpa.free(order);
+        for (order, 0..) |*o, i| o.* = i;
+        var prng = std.Random.DefaultPrng.init(t.turn);
+        prng.random().shuffle(usize, order);
         for (0..total + 1) |i| {
-            const v = if (i == 0) 0 else (i + t.turn) % total;
+            const v = if (i == 0) 0 else order[i - 1];
             if (v != 0) {
                 Trial.active = t.variants[v - 1];
                 std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
