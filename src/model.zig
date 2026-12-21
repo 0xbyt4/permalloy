@@ -980,6 +980,9 @@ pub const Model = struct {
     /// OPENMX_COPY_MAX (bench): with no set rows, the most rows of a forward whose drafts are copied from the text
     /// (0: `draft_rows`, as the head's drafts). A copied draft needs no pass of the head, and every draft is verified.
     copy_max: usize = 0,
+    /// OPENMX_COPY_RESUME (bench): the copy goes on from its source past a token the text changed, put in or left
+    /// out (`state.Slot.resumeCopy`).
+    copy_resume: bool = false,
     draft_log: bool = false,
     /// Bench evidence dumps, to stderr. OPENMX_TWIN: before each 2-row decode forward, the same token and draft run as
     /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
@@ -1081,6 +1084,7 @@ pub const Model = struct {
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
         if (knob("OPENMX_COPY_MAX")) |v| md.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        md.copy_resume = knob("OPENMX_COPY_RESUME") != null;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
