@@ -315,6 +315,8 @@ pub const gdn_block = 64;
 pub const max_chunk_rows = 8192;
 /// Shortest chunk worth running, and the step the length is rounded down by.
 const min_chunk_rows = 512;
+/// The places of a text OPENMX_LAYERDUMP covers, from its first.
+const dump_rows = 128;
 /// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
 const nax_small_chunk_rows = 768;
@@ -712,6 +714,11 @@ pub const Hparams = struct {
 
     fn int(f: *const gguf.File, key: []const u8) !usize {
         return std.math.cast(usize, f.getInt(key) orelse return error.MissingMetadata) orelse error.BadMetadata;
+    }
+
+    /// Floats a row of a layer takes in OPENMX_LAYERDUMP's record.
+    fn layerDump(self: Hparams) usize {
+        return (2 + self.hc) * self.dim + 2 * self.picks;
     }
 
     fn isAttention(self: Hparams, layer: usize) bool {
@@ -1449,6 +1456,14 @@ pub const Model = struct {
     /// OPENMX_STREAMDUMP=<fd> (bench; turns the MTP head off): the trunk's streams of every prompt chunk, written to that
     /// open file descriptor (`dumpStreams`), for training a head offline. -1: off.
     stream_dump: c_int = -1,
+    /// OPENMX_LAYERDUMP (bench): the file descriptor `dumpLayers` writes to (-1: none), and what `keep_rows` fills.
+    layer_dump: c_int = -1,
+    layer_rows: ?Buf = null,
+    /// OPENMX_NUDGE (bench, breaks the output): `<layer>:<parts per million>`, by which that layer's attention or GDN
+    /// output is larger in every forward: how far the model carries a small difference.
+    nudge: ?struct { layer: usize, ppm: usize } = null,
+    /// OPENMX_ROUND_HN (bench, breaks the output): the row family's normed streams rounded to halfs, as a chunk's are.
+    round_hn: bool = false,
     /// The head's readout input and candidates of each draft of the forward being built (`dumpDraft`).
     dump_x: []f32 = &.{},
     dump_c: [slots - 1][sample_cands]Cand = undefined,
@@ -1566,6 +1581,13 @@ pub const Model = struct {
         md.cand_log = knob("OPENMX_CANDLOG") != null;
         if (knob("OPENMX_HEADDUMP")) |v| md.head_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("OPENMX_LAYERDUMP")) |v| md.layer_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("OPENMX_NUDGE")) |v| {
+            var it = std.mem.splitScalar(u8, std.mem.span(v), ':');
+            const layer = std.fmt.parseInt(usize, it.first(), 10) catch return error.BadSetting;
+            md.nudge = .{ .layer = layer, .ppm = std.fmt.parseInt(usize, it.next() orelse "", 10) catch return error.BadSetting };
+        }
+        md.round_hn = knob("OPENMX_ROUND_HN") != null;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
         md.least = tuning.least;
@@ -1611,6 +1633,7 @@ pub const Model = struct {
         if (tuning.repack) |spec| try md.repackWeights(spec);
         loadPhase("repack", &phase);
         const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
+        if (md.layer_dump >= 0) md.layer_rows = try md.dev.buffer(md.hp.layers * dump_rows * md.hp.layerDump() * 4);
         try md.loadParams();
         if (patch) |p| try md.patchParams(p);
         loadPhase("params", &phase);
@@ -2057,6 +2080,14 @@ pub const Model = struct {
         prefix: []const u8 = "",
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
+        /// OPENMX_NUDGE: the parts per million the next `streams` adds to the output it adds.
+        nudge: usize = 0,
+
+        /// OPENMX_LAYERDUMP: a layer's values, `n` floats a row of `from`, to float `at` of the layer's part of a row.
+        fn keepRows(b: *Builder, layer: usize, from: Buf, n: usize, at: usize) !void {
+            const to = b.md.layer_rows orelse return;
+            try b.kernel("keep_rows", &.{ mac("XS", n), mac("STRIDE", b.md.hp.layerDump()), mac("AT", layer * dump_rows * b.md.hp.layerDump() + at), mac("ROWS", dump_rows) }, .{ (n + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, from), fx(1, to) });
+        }
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
@@ -2324,11 +2355,13 @@ pub const Model = struct {
                 nb += 2;
             }
             const threads: usize = if (b.m > max_rows) 128 else @min(wide, hp.dim / 4);
-            try b.kernel("hc", &.{
+            const macros = [_]Macro{
                 mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
                 mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
-                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks),
-            }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
+                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks), mac("NUDGE", b.nudge), mac("ROUND", @intFromBool(b.md.round_hn)),
+            };
+            // The last two are for tests of the model's sensitivity: without them the kernel is built as ever.
+            try b.kernel("hc", macros[0 .. macros.len - @as(usize, if (b.nudge != 0 or b.md.round_hn) 0 else 2)], .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
         fn gdn(b: *Builder, index: usize) !void {
@@ -3063,8 +3096,17 @@ pub const Model = struct {
             }
             try b.hcRead("hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", pending);
             if (hp.isAttention(layer)) try b.attention(layer / hp.interval, false) else try b.gdn(layer - layer / hp.interval);
+            if (md.nudge) |g| if (g.layer == layer) {
+                b.nudge = g.ppm;
+            };
+            // The attention's or GDN's output, the streams with it, the MoE block's input and its picks.
+            try b.keepRows(layer, s.y, hp.dim, 0);
             try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", true);
+            b.nudge = 0;
+            try b.keepRows(layer, s.h, hp.hc * hp.dim, hp.dim);
+            try b.keepRows(layer, s.x, hp.dim, (1 + hp.hc) * hp.dim);
             try b.moe();
+            try b.keepRows(layer, s.pick, 2 * hp.picks, (2 + hp.hc) * hp.dim);
         }
         b.prefix = "";
         if (which == .wide) {
@@ -3209,6 +3251,7 @@ pub const Model = struct {
         const dumped = bench and md.stream_dump >= 0 and which.chunked() and out == 0;
         try md.run(which, st, pos, ids.len, logits or dumped, out);
         if (dumped) try md.dumpStreams(pos, ids);
+        if (md.layer_rows != null and pos + ids.len <= dump_rows) md.dumpLayers(pos, ids);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
@@ -3234,6 +3277,17 @@ pub const Model = struct {
             }
             os.writeAll(fd, std.mem.sliceAsBytes(h[0 .. n * out.k]));
         }
+    }
+
+    /// OPENMX_LAYERDUMP (bench): a record of the forward just run over `ids` at place `pos`, within a text's first
+    /// `dump_rows` places: u32 magic ("LDP1"), u32 n, u32 pos, u32 layers, u32 floats a row, u32 ids[n], then per layer
+    /// and row: the attention's or GDN's output [dim], the streams with it [hc * dim], the MoE block's input [dim], its
+    /// picks [picks] of (u32 expert, f32 weight).
+    fn dumpLayers(md: *Model, pos: usize, ids: []const u32) void {
+        const width = md.hp.layerDump();
+        os.writeAll(md.layer_dump, std.mem.asBytes(&[5]u32{ 0x3150444c, @intCast(ids.len), @intCast(pos), @intCast(md.hp.layers), @intCast(width) }));
+        os.writeAll(md.layer_dump, std.mem.sliceAsBytes(ids));
+        for (0..md.hp.layers) |layer| os.writeAll(md.layer_dump, std.mem.sliceAsBytes(md.layer_rows.?.as(f32)[layer * dump_rows * width ..][0 .. ids.len * width]));
     }
 
     /// OPENMX_STREAMDUMP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("SDP1"), u32 n,

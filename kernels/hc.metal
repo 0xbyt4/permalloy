@@ -4,8 +4,16 @@
 // Vectorized in float4/half4, keeping each thread's updated stream elements in registers so `h` is never read twice.
 // MOE (the row family's MoE block, PICKS experts a row): y is summed here as kernels/moe_sum.metal does, from the
 // expert outputs at `y`, the shared expert's and its gate.
-// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS.
+// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS. For tests of the model's
+// sensitivity only: NUDGE (y larger by so many parts per million), ROUND (hn rounded to halfs, whatever its type).
 #include "model.h"
+
+#ifndef NUDGE
+#define NUDGE 0
+#endif
+#ifndef ROUND
+#define ROUND 0
+#endif
 
 #if HALF
 typedef half4 HN4;
@@ -52,7 +60,11 @@ kernel void hc(device float *h [[buffer(0)]],
         v += yi * inj;
         hs[i] = v;
 #elif ADD
+#if NUDGE
+        v += ym[i] * (1 + NUDGE * 1e-6f) * inj;
+#else
         v += ym[i] * inj;
+#endif
         hs[i] = v;
 #endif
 #if NORM
@@ -73,7 +85,11 @@ kernel void hc(device float *h [[buffer(0)]],
     for (uint k = 0; k < PER_THREAD; k++) {
         const uint i = k * THREADS + tid;
         if (i >= VECS) break;
+#if ROUND
+        hns[i] = HN4(half4(reg[k] * (scale * ws[i])));
+#else
         hns[i] = HN4(reg[k] * (scale * ws[i]));
+#endif
     }
 #endif
 }
