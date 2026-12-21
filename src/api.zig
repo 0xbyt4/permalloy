@@ -240,7 +240,7 @@ pub const Server = struct {
         const stream = boolean(field(root, "stream")) orelse false;
         const include_usage = boolean(field(field(root, "stream_options") orelse .null, "include_usage")) orelse false;
         const effort = effortOf(root);
-        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| @intFromFloat(@max(0, n)) else std.math.maxInt(usize);
+        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| whole(n, std.math.maxInt(usize)) else std.math.maxInt(usize);
         const top_logprobs: ?usize = if (boolean(field(root, "logprobs")) orelse false)
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
@@ -287,9 +287,9 @@ pub const Server = struct {
 
         var run = try self.start(ids.items, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
-            .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
+            .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
-            .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
+            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
         while (run.made < limit) {
@@ -343,7 +343,7 @@ pub const Server = struct {
         };
         const stream = boolean(field(root, "stream")) orelse false;
         const n_predict = number(field(root, "n_predict")) orelse -1;
-        const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else @intFromFloat(n_predict);
+        const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else whole(n_predict, std.math.maxInt(usize));
 
         // The sampler chain. Without `samplers`, llama-server's default one less what Mote has not.
         var order: std.ArrayList(sample.Stage) = .empty;
@@ -381,7 +381,7 @@ pub const Server = struct {
         }
         const last_n = number(field(root, "repeat_last_n")) orelse 64;
         const penalty = Penalty{
-            .last_n = if (!penalties) 0 else if (last_n < 0) self.md.ctx else @intFromFloat(last_n),
+            .last_n = if (!penalties) 0 else if (last_n < 0) self.md.ctx else whole(last_n, self.md.ctx),
             .repeat = @floatCast(number(field(root, "repeat_penalty")) orelse 1),
             .frequency = @floatCast(number(field(root, "frequency_penalty")) orelse 0),
             .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
@@ -392,7 +392,7 @@ pub const Server = struct {
         var dry = sample.Dry{
             .multiplier = @floatCast(number(field(root, "dry_multiplier")) orelse 0),
             .base = @floatCast(number(field(root, "dry_base")) orelse 1.75),
-            .allowed = @intFromFloat(@max(1, number(field(root, "dry_allowed_length")) orelse 2)),
+            .allowed = @max(1, whole(number(field(root, "dry_allowed_length")) orelse 2, self.md.ctx)),
         };
         inline for (.{ "dry_open", "dry_close" }, .{ &dry.open, &dry.close }) |name, to| if (field(root, name)) |v| {
             if (v != .integer or v.integer < 0 or v.integer >= vocab) return fail(conn, a, 400, null, "`" ++ name ++ "` must be a token id");
@@ -427,11 +427,11 @@ pub const Server = struct {
         if (stream) conn.sseStart();
         var run = try self.start(prompt, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
-            .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
+            .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
             .order = order.items,
-            .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
+            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
         run.whole = true;
         run.bias = bias.items;
@@ -937,6 +937,14 @@ fn boolean(v: ?Value) ?bool {
     return if (x == .bool) x.bool else null;
 }
 
+/// A request's count as a whole number from 0 to `most`: a negative count is 0, a larger one `most`, a fraction
+/// its whole part. A JSON number may be any double (1e300), and converting one out of range is illegal behaviour.
+fn whole(x: f64, most: usize) usize {
+    if (!(x > 0)) return 0;
+    if (x >= @as(f64, @floatFromInt(most))) return most;
+    return @intFromFloat(x);
+}
+
 pub fn number(v: ?Value) ?f64 {
     return switch (v orelse return null) {
         .integer => |i| @floatFromInt(i),
@@ -1232,4 +1240,24 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
     try std.testing.expectEqual(@as(f32, -2), lp[3]);
     // No penalty and no bias: nothing to do.
     try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
+}
+
+test "a request's counts come out whole and in range, however large or negative the JSON number" {
+    const most = std.math.maxInt(usize);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try std.json.parseFromSliceLeaky(Value, arena.allocator(), "{\"max_tokens\":1e300,\"seed\":-1e300,\"top_k\":-5}", .{});
+    try std.testing.expectEqual(@as(usize, most), whole(number(field(root, "max_tokens")).?, most));
+    try std.testing.expectEqual(@as(usize, most), whole(@abs(number(field(root, "seed")).?), most));
+    try std.testing.expectEqual(@as(usize, 0), whole(number(field(root, "top_k")).?, most));
+    try std.testing.expectEqual(@as(usize, 4096), whole(1e300, 4096));
+    try std.testing.expectEqual(@as(usize, 0), whole(-1e300, 4096));
+    try std.testing.expectEqual(@as(usize, 0), whole(-1, 4096));
+    try std.testing.expectEqual(@as(usize, 0), whole(0.5, 4096));
+    try std.testing.expectEqual(@as(usize, 3), whole(3.7, 4096));
+    try std.testing.expectEqual(@as(usize, 4095), whole(4095, 4096));
+    try std.testing.expectEqual(@as(usize, 4096), whole(4096, 4096));
+    // The largest double under 2^64 still converts; 2^64 itself is `most`.
+    try std.testing.expectEqual(@as(usize, most - 2047), whole(18446744073709549568.0, most));
+    try std.testing.expectEqual(@as(usize, most), whole(18446744073709551616.0, most));
 }
