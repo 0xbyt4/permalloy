@@ -91,6 +91,10 @@ test)
         # shellcheck disable=SC2086
         "$ZIG" test "$f" $FW -O ReleaseSafe
     done
+    # The same tests built as the product build: its runner is the binary's root, so `model.bench` is false.
+    echo "== src/product_tests.zig (product build)"
+    # shellcheck disable=SC2086
+    "$ZIG" test src/product_tests.zig --test-runner tests/product_runner.zig $FW -O ReleaseSafe
     ;;
 kernels)
     # shellcheck disable=SC2086
