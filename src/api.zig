@@ -311,7 +311,9 @@ pub const Server = struct {
         run.log();
 
         const usage = try usageOf(a, ids.items.len, &run);
-        try reply.end(&parser, finish, usage, include_usage);
+        var timings: std.ArrayList(u8) = .empty;
+        try timingsOf(a, &timings, &run, os.msSince(run.clock));
+        try reply.end(&parser, finish, usage, timings.items, include_usage);
         if (!stream) conn.respond(200, "application/json", reply.buf.items);
     }
 
@@ -469,18 +471,11 @@ pub const Server = struct {
         buf.clearRetainingCapacity();
         try buf.appendSlice(a, "{\"tokens\":[");
         for (made.items, 0..) |t, i| try buf.print(a, "{s}{d}", .{ if (i > 0) "," else "", t });
-        const predicted = run.made + @intFromBool(run.stop_token != null);
-        const predicted_ms = os.msSince(run.clock);
-        try buf.print(a, "],\"content\":\"\",\"stop\":true,\"stop_type\":\"{s}\",\"tokens_evaluated\":{d},\"timings\":{{\"cache_n\":{d},\"prompt_n\":{d},\"prompt_ms\":{d:.3},\"prompt_per_second\":{d:.3},\"predicted_n\":{d},\"predicted_ms\":{d:.3},\"predicted_per_second\":{d:.3}", .{
-            if (run.stop_token != null) "eos" else "limit", prompt.len,                run.cached,
-            run.prompt - run.cached,                       run.prompt_ms,               run.prefill_rate,
-            predicted,                                     predicted_ms,                @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
+        try buf.print(a, "],\"content\":\"\",\"stop\":true,\"stop_type\":\"{s}\",\"tokens_evaluated\":{d},", .{
+            if (run.stop_token != null) "eos" else "limit", prompt.len,
         });
-        // draft_n: draft rows this reply verified (a token was sampled at a row with a draft behind it);
-        // draft_n_accepted: those whose token was the draft, a stop token included. Rows drafted but never reached
-        // (after a rejection, or when the reply ended) count in neither.
-        if (run.verified > 0) try buf.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
-        try buf.appendSlice(a, "}}");
+        try timingsOf(a, &buf, &run, os.msSince(run.clock));
+        try buf.append(a, '}');
         if (stream) conn.event(buf.items) else conn.respond(200, "application/json", buf.items);
     }
 
@@ -810,6 +805,22 @@ fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run) ![]u8 {
     return out.items;
 }
 
+/// llama-server's `"timings":{...}` member of a reply, `predicted_ms` after its prompt had run: the same on
+/// `/completion` and `/v1/chat/completions`. `predicted_n` counts the stop token that ended the reply, if one did.
+/// draft_n: draft rows this reply verified (a token was sampled at a row with a draft behind it);
+/// draft_n_accepted: those whose token was the draft, a stop token included. Rows drafted but never reached
+/// (after a rejection, or when the reply ended) count in neither.
+fn timingsOf(a: std.mem.Allocator, out: *std.ArrayList(u8), run: *const Run, predicted_ms: f64) !void {
+    const predicted = run.made + @intFromBool(run.stop_token != null);
+    try out.print(a, "\"timings\":{{\"cache_n\":{d},\"prompt_n\":{d},\"prompt_ms\":{d:.3},\"prompt_per_second\":{d:.3},\"predicted_n\":{d},\"predicted_ms\":{d:.3},\"predicted_per_second\":{d:.3}", .{
+        run.cached,    run.prompt - run.cached, run.prompt_ms,
+        run.prefill_rate, predicted,            predicted_ms,
+        @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
+    });
+    if (run.verified > 0) try out.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
+    try out.append(a, '}');
+}
+
 /// A JSON value that asks for something: not absent, not an empty string or list.
 fn nonEmpty(v: ?Value) bool {
     return switch (v orelse return false) {
@@ -837,11 +848,18 @@ const Reply = struct {
 
     /// A chunk whose delta object holds `delta`, with the pending logprobs. `finish`: the choice's last.
     fn chunk(r: *Reply, delta: []const u8, finish: ?[]const u8) !void {
+        return r.chunkWith(delta, finish, null);
+    }
+
+    /// `chunk`, with `extra` (`"name":value` members) after the choices: the last chunk's `timings`.
+    fn chunkWith(r: *Reply, delta: []const u8, finish: ?[]const u8, extra: ?[]const u8) !void {
         r.buf.clearRetainingCapacity();
         try r.buf.print(r.a, "{{{s},\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{{s}}}", .{ r.head, delta });
         if (r.logprobs.items.len > 0) try r.buf.print(r.a, ",\"logprobs\":{{\"content\":[{s}]}}", .{r.logprobs.items});
         r.logprobs.clearRetainingCapacity();
-        if (finish) |f| try r.buf.print(r.a, ",\"finish_reason\":\"{s}\"}}]}}", .{f}) else try r.buf.appendSlice(r.a, ",\"finish_reason\":null}]}");
+        if (finish) |f| try r.buf.print(r.a, ",\"finish_reason\":\"{s}\"}}]", .{f}) else try r.buf.appendSlice(r.a, ",\"finish_reason\":null}]");
+        if (extra) |e| try r.buf.print(r.a, ",{s}", .{e});
+        try r.buf.append(r.a, '}');
         r.conn.?.event(r.buf.items);
     }
 
@@ -882,10 +900,10 @@ const Reply = struct {
     }
 
     /// The reply's end: the last chunks of a stream, or the whole body into `buf`.
-    fn end(r: *Reply, p: *const chat.Parser, finish: []const u8, usage: []const u8, include_usage: bool) !void {
+    fn end(r: *Reply, p: *const chat.Parser, finish: []const u8, usage: []const u8, timings: []const u8, include_usage: bool) !void {
         if (r.conn) |conn| {
             try r.send(p);
-            try r.chunk("", finish);
+            try r.chunkWith("", finish, timings);
             if (include_usage) {
                 r.buf.clearRetainingCapacity();
                 try r.buf.print(r.a, "{{{s},\"object\":\"chat.completion.chunk\",\"choices\":[],{s}}}", .{ r.head, usage });
@@ -911,7 +929,7 @@ const Reply = struct {
         }
         try out.append(r.a, '}');
         if (r.logprobs.items.len > 0) try out.print(r.a, ",\"logprobs\":{{\"content\":[{s}]}}", .{r.logprobs.items});
-        try out.print(r.a, ",\"finish_reason\":\"{s}\"}}],{s}}}", .{ finish, usage });
+        try out.print(r.a, ",\"finish_reason\":\"{s}\"}}],{s},{s}}}", .{ finish, usage, timings });
     }
 };
 
@@ -1303,4 +1321,67 @@ test "chat usage carries the draft counters only when the reply verified a draft
     try std.testing.expectEqual(@as(f64, 2), number(field(d, "draft_repeat_n")).?);
     try std.testing.expectEqual(@as(f64, 1), number(field(d, "draft_repeat_n_accepted")).?);
     try std.testing.expectEqual(@as(f64, 7), number(field(d, "completion_tokens")).?);
+}
+
+test "the timings member: /completion's fields, a stop token counted, drafts only when verified" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var run: Run = undefined;
+    run.made = 9;
+    run.stop_token = 7;
+    run.prompt = 120;
+    run.cached = 20;
+    run.prompt_ms = 50;
+    run.prefill_rate = 2000;
+    run.verified = 0;
+    run.accepted = 0;
+    run.repeats = 0;
+    run.repeats_came = 0;
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '{');
+    try timingsOf(a, &out, &run, 100);
+    try out.append(a, '}');
+    const t = field(try std.json.parseFromSliceLeaky(Value, a, out.items, .{}), "timings").?;
+    try std.testing.expectEqual(@as(f64, 20), number(field(t, "cache_n")).?);
+    try std.testing.expectEqual(@as(f64, 100), number(field(t, "prompt_n")).?);
+    try std.testing.expectEqual(@as(f64, 10), number(field(t, "predicted_n")).?);
+    try std.testing.expectEqual(@as(f64, 100), number(field(t, "predicted_ms")).?);
+    try std.testing.expectEqual(@as(f64, 100), number(field(t, "predicted_per_second")).?);
+    try std.testing.expectEqual(@as(f64, 2000), number(field(t, "prompt_per_second")).?);
+    try std.testing.expect(field(t, "draft_n") == null);
+    run.stop_token = null;
+    run.verified = 6;
+    run.accepted = 5;
+    out.clearRetainingCapacity();
+    try out.append(a, '{');
+    try timingsOf(a, &out, &run, 90);
+    try out.append(a, '}');
+    const d = field(try std.json.parseFromSliceLeaky(Value, a, out.items, .{}), "timings").?;
+    try std.testing.expectEqual(@as(f64, 9), number(field(d, "predicted_n")).?);
+    try std.testing.expectEqual(@as(f64, 6), number(field(d, "draft_n")).?);
+    try std.testing.expectEqual(@as(f64, 5), number(field(d, "draft_n_accepted")).?);
+}
+
+test "a stream's last chunk carries the timings after its choices, and every chunk stays one JSON object" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var conn = http.Conn{ .fd = fds[0] };
+    var reply = Reply{ .a = a, .conn = &conn, .head = "\"id\":\"chatcmpl-1\",\"created\":1,\"model\":\"m\"", .call_id = 1 };
+    try reply.chunk("\"content\":\"hi\"", null);
+    try reply.chunkWith("", "stop", "\"timings\":{\"predicted_n\":3}");
+    var got: [1024]u8 = undefined;
+    const n = std.c.recv(fds[1], &got, got.len, 0);
+    try std.testing.expect(n > 0);
+    var events = std.mem.splitSequence(u8, got[0..@intCast(n)], "\n\n");
+    const first = try std.json.parseFromSliceLeaky(Value, a, events.next().?["data: ".len..], .{});
+    try std.testing.expect(field(first, "timings") == null);
+    const last = try std.json.parseFromSliceLeaky(Value, a, events.next().?["data: ".len..], .{});
+    try std.testing.expectEqualStrings("stop", string(field(field(last, "choices").?.array.items[0], "finish_reason")).?);
+    try std.testing.expectEqual(@as(f64, 3), number(field(field(last, "timings").?, "predicted_n")).?);
 }
