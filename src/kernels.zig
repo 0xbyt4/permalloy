@@ -24,6 +24,16 @@ const GATHER_RPT = 4;
 const GATHER_SIMDGROUPS = 8;
 const GATHER_SIMDGROUPS_SIMD = 2;
 
+/// A bank's weight rows a simdgroup on GPUs with Dynamic Caching. OPENMX_BANK_RPT (bench): the rows of a bank without
+/// a pair (the down bank), where a model-free timing on an M5 Pro found 8 rows 4-9% faster than 4 at 1-8 tokens
+/// (iq3_s, iq3_xxs, iq2_s; 512 by 2048, 8 picks of 256 experts); the pair's stay 4, which timed best.
+fn bankRpt(pair: bool) usize {
+    if (pair) return GATHER_RPT;
+    const v = model.knob("OPENMX_BANK_RPT") orelse return GATHER_RPT;
+    const r = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return GATHER_RPT;
+    return if (r == 1 or r == 2 or r == 4 or r == 8) r else GATHER_RPT;
+}
+
 /// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). `bias` to `bias_add`: the
 /// vision tower's, which only `gemm` knows. `conv`: GatedDeltaNet's conv (`Mat.conv`), which only the matvec does.
 pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_add, conv };
@@ -66,6 +76,9 @@ pub const Mat = struct {
     own_rows: bool = false,
     /// A bank whose expert is read once for all the tokens that picked it (`Kernels.shares`).
     share: bool = false,
+    /// An MoE bank's weight rows a simdgroup owns; 0: the library's choice (`GATHER_RPT`, or OPENMX_BANK_RPT for a
+    /// bank without a pair). The outputs do not depend on it: a row's dot product adds up the same lanes either way.
+    rpt: usize = 0,
     /// Output row j is over the weight's row `list[j]` (buffer 6, u32), `n` the rows listed.
     list: bool = false,
     /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
@@ -183,7 +196,7 @@ pub const Kernels = struct {
         // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
-        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (o.rpt != 0) o.rpt else if (!dyn) 8 else bankRpt(o.pair)) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;

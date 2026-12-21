@@ -363,11 +363,6 @@ pub const File = struct {
         return if (v == .float) v.float else null;
     }
 
-    pub fn getBool(self: *const File, key: []const u8) ?bool {
-        const v = self.kv.get(key) orelse return null;
-        return if (v == .bool) v.bool else null;
-    }
-
     pub fn getArray(self: *const File, key: []const u8) ?Array {
         const v = self.kv.get(key) orelse return null;
         return if (v == .array) v.array else null;

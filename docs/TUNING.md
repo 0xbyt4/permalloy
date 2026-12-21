@@ -35,7 +35,7 @@ The `fast` column gives the value that `--profile fast` sets (`model.speed_profi
 |---|---|---|---|---|
 | `OPENMX_NO_WARM` | unset | When set, the engine does not read the n-gram table into the file cache after the load. Same as `--no-warm`. | no output effect | - |
 | `OPENMX_NO_COPY` | unset | When set, the engine makes no drafts copied from the text. Same as `--no-copy`. | exact | - |
-| `OPENMX_TIMING` | unset | When set, the engine prints where the time of each request goes, by kind of forward and per reply token. It also runs an extra reference pass of the output projection, so it adds work. | no output effect | - |
+| `OPENMX_TIMING` | unset | When set, the engine prints where the time of each request goes, by kind of forward and per reply token. It also runs an extra reference pass of the output projection, so it adds work. Each request also prints its verified drafts and those that came by the phase of the reply: the thought, the text and tool calls (`timing drafts by phase`). | no output effect | - |
 | `OPENMX_PROFILE` | unset | When set, the engine prints the GPU time of each kernel. It runs every dispatch as its own command buffer, so it makes the engine slower. | no output effect | - |
 
 ## Profile settings
@@ -72,13 +72,17 @@ The product build does not read these variables.
 |---|---|---|---|
 | `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
 | `OPENMX_COPY_MAX` | 6 under `exact`, 0 under `fast` | With no set rows (the `exact` profile), the most rows of a decode forward whose drafts are copied from the text, at most the number of slots. The head's drafts keep `--draft-rows`. 0: `--draft-rows`, the behaviour before this setting. The `exact` profile uses 6 in the product build too. Measured on an M5 Pro: replies that copy text came faster and byte for byte the same at temperature 0. | exact |
+| `OPENMX_COPY_RESUME` | unset | When set, a copy goes on from its source for up to 8 tokens after the text stops repeating: past a token the text changed, or one it put in or left out. Copied drafts are verified as before. Not measured on a model yet. | exact |
 | `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. The rates of rows it does not run go back toward their prior, so the count climbs back when the drafts come again. Where the text repeats and copy rows are on, the set rows stay. `greedy`: only for requests whose drafts are not drawn (temperature 0); any other value: always. Measured on an M5 Pro with the bench build and `--profile fast`, before the `greedy` value and the climb back: at temperature 0 prose was faster with it and copy was not slower; at temperature 1.0 copy and mixed were slower. The `fast` profile does not set it. | exact |
 | `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed` or `stepwise`. The product build always uses `fixed`. | exact |
 | `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
+| `OPENMX_MOE_SMALL_TILE` | 0 | The rows of an expert's tile in a short chunk (a prompt part of at most 768 rows with matrix units, else 256) and in a wide round: 8, 16, 32 or 64. Any other value: 0, the default (64 with matrix units, else 8). Tiles of 32 rows or fewer use simdgroup matrices instead of the matrix units. Not measured on a model yet. | not shown to be exact: the sums of a row may add up in another order |
 | `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
+| `OPENMX_ATTN_SPLITS` | 0 | The threadgroups that share the keys of one (KV head, row) in the decode attention, 2 to 64. 0: the count chosen from the GPU's core count (the largest power of two at or below cores / KV heads). | not shown bit-identical: the partial softmaxes add up in another order |
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
 | `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
 | `OPENMX_EARLY` | 32 | The steps of a forward that go to the GPU in a command buffer of their own, first, so the GPU runs them while the CPU encodes the rest. `0`: the whole forward in one command buffer. Drafts of the MTP head always use one. The default was chosen on an M5 Ultra. | no output effect |
+| `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). The load keeps room for them (every dense weight of a block as halfs) before it fits the context, so the default context can be shorter. If the copies still do not fit, the load prints so and the setting stays off. Not measured yet. | exact |
 
 ### Model changes
 
@@ -93,6 +97,7 @@ The product build does not read these variables.
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
+| `OPENMX_BANK_RPT` | 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
 | `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
 | `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
 | `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |
