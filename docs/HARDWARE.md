@@ -29,31 +29,31 @@ Caching, no matrix units).
 
 | Assumption | Source | M1 to M4 | Status |
 |---|---|---|---|
-| Kernels are compiled from source at load with Metal Shading Language 4.0 (`MTLLanguageVersion4_0`, for tensor ops). A macOS whose Metal compiler does not accept 4.0 fails at the first kernel with `KernelCompileFailed`. The minimum macOS version is TO VERIFY. | src/metal.zig:216 | Same rule on every GPU | verified on M5 Pro only |
-| Kernels compile with safe math (`MTLMathModeSafe`). | src/metal.zig:217 | Same | verified on M5 Pro only |
-| Seven kernels include `MetalPerformancePrimitives` and use `mpp::tensor_ops::matmul2d`: attn_tile, dense_tile, gdn_scan, gemm, hc_tile, moe_gather, vis_attn. gemm, gdn_scan, hc_tile and moe_gather run on every GPU in chunk (prompt) forwards; vis_attn runs for every image. The code expects these tensor ops to run on GPUs without matrix units, with a run of 2 elements a lane (`RUN`). | kernels/model.h:29-41, src/kernels.zig:434-438, src/model.zig:1577, src/model.zig:1651, src/vision.zig:267 | Untested: if tensor ops do not compile or run on an older GPU, prompt reading and image input fail there | verified on M5 Pro only |
+| Kernels are compiled from source at load with Metal Shading Language 4.0 (`MTLLanguageVersion4_0`, for tensor ops). A macOS whose Metal compiler does not accept 4.0 fails at the first kernel with `KernelCompileFailed`. The minimum macOS version is TO VERIFY. | src/metal.zig:215 | Same rule on every GPU | verified on M5 Pro only |
+| Kernels compile with safe math (`MTLMathModeSafe`). | src/metal.zig:216 | Same | verified on M5 Pro only |
+| Seven kernels include `MetalPerformancePrimitives` and use `mpp::tensor_ops::matmul2d`: attn_tile, dense_tile, gdn_scan, gemm, hc_tile, moe_gather, vis_attn. gemm, gdn_scan, hc_tile and moe_gather run on every GPU in chunk (prompt) forwards; vis_attn runs for every image. The code expects these tensor ops to run on GPUs without matrix units, with a run of 2 elements a lane (`RUN`). | kernels/model.h:29-41, src/kernels.zig:316-320, src/model.zig:1558, src/model.zig:1630, src/vision.zig:267 | Untested: if tensor ops do not compile or run on an older GPU, prompt reading and image input fail there | verified on M5 Pro only |
 | Buffers are kept resident with `MTLResidencySet` when the class exists; a thread renews the request every second. Without the class the engine runs without it. | src/metal.zig:88-123 | Same | verified on M5 Pro only |
-| The GPU core count comes from the IOKit registry (`AGXAccelerator`, `gpu-core-count`). If the registry does not say, the count is 0. The decode attention then uses the minimum of 2 splits a KV head. | src/metal.zig:143-153, src/model.zig:1716-1717 | Fewer cores give fewer splits (clamped to 2..64) | verified on M5 Pro only |
-| Weights are memory-mapped and wrapped as no-copy Metal buffers. Windows are cut to `maxBufferLength`, rounded down to the page size, which is read at run time. | src/gguf.zig:169, src/gguf.zig:286, src/model.zig:1097-1098, src/metal.zig:193-197 | Same | verified on M5 Pro only |
+| The GPU core count comes from the IOKit registry (`AGXAccelerator`, `gpu-core-count`). If the registry does not say, the count is 0. The decode attention then uses the minimum of 2 splits a KV head. | src/metal.zig:143-153, src/model.zig:1695-1696 | Fewer cores give fewer splits (clamped to 2..64) | verified on M5 Pro only |
+| Weights are memory-mapped and wrapped as no-copy Metal buffers. Windows are cut to `maxBufferLength`, rounded down to the page size, which is read at run time. | src/gguf.zig:169, src/gguf.zig:286, src/model.zig:1122-1123, src/metal.zig:192-196 | Same | verified on M5 Pro only |
 | The SIMD width is 32. | src/kernels.zig:16 | Same on all Apple GPUs (assumption of the code) | verified on M5 Pro only |
-| The CPU thread pool starts up to 15 workers (CPU count, at most 16, less the caller). | src/os.zig:177-182 | Fewer cores give fewer workers | verified on M5 Pro only |
+| The CPU thread pool starts up to 15 workers (CPU count, at most 16, less the caller). | src/os.zig:157-161 | Fewer cores give fewer workers | verified on M5 Pro only |
 
 ### Kernel choice by GPU generation
 
 | Assumption | Source | M1/M2 (gen < 15) | M3/M4 (gen 15-16) | Status |
 |---|---|---|---|---|
-| Plain matvecs: without Dynamic Caching, K-quant weights use the coalesced 16-lanes-a-block kernel and wide batches split rows across the grid, because of L1 thrash and register spills (code comment). | src/kernels.zig:169-175 | Coalesced and split paths | Same paths as M5, except the matrix-unit rules below | verified on M5 Pro only |
-| Activation rows of the column-major matvec walk: 1 with matrix units, else 2. | src/kernels.zig:184 | 2 | 2 | verified on M5 Pro only |
-| Split of K across simdgroups for low-N, high-K matvecs and 1 weight row a simdgroup: matrix units only. | src/kernels.zig:186-197 | Off | Off | verified on M5 Pro only |
-| MoE matvec that reads an expert once for all tokens that picked it (`matvec_share`): Dynamic Caching only. The engine does not use it; only the kernel tests run it. | src/kernels.zig:160-163 | Off | Off in the engine | verified on M5 Pro only |
-| Hyper-connection read packs wide K-quant units: Dynamic Caching only. | src/kernels.zig:314-317 | Off (UNIT32 slices) | On | verified on M5 Pro only |
-| Dequantize threadgroup size: 1024 threads on M3/M4 for non-coalesced types, else 256. | src/kernels.zig:517 | 256 | 1024 or 256 | verified on M5 Pro only |
-| The conv step runs inside the matvec for small forwards: Dynamic Caching only. | src/model.zig:1632 | Off | On | verified on M5 Pro only |
-| Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig:1711 | attn_walk | attn_walk | verified on M5 Pro only |
-| MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig:2058, src/kernels.zig:46-50 | 32, 8 in short chunks | 32, 8 in short chunks | verified on M5 Pro only |
-| Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig:100-101, src/model.zig:2154 | 256 | 256 | verified on M5 Pro only |
-| Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:48-49, src/model.zig:1316 | Off | Off | verified on M5 Pro only |
-| Wide copy rounds (`OPENMX_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1056-1059 | Off | Off | verified on M5 Pro only |
+| Plain matvecs: without Dynamic Caching, K-quant weights use the coalesced 16-lanes-a-block kernel and wide batches split rows across the grid, because of L1 thrash and register spills (code comment). | src/kernels.zig:158-163 | Coalesced and split paths | Same paths as M5, except the matrix-unit rules below | verified on M5 Pro only |
+| Activation rows of the column-major matvec walk: 1 with matrix units, else 2. | src/kernels.zig:172 | 2 | 2 | verified on M5 Pro only |
+| Split of K across simdgroups for low-N, high-K matvecs and 1 weight row a simdgroup: matrix units only. | src/kernels.zig:174-185 | Off | Off | verified on M5 Pro only |
+| MoE matvec that reads an expert once for all tokens that picked it (`matvec_share`): Dynamic Caching only. The engine does not use it; only the kernel tests run it. | src/kernels.zig:149-152 | Off | Off in the engine | verified on M5 Pro only |
+| Hyper-connection read packs wide K-quant units: Dynamic Caching only. | src/kernels.zig:231-234 | Off (UNIT32 slices) | On | verified on M5 Pro only |
+| Dequantize threadgroup size: 1024 threads on M3/M4 for non-coalesced types, else 256. | src/kernels.zig:390 | 256 | 1024 or 256 | verified on M5 Pro only |
+| The conv step runs inside the matvec for small forwards: Dynamic Caching only. | src/model.zig:1613 | Off | On | verified on M5 Pro only |
+| Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig:1690 | attn_walk | attn_walk | verified on M5 Pro only |
+| MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig:2019, src/kernels.zig:39-43 | 32, 8 in short chunks | 32, 8 in short chunks | verified on M5 Pro only |
+| Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig:159-160, src/model.zig:2115 | 256 | 256 | verified on M5 Pro only |
+| Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:48-49, src/model.zig:1333 | Off | Off | verified on M5 Pro only |
+| Wide copy rounds (`OPENMX_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1091-1094 | Off | Off | verified on M5 Pro only |
 
 Every speed constant in the `fast` profile (src/model.zig:45-76) and the per-path tunings above were chosen by
 measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
@@ -62,18 +62,18 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 
 | Assumption | Source | 16 to 32 GB | Status |
 |---|---|---|---|
-| The load aims to stay under 80% of Metal's `recommendedMaxWorkingSetSize`. | src/model.zig:103-106, src/model.zig:1213-1222 | The budget scales with the working set | verified on M5 Pro only |
-| The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig:112-115, src/model.zig:1224-1233 | Shorter default context | verified on M5 Pro only |
-| Chunk (prompt) rows a forward are fitted to what is left of the budget. | src/model.zig:1235-1239 | Fewer rows a chunk, slower prompt reading | verified on M5 Pro only |
-| State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig:125, src/model.zig:145, src/model.zig:152, src/model.zig:1006 | Depends on the working set Metal reports | verified on M5 Pro only |
-| The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:40, src/models.zig:131, src/models.zig:224-235 | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
+| The load aims to stay under 80% of Metal's `recommendedMaxWorkingSetSize`. | src/model.zig:165, src/model.zig:1238-1242 | The budget scales with the working set | verified on M5 Pro only |
+| The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig:167-171, src/model.zig:1244-1253 | Shorter default context | verified on M5 Pro only |
+| Chunk (prompt) rows a forward are fitted to what is left of the budget. | src/model.zig:1255-1259 | Fewer rows a chunk, slower prompt reading | verified on M5 Pro only |
+| State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig:180, src/model.zig:200, src/model.zig:207, src/model.zig:1052 | Depends on the working set Metal reports | verified on M5 Pro only |
+| The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:39, src/models.zig:130, src/models.zig:223-234 | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
 
 The measured memory footprint is 24.4 GB with the 15.5 GB weight file (M5 Pro, 48 GB, macOS 27). The working
 set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 ## Known risks
 
-1. The threadgroup-size check before a dispatch is a `std.debug.assert` (src/model.zig:1392). The product and
+1. The threadgroup-size check before a dispatch is a `std.debug.assert` (src/model.zig:1393). The product and
    bench builds use `ReleaseFast`, where the check is not done. If a pipeline on another GPU allows fewer threads
    a threadgroup than the engine asks for, the dispatch is not caught there.
 2. The comment on `dynamicCaching` says M1 and M2 have smaller static threadgroup limits (src/metal.zig:155).
