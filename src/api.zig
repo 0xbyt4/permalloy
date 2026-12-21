@@ -195,6 +195,8 @@ pub const Server = struct {
             error.ConnectionClosed => {},
             error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
             error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
+            error.Busy => conn.respond(503, "application/json", http.busy),
+            error.Timeout => fail(conn, a, 408, null, "the request did not arrive in time"),
             else => fail(conn, a, 400, null, "malformed request"),
         };
         const get = std.mem.eql(u8, req.method, "GET");
