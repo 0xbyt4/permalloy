@@ -18,6 +18,9 @@ const SIMDGROUPS = 2;
 /// Simdgroups a matvec should put in flight before it starts packing rows.
 const MIN_SIMDGROUPS = 512;
 
+/// Simdgroups a packed weight's matvec should make (`mxSplit`), or OPENMX_MX_SGS (bench).
+const MX_SIMDGROUPS = 128;
+
 /// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather), the
 /// latter 2 without matrix units (M4: 2.5% more tokens a second decoding than 8).
 const GATHER_RPT = 4;
@@ -240,6 +243,84 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
+    /// Whether the matrix units take a weight of `ty` in rows of `k` as kernels/mx_walk.h lays it out.
+    pub fn packs(self: *const Kernels, ty: GgmlType, k: usize) bool {
+        const unit: usize = switch (ty) {
+            .q8_0, .q4_1, .bf16 => 32,
+            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            else => return false,
+        };
+        return k % unit == 0 and self.dev.matrixUnits() and self.dev.metal41();
+    }
+
+    /// Bytes of `n` rows of `k` weights packed (kernels/mx_walk.h MX_GROUP); 0: the file's rows as they are.
+    pub fn packedBytes(ty: GgmlType, k: usize, n: usize) usize {
+        // Per 256 weights of a row: the integers, the scales and minimums, the block floats.
+        const per: usize = switch (ty) {
+            .q8_0 => 256 + 16,
+            .q4_1 => 128 + 32,
+            .q4_k => 128 + 16 + 4,
+            .q5_k => 160 + 16 + 4,
+            .q6_k => 192 + 16 + 2,
+            .iq4_xs => 128 + 8 + 2,
+            else => return 0,
+        };
+        return (n + 31) / 32 * 32 * k / 32 * per / 8;
+    }
+
+    /// The file's weight packed: buffers w, out.
+    pub fn mxPack(self: *Kernels, ty: GgmlType, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_pack", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// Simdgroups that split the K of a packed weight: enough that the weight makes MX_SIMDGROUPS in all, while each
+    /// keeps a whole number of block floats. By the weight's shape alone: a row's sums must not depend on how many rows
+    /// a forward has.
+    fn mxSplit(ty: GgmlType, k: usize, groups: usize) usize {
+        const want = if (model.knob("OPENMX_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
+        const least: usize = switch (ty) {
+            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            else => 32,
+        };
+        var split: usize = 1;
+        while (split < 16 and groups * split < want and k % (2 * split * least) == 0) split *= 2;
+        return split;
+    }
+
+    /// `matvec` of a packed weight (kernels/mx_matvec.metal): the same buffers, acts none, `.hc` and `.conv`, or a pair.
+    pub fn mxMatvec(self: *Kernels, o: Mat) !Launch {
+        std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 0 and !o.list and (o.act == .none or o.act == .hc or o.act == .conv));
+        const groups = (o.n + 31) / 32;
+        const halves = @as(usize, 1) + @intFromBool(o.pair);
+        const split = mxSplit(o.ty, o.k, groups * halves);
+        var macros: std.ArrayList(Macro) = .empty;
+        defer macros.deinit(self.gpa);
+        try macros.appendSlice(self.gpa, &.{
+            .{ .name = "TY", .value = @backingInt(o.ty) },                      .{ .name = "K", .value = @intCast(o.k) },
+            .{ .name = "N", .value = @intCast(o.n) },                           .{ .name = "M", .value = @intCast(o.m) },
+            .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "OS", .value = @intCast(if (o.os == 0) o.n else o.os) },
+            .{ .name = "ACT", .value = @intFromEnum(o.act) },                   .{ .name = "PAIR", .value = @intFromBool(o.pair) },
+            .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
+            .{ .name = "SPLIT", .value = @intCast(split) },
+        });
+        if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
+            .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
+            .{ .name = "SLOTS", .value = @intCast(c.slots) }, .{ .name = "SLOT", .value = @intCast(c.slot) },
+        });
+        return .{ .pipeline = try self.get("mx_matvec", macros.items), .groups = .{ groups, 1, 1 }, .group = .{ SIMD_WIDTH * split * halves, 1, 1 } };
+    }
+
+    /// `hcMix` of a packed up projection (kernels/mx_hc.metal): the same buffers.
+    pub fn mxHc(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
+        std.debug.assert(dim % 32 == 0);
+        const p = try self.get("mx_hc", &.{
+            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) }, .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "HC", .value = @intCast(hc) }, .{ .name = "DIM", .value = @intCast(dim) },
+        });
+        return .{ .pipeline = p, .groups = .{ dim / 32, 1, 1 }, .group = .{ SIMD_WIDTH * hc, 1, 1 } };
+    }
+
     /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
     /// normed streams, 3 out [m, dim].
     pub fn hcMix(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
@@ -457,7 +538,9 @@ pub const Kernels = struct {
         defer pool.close();
         const t0 = os.nowNs();
         var diag: []const u8 = "";
-        const lib = self.dev.library(src, macros, &diag) catch |e| {
+        // The kernels of packed weights read them as 4-bit tensors (`packs`).
+        const minor: usize = if (comptime std.mem.startsWith(u8, file, "mx_")) 1 else 0;
+        const lib = self.dev.library(src, macros, minor, &diag) catch |e| {
             std.debug.print("kernel {s}: {s}\n", .{ key, diag });
             return e;
         };

@@ -177,10 +177,13 @@ pub const Trial = struct {
     from: ?Recurrent = null,
     plain: []f32 = &.{},
     samples: std.ArrayList(Sample) = .empty,
-    /// Rows of logits compared, and those not the same bits; the widest gap.
+    /// Rows of logits compared, and those not the same bits; the widest gap; the sum of the rows' KL from the plain
+    /// forward's distribution, and the rows whose best token is another one.
     compared: []u64,
     differ: []u64,
     gap: []f32,
+    kl: []f64,
+    flips: []u64,
     turn: usize = 0,
 
     /// The variants of `text`; an empty part is a variant without settings, the plain forward against itself.
@@ -207,12 +210,32 @@ pub const Trial = struct {
             .compared = try gpa.alloc(u64, variants.len),
             .differ = try gpa.alloc(u64, variants.len),
             .gap = try gpa.alloc(f32, variants.len),
+            .kl = try gpa.alloc(f64, variants.len),
+            .flips = try gpa.alloc(u64, variants.len),
         };
         @memset(t.programs, @splat(null));
         @memset(t.compared, 0);
         @memset(t.differ, 0);
         @memset(t.gap, 0);
+        @memset(t.kl, 0);
+        @memset(t.flips, 0);
         return t;
+    }
+
+    /// The KL of softmax(b) from softmax(a), in nats, and whether their best tokens are the same.
+    fn divergence(a: []const f32, b: []const f32) struct { kl: f64, same_best: bool } {
+        const ia = std.mem.findMax(f32, a);
+        const ib = std.mem.findMax(f32, b);
+        var za: f64 = 0;
+        var zb: f64 = 0;
+        for (a, b) |x, y| {
+            za += @exp(@as(f64, x) - a[ia]);
+            zb += @exp(@as(f64, y) - b[ib]);
+        }
+        const shift = (@as(f64, b[ib]) + @log(zb)) - (@as(f64, a[ia]) + @log(za));
+        var kl: f64 = 0;
+        for (a, b) |x, y| kl += @exp(@as(f64, x) - a[ia]) / za * (@as(f64, x) - y + shift);
+        return .{ .kl = kl, .same_best = ia == ib };
     }
 
     /// The mean of the middle 80% of `x` (sorted in place) and its standard error.
@@ -234,7 +257,7 @@ pub const Trial = struct {
         for (t.variants, 0..) |set, v| {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
-            std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}\n", .{ t.compared[v], t.differ[v], t.gap[v] });
+            std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v] });
             for (1..slots + 1) |rows| {
                 var base: std.ArrayList(f64) = .empty;
                 defer base.deinit(gpa);
@@ -1108,6 +1131,11 @@ pub const Model = struct {
     windows: []Window,
     /// OPENMX_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
     repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
+    /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
+    /// and the time it took, the kernels' compiling included.
+    mx_packed: std.AutoHashMapUnmanaged(HalfKey, Buf) = .empty,
+    mx_bytes: usize = 0,
+    mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
     /// OPENMX_PICK_NORM the rest weigh 1 in all again.
     pick_min: usize = 0,
@@ -1639,11 +1667,64 @@ pub const Model = struct {
     /// OPENMX_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
     /// OPENMX_TILE_MIN rows (1) up.
     fn tiles(md: *const Model, leaf: []const u8, m: usize) bool {
-        const list = md.tile orelse return false;
+        // An OPENMX_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("OPENMX_TILE")) |v| std.mem.span(v) else md.tile else md.tile) orelse return false;
         if (!md.nax or m < md.tile_min or m << @intFromBool(md.tile_lo) > md.tile_tm) return false;
         var it = std.mem.tokenizeScalar(u8, list, ',');
         while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
         return false;
+    }
+
+    /// The fewest rows of a forward in which a packed weight took less time than the file's (OPENMX_AB in the running
+    /// model, on 20 cores with matrix units), by parts of leaves; the others stay as they are.
+    const mx_from = [_]struct { part: []const u8, rows: usize }{
+        .{ .part = "attn_qkv_gate", .rows = 1 }, .{ .part = "hc_", .rows = 3 },     .{ .part = "shexp", .rows = 3 },
+        .{ .part = "attn_q.", .rows = 3 },       .{ .part = "attn_output", .rows = 3 }, .{ .part = "output.weight", .rows = 3 },
+        .{ .part = "ssm_out", .rows = 4 },
+    };
+
+    /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "auto": by `mx_from`; "all": every
+    /// weight; else parts of leaves, separated by commas.
+    fn mxTakes(list: []const u8, leaf: []const u8, m: usize) bool {
+        if (std.mem.eql(u8, list, "all")) return true;
+        if (std.mem.eql(u8, list, "auto")) {
+            for (mx_from) |f| if (std.mem.indexOf(u8, leaf, f.part) != null) return m >= f.rows;
+            return false;
+        }
+        var it = std.mem.tokenizeScalar(u8, list, ',');
+        while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
+        return false;
+    }
+
+    /// `wt` as the matrix units read it (kernels/mx_walk.h), packed the first time a program asks for it, or null where
+    /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
+    /// which the chunk forwards read.
+    fn mxOf(md: *Model, wt: Weight, m: usize) !?Weight {
+        const list = std.mem.span(knob("OPENMX_MX") orelse return null);
+        if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
+        const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
+        if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
+        const gop = try md.mx_packed.getOrPut(md.gpa, .{ .buf = wt.buf.key(), .off = wt.off });
+        if (!gop.found_existing) {
+            const start = metal.hostSeconds();
+            const buf = try md.dev.buffer(size);
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const cmds = md.dev.commands();
+            cmds.setBuffer(wt.buf, wt.off, 0);
+            cmds.setBuffer(buf, 0, 1);
+            cmds.launch(try md.ker.mxPack(wt.ty, wt.k, wt.rows));
+            cmds.commit();
+            try cmds.wait();
+            gop.value_ptr.* = buf;
+            md.mx_bytes += size;
+            md.mx_seconds += metal.hostSeconds() - start;
+            if (clock.on) std.debug.print("timing packed {s}: {d} weights, {d:.1} MB, {d:.3} s so far\n", .{ wt.leaf, md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
+        }
+        var out = wt;
+        out.buf = gop.value_ptr.*;
+        out.off = 0;
+        return out;
     }
 
     /// OPENMX_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
@@ -1743,6 +1824,25 @@ pub const Model = struct {
         fn linear(b: *Builder, wt: Weight, x: Buf, out: Buf, o: struct { act: kernels.Act = .none, gate: ?Buf = null, pair: ?Weight = null, picks: bool = false, own_rows: bool = false, halfs: bool = false, half_out: bool = false, per: usize = 1, out_off: usize = 0, list: bool = false }) !void {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
+            if (!o.picks and !o.list and !o.half_out and o.gate == null and (o.act == .none or o.act == .hc)) {
+                const other = if (o.pair) |u| try b.md.mxOf(u, b.m) else null;
+                if (o.pair == null or other != null) if (try b.md.mxOf(wt, b.m)) |mx| {
+                    // Rows a token, side by side in x and in out: as many of them at once as a matvec takes.
+                    var at: usize = 0;
+                    while (at < b.m * o.per) : (at += max_rows) {
+                        const launch = try b.md.ker.mxMatvec(.{ .ty = mx.ty, .k = mx.k, .n = mx.rows, .m = @min(max_rows, b.m * o.per - at), .act = o.act, .hc = hp.hc, .low = hp.low, .pair = other != null });
+                        var binds = [_]Bind{
+                            .{ .index = 0, .src = .{ .fixed = mx.buf }, .off = mx.off },
+                            .{ .index = 1, .src = .{ .fixed = x }, .off = at * mx.k * 4 },
+                            .{ .index = 2, .src = .{ .fixed = out }, .off = o.out_off + at * mx.rows * 4 },
+                            undefined,
+                        };
+                        if (other) |u| binds[3] = .{ .index = 3, .src = .{ .fixed = u.buf }, .off = u.off };
+                        try b.add(wt.leaf, launch, binds[0..if (other != null) 4 else 3]);
+                    }
+                    return;
+                };
+            }
             if (b.md.tiles(wt.leaf, b.m) and !o.list and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
                 // OPENMX_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
                 // as halfs are made once for the tiles that follow one another on the same rows.
@@ -1900,6 +2000,9 @@ pub const Model = struct {
                 b.last().rows.?.per = 64;
                 return;
             }
+            if (try md.mxOf(u, b.m)) |mx| return b.add("hc_mix", try md.ker.mxHc(mx.ty, hp.low, hp.dim, hp.hc, b.m, dn.rows), &.{
+                .{ .index = 0, .src = .{ .fixed = mx.buf }, .off = mx.off }, fx(1, s.low), fx(2, s.hn), fx(3, s.x),
+            });
             try b.add("hc_mix", try md.ker.hcMix(u.ty, hp.low, hp.dim, hp.hc, b.m, dn.rows), &.{
                 .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.low), fx(2, s.hn), fx(3, s.x),
             });
@@ -1949,12 +2052,14 @@ pub const Model = struct {
             const slot = [_]Macro{ mac("SLOTS", b.slots), mac("SLOT", hp.gdnState() / 4) };
             // The row family's conv is its projection's last step, a dispatch less, where a matvec instance holds
             // every token of a row: not on M1 / M2, whose matvecs split the tokens.
-            const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching() and !md.tiles(qkvz.leaf, b.m);
+            const packed_qkvz = try md.mxOf(qkvz, b.m);
+            const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching() and (packed_qkvz != null or !md.tiles(qkvz.leaf, b.m));
             if (conv_in_matvec) {
                 const mat = kernels.Mat{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } };
                 const x_bind = fx(1, s.x);
-                try b.add(qkvz.leaf, try md.ker.matvec(mat), &.{
-                    .{ .index = 0, .src = .{ .fixed = qkvz.buf }, .off = qkvz.off }, x_bind, fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
+                const from = packed_qkvz orelse qkvz;
+                try b.add(qkvz.leaf, if (packed_qkvz != null) try md.ker.mxMatvec(mat) else try md.ker.matvec(mat), &.{
+                    .{ .index = 0, .src = .{ .fixed = from.buf }, .off = from.off }, x_bind, fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
                 });
             } else try b.linear(qkvz, s.x, s.qkvz, .{ .half_out = true });
             try b.linear(try b.w("ssm_beta_alpha.weight"), s.x, s.ba, .{});
@@ -2643,6 +2748,9 @@ pub const Model = struct {
                     if (std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) continue;
                     t.differ[v - 1] += 1;
                     for (a, b) |x, y| t.gap[v - 1] = @max(t.gap[v - 1], @abs(x - y));
+                    const far = Trial.divergence(a, b);
+                    t.kl[v - 1] += far.kl;
+                    t.flips[v - 1] += @intFromBool(!far.same_best);
                 }
                 try t.samples.append(md.gpa, .{ .rows = n, .variant = v - 1, .base = 0, .ms = md.last_gpu, .base_wall = 0, .wall = md.last_run });
             }
@@ -3289,6 +3397,25 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "OPENMX_MX: which weights run packed, by leaf and rows" {
+    try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 1));
+    try std.testing.expect(!Model.mxTakes("auto", "ssm_out.weight", 3));
+    try std.testing.expect(Model.mxTakes("auto", "ssm_out.weight", 4));
+    try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
+    try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
+    try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));
+    try std.testing.expect(!Model.mxTakes("hc_,shexp", "ssm_out.weight", 1));
+}
+
+test "OPENMX_AB's divergence: none for a shifted row, the closed form for two tokens" {
+    const same = Trial.divergence(&.{ 1, 2, 3 }, &.{ 11, 12, 13 });
+    try std.testing.expectApproxEqAbs(@as(f64, 0), same.kl, 1e-12);
+    try std.testing.expect(same.same_best);
+    // p = (1/2, 1/2), q = (3/4, 1/4).
+    const far = Trial.divergence(&.{ 0, 0 }, &.{ @log(3.0), 0 });
+    try std.testing.expectApproxEqAbs(0.5 * @log(4.0 / 3.0), far.kl, 1e-6);
 }
 
 test "OPENMX_AB's variants, and their settings ahead of the environment's while one is active" {

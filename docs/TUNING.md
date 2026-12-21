@@ -99,6 +99,8 @@ The product build does not read these variables.
 |---|---|---|---|
 | `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
 | `OPENMX_BANK_RPT` | 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
+| `OPENMX_MX` | unset | Parts of weight names, separated by commas, or `all`, or `auto` (the weights, by row count, that ran faster so on an M5 Pro). In forwards of 1 to 8 rows, these weights run on `mx_matvec` and `mx_hc`: the matrix units multiply the weight's own 4-bit to 8-bit integers. The first use packs a copy of the weight, with the same values, which takes about the weight's size in memory again. Only on GPUs with matrix units, with Metal 4.1. | not bit-identical: the numbers add up in another order, and an activation keeps about 22 bits. The result of a row does not depend on the number of rows (tests/quants.zig) |
+| `OPENMX_MX_SGS` | 128 | The simdgroups that a packed weight's matvec has at least, by a split of the K dimension (at most 16 parts). | not bit-identical |
 | `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
 | `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
 | `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |

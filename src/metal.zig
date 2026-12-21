@@ -205,14 +205,22 @@ pub const Device = struct {
         return .{ .id = b };
     }
 
-    /// Compiles `source` with integer preprocessor macros. `diag` receives the compiler's message on failure.
-    pub fn library(self: Device, source: []const u8, macros: []const Macro, diag: ?*[]const u8) !Id {
+    /// Whether the system's Metal is 4.1 (macOS 27 on), whose tensor operations read weights of 4 bits.
+    pub fn metal41(_: Device) bool {
+        const Version = extern struct { major: isize, minor: isize, patch: isize };
+        const info = msg(Id, objc_getClass("NSProcessInfo"), "processInfo", .{});
+        return msg(Version, info, "operatingSystemVersion", .{}).major >= 27;
+    }
+
+    /// Compiles `source` with integer preprocessor macros, as Metal 4.`minor`. `diag` receives the compiler's message on
+    /// failure.
+    pub fn library(self: Device, source: []const u8, macros: []const Macro, minor: usize, diag: ?*[]const u8) !Id {
         const opts = msg(Id, msg(Id, objc_getClass("MTLCompileOptions"), "alloc", .{}), "init", .{});
         defer release(opts);
         const dict = msg(Id, objc_getClass("NSMutableDictionary"), "dictionary", .{});
         for (macros) |m| msg(void, dict, "setObject:forKey:", .{ nsNumber(m.value), nsString(m.name) });
         msg(void, opts, "setPreprocessorMacros:", .{dict});
-        msg(void, opts, "setLanguageVersion:", .{@as(usize, 4 << 16)}); // MTLLanguageVersion4_0: tensor ops
+        msg(void, opts, "setLanguageVersion:", .{(4 << 16) + minor}); // MTLLanguageVersion4_0 on: tensor ops
         msg(void, opts, "setMathMode:", .{@as(isize, 0)}); // MTLMathModeSafe: no reassociation, NaN/inf honoured
         var err: Id = null;
         const lib = msg(Id, self.dev, "newLibraryWithSource:options:error:", .{ nsString(source), opts, &err });
