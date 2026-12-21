@@ -1936,3 +1936,64 @@ test "a token's rows through one matvec (OPENMX_PER_ONCE) leave the outputs of a
         }
     }
 }
+
+test "screen_pick lists the best ids of a row down to a step of its scale, at most KEEP; screen_put writes their scores over the coarse ones" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(91);
+    const rng = prng.random();
+    const vocab = 50_000;
+    const keep = 256;
+    const m = 3;
+    const pick = try g.ks.get("screen_pick", &.{ .{ .name = "VOCAB", .value = vocab }, .{ .name = "KEEP", .value = keep } });
+    const put = try g.ks.get("screen_put", &.{ .{ .name = "VOCAB", .value = vocab }, .{ .name = "KEEP", .value = keep }, .{ .name = "M", .value = m } });
+    const logits = try g.dev.buffer(m * vocab * 4);
+    defer logits.deinit();
+    const list = try g.dev.buffer(m * keep * 4);
+    defer list.deinit();
+    var fine: [m]metal.Buffer = undefined;
+    for (&fine) |*b| b.* = try g.dev.buffer(keep * 4);
+    defer for (fine) |b| b.deinit();
+    const before = try gpa.alloc(f32, m * vocab);
+    defer gpa.free(before);
+    // Rows of a usual spread, of few ids near the maximum, and with more than KEEP ids in the first step (none listed).
+    for (before, 0..) |*v, i| v.* = switch (i / vocab) {
+        0 => rng.floatNorm(f32) * 3,
+        1 => if (i % 1000 == 7) 40 + rng.float(f32) * 8 else -100,
+        else => if (i % 10 == 0) 5 else -5,
+    };
+    @memcpy(logits.as(f32), before);
+    try g.run(.{ .pipeline = pick, .groups = .{ m, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ logits, list }, &.{ 0, 0 });
+    var listed = try gpa.alloc(bool, m * vocab);
+    defer gpa.free(listed);
+    @memset(listed, false);
+    for (0..m) |r| {
+        const x = before[r * vocab ..][0..vocab];
+        const ids = list.as(u32)[r * keep ..][0..keep];
+        for (ids) |id| listed[r * vocab + id] = true;
+        const top = std.mem.max(f32, x);
+        var bins: [96]usize = @splat(0);
+        for (x) |v| {
+            const below = (top - v) * 4;
+            if (below < 96) bins[@intFromFloat(below)] += 1;
+        }
+        var held: usize = 0;
+        const least = for (bins, 0..) |n, b| {
+            if (held + n > keep) break b;
+            held += n;
+        } else 96;
+        for (x, 0..) |v, id| {
+            const below = (top - v) * 4;
+            const in = below < 96 and @as(usize, @intFromFloat(below)) < least;
+            // Nothing in reach: the first id stands in the places left over.
+            try std.testing.expectEqual(in or (held == 0 and id == 0), listed[r * vocab + id]);
+        }
+    }
+    for (fine, 0..) |b, r| for (b.as(f32), list.as(u32)[r * keep ..][0..keep]) |*v, id| {
+        v.* = @floatFromInt(1000 * r + id);
+    };
+    try g.run(.{ .pipeline = put, .groups = .{ keep / 64, m, 1 }, .group = .{ 64, 1, 1 } }, &.{ logits, list, fine[0], fine[1], fine[2] }, &.{ 0, 0, 0, 0, 0 });
+    for (logits.as(f32), before, listed, 0..) |now, was, in, i| try std.testing.expectEqual(if (in) @as(f32, @floatFromInt(1000 * (i / vocab) + i % vocab)) else was, now);
+}

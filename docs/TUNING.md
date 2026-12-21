@@ -94,6 +94,9 @@ The product build does not read these variables.
 | `OPENMX_PER_ONCE` | 1 | The MTP head's input projection reads its weight once for up to eight rows. `0`: once for each of a token's four rows, as before. | exact |
 | `OPENMX_TURNS` | unset | Letters: the settings that replies run under by turns, to compare them within one load. `s`: `OPENMX_STAGE_SERIAL`, `a`: the default, `g`: `OPENMX_GPU_CHAIN` (which must be set), `w`: that and `OPENMX_SPIN`, `r`: `g` with `OPENMX_CHAIN=0.65` and `OPENMX_LEAST=0.3`, a digit: `g` with that many tenths of `OPENMX_CHAIN`. | as the settings it takes |
 | `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). The load keeps room for them (every dense weight of a block as halfs) before it fits the context, so the default context can be shorter. If the copies still do not fit, the load prints so and the setting stays off. Not measured yet. | exact |
+| `OPENMX_SCREEN` | unset | A file of directions: the trunk's output head runs in two stages in forwards of 1 to 8 rows. The first stage scores every id coarsely, off the hidden state on the file's directions. The second scores the best of them again with the model file's own rows, whatever `OPENMX_REPACK` says. An id the first stage misses keeps its coarse score. Requests that read other logits (log-probabilities, a bias, penalties, no top-k) run the whole head. Needs matrix units. The load prints the size. | changes the distribution |
+| `OPENMX_SCREEN_KEEP` | 1024 | The most ids of a row that the second stage scores, 64 to 8192. | changes the distribution |
+| `OPENMX_WHOLE_HEAD` | unset | Any value: runs the whole head though `OPENMX_SCREEN` is set, to compare the two in one load (`OPENMX_AB`). | as the head's weight |
 
 ### Model changes
 
