@@ -106,7 +106,7 @@ All other parts of the `fast` profile are exact. All numbers in [Measurements](#
 |---|---|
 | `--profile exact\|fast` | the profile; `fast` unless given |
 | `--port N` | the API port; 8080 unless given |
-| `--ctx N` | the context in tokens; as many as the memory holds unless given, 131072 at most |
+| `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
 | `--ple <file>` | the n-gram table, when the engine does not find it on its own |
 | `--no-vision` | do not load the vision tower: text only |
