@@ -23,6 +23,8 @@ const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO re
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const collision = "two pictures of this request share an image id: send them in separate requests";
 const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
+const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
+const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
 fn refusal(e: anyerror) ?[]const u8 {
@@ -30,6 +32,8 @@ fn refusal(e: anyerror) ?[]const u8 {
         error.OutOfMemory, error.GpuCommandFailed => null,
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
+        error.UnsupportedImageFormat => bad_format,
+        error.ImageTooThin => too_thin,
         error.TooManyImages => too_many,
         error.ImageIdCollision => collision,
         else => bad_image,
@@ -1147,6 +1151,8 @@ test "a picture refused for its size, or as unreadable, is a 400; the server's o
     try std.testing.expectEqualStrings(too_large, refusal(error.ImageTooLarge).?);
     try std.testing.expectEqualStrings("a picture may be at most 16384 pixels on a side and 67108864 pixels in all", too_large);
     try std.testing.expectEqualStrings(bad_image, refusal(error.UnreadableImage).?);
+    try std.testing.expectEqualStrings(bad_format, refusal(error.UnsupportedImageFormat).?);
+    try std.testing.expectEqualStrings(too_thin, refusal(error.ImageTooThin).?);
     try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
     try std.testing.expect(refusal(error.OutOfMemory) == null);
     try std.testing.expect(refusal(error.GpuCommandFailed) == null);
