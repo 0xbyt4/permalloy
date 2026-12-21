@@ -51,7 +51,7 @@ Caching, no matrix units).
 | Draft policy costs in the bench-only `old` policy differ by Dynamic Caching. | src/state.zig:265-268 | Other constant | Same as M5 | verified on M5 Pro only |
 | The conv step runs inside the matvec for small forwards: Dynamic Caching only. | src/model.zig:1618 | Off | On | verified on M5 Pro only |
 | Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig:1697 | attn_walk | attn_walk | verified on M5 Pro only |
-| MoE chunk tile: 64 rows with matrix units, else 32 (8x8 simdgroup matrices). | src/model.zig:2044, src/kernels.zig:46-49 | 32 | 32 | verified on M5 Pro only |
+| MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig:2044, src/kernels.zig:46-50 | 32, 8 in short chunks | 32, 8 in short chunks | verified on M5 Pro only |
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig:78-79, src/model.zig:2140 | 256 | 256 | verified on M5 Pro only |
 | Dense tiles (`MOTE_TILE`, `dense_tile`): matrix units only. The speed profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:27-28, src/model.zig:1301 | Off | Off | verified on M5 Pro only |
 | Wide copy rounds (`MOTE_WIDE`, on in the speed profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1041-1044 | Off | Off | verified on M5 Pro only |
@@ -67,7 +67,7 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 | The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig:90-93, src/model.zig:1209-1218 | Shorter default context | verified on M5 Pro only |
 | Chunk (prompt) rows a forward are fitted to what is left of the budget. | src/model.zig:1220-1224 | Fewer rows a chunk, slower prompt reading | verified on M5 Pro only |
 | State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig:103, src/model.zig:125, src/model.zig:132, src/model.zig:990 | Depends on the working set Metal reports | verified on M5 Pro only |
-| The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:40, src/models.zig:131, src/models.zig:224-235 | A pack marked "does not fit" still loads and pages from disk; speed then is not known | verified on M5 Pro only |
+| The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:40, src/models.zig:131, src/models.zig:224-235 | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
 
 The measured memory footprint is 24.4 GB with the 15.5 GB weight file (M5 Pro, 48 GB, macOS 27). The working
 set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
@@ -86,5 +86,7 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 1. Run the kernel tests. They use synthetic weights and need no model file:
    `MOTE_KERNELS=$PWD/kernels zig test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
-2. Run the engine's `models` command to see the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB").
+2. Run the engine's `models` command with input from `/dev/null` (for example `mote models </dev/null`). It
+   prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
+   command goes on to offer a download of more than 15 GB; the redirect skips that question.
 3. Add the result to this page with the Mac model, memory size and macOS version.
