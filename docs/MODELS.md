@@ -161,7 +161,8 @@ The engine splits the files between GPU memory and the file cache:
   up to 131,072 tokens and not under 4,096.
 
 Measured on one machine only (M5 Pro, 48 GB, macOS 27), with the three files above: memory footprint 24.4 GB,
-model load 25-26 s. No other Mac, memory size or model file was measured.
+model load 25-26 s. The footprint will be measured again with its context size, slot count and profile
+(see the README). No other Mac, memory size or model file was measured.
 
 ## Without the vision tower
 
