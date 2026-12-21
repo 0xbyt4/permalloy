@@ -24,7 +24,7 @@ const tui = @import("tui.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--no-agent [--port N] [--slots N]]
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--no-agent [--port N] [--slots N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
@@ -32,6 +32,9 @@ const usage =
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
     \\                       1: no drafting, as --no-mtp --no-copy
+    \\         --profile: fast unless given: the fastest settings measured; three of them change the output distribution
+    \\                    a little (the output head requantized to q4_1 at load, lenient draft acceptance, wide copy
+    \\                    rounds); exact: none of the fast settings, the model's own distribution
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
@@ -55,6 +58,8 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try args.append(gpa, a);
 
     const cmd = if (args.items.len > 0) args.items[0] else "";
+    // The tools below read the model as it is: no lossy shortcut.
+    model.profile = .exact;
     if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) return out("{s}", .{usage});
     if (std.mem.eql(u8, cmd, "models") and args.items.len == 1) return models.list(gpa);
     if (std.mem.eql(u8, cmd, "dump") and args.items.len == 2) return dump(gpa, args.items[1]);
@@ -80,6 +85,7 @@ pub fn main(init: std.process.Init) !void {
     var warm_table = std.c.getenv("MOTE_NO_WARM") == null;
     var copy_drafts = std.c.getenv("MOTE_NO_COPY") == null;
     var draft_rows: usize = model.default_draft_rows;
+    var profile: model.Profile = if (model.bench) .exact else model.default_profile;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -109,12 +115,15 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, arg, "--draft-rows")) {
                 draft_rows = try std.fmt.parseInt(usize, args.items[i], 10);
                 if (draft_rows < 1 or draft_rows > 2) return out("{s}", .{usage});
+            } else if (std.mem.eql(u8, arg, "--profile")) {
+                profile = model.Profile.parse(args.items[i]) orelse return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--slots")) {
                 slots = try std.fmt.parseInt(usize, args.items[i], 10);
                 if (slots < 1 or slots > state.max_slots) return out("{s}", .{usage});
             } else return out("{s}", .{usage});
         }
     }
+    model.profile = profile;
     // One row a forward is no drafting: no MTP head (its pass would run in every forward for nothing), no copies.
     if (draft_rows == 1) {
         mtp = false;
@@ -179,9 +188,11 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         }
     }
     loading.stop();
-    if (model.speed) std.debug.print("speed profile: output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}\n", .{
-        model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain,
-    });
+    if (model.fast()) {
+        std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
+            model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
+        });
+    } else std.debug.print("profile exact\n", .{});
     const on = port orelse return agent.run(gpa, &server, pack);
     out("Mote: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         server.model_name, on, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,

@@ -291,7 +291,7 @@ pub const Slot = struct {
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
-        // MOTE_CHAIN (bench) or the speed build's profile: the chance that the drafts made so far all come, by the head's chances for them.
+        // MOTE_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
         var chain: f32 = 1;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);

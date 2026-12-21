@@ -52,7 +52,8 @@ class BenchTest(unittest.TestCase):
             for r in w["runs"]:
                 self.assertEqual(r["cached_tokens"], 0, name)
                 self.assertEqual(r["completion_tokens"], 40, name)
-                # Sleep overshoot and HTTP overhead only make the server look slower, never faster.
+                # The fake server sleeps once a token, and each sleep runs a little long, so it measures below
+                # its nominal rate. Sleep overshoot and HTTP overhead only make it look slower, never faster.
                 self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
                 self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
         long_run = result["workloads"]["long"]["runs"][0]
