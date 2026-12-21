@@ -1010,6 +1010,9 @@ pub const Model = struct {
     /// OPENMX_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
     /// tile. A row's logits are the same whatever the tile (tests/quants.zig).
     wide_tm: usize = 64,
+    /// OPENMX_MOE_SMALL_TILE (bench): the rows of an expert's tile in a short chunk or a wide round, where an expert
+    /// gets few of the rows: 8, 16, 32 or 64. 0: as `program` picks it (64 with matrix units, else 8).
+    moe_small_tile: usize = 0,
     /// OPENMX_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
     /// state too, and each row's logits are compared with the wide round's (`state.Slot.wideTwin`).
     wide_twin: bool = false,
@@ -1095,6 +1098,13 @@ pub const Model = struct {
         md.tile_min = tuning.tile_min;
         md.wide = tuning.wide;
         if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
+        if (knob("OPENMX_MOE_SMALL_TILE")) |v| {
+            const want = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            md.moe_small_tile = switch (want) {
+                8, 16, 32, 64 => want,
+                else => 0,
+            };
+        }
         md.wide_twin = knob("OPENMX_WIDE_TWIN") != null;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
@@ -2027,7 +2037,7 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
-        const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
