@@ -75,6 +75,14 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
+/// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
+pub const exact_profile = struct {
+    /// The most rows of a forward whose drafts are copied from the text (`Model.copy_max`). A copied draft needs no
+    /// pass of the head, and every draft is verified, so the output stays the same. Measured on an M5 Pro: replies
+    /// that copy text came faster, byte for byte the same at temperature 0; others did not change.
+    pub const copy_max: usize = 6;
+};
+
 /// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
 /// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
 pub const RowsAdapt = enum { off, always, greedy };
@@ -102,9 +110,11 @@ pub const Tuning = struct {
     tile_min: usize = 1,
     wide: usize = 0,
     repack: ?[]const u8 = null,
+    copy_max: usize = 0,
 
     pub fn resolve() Tuning {
         var t: Tuning = .{};
+        if (!fast()) t.copy_max = exact_profile.copy_max;
         if (fast()) {
             t.draft_below = speed_profile.draft_below;
             t.draft_seen = speed_profile.draft_seen;
@@ -139,6 +149,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
 };
@@ -975,8 +986,9 @@ pub const Model = struct {
     /// (`state.Slot.next`). Off: every such forward takes the set rows. OPENMX_ROWS_ADAPT=greedy: only while the
     /// drafts are not drawn (temperature 0, or OPENMX_SPEC=0); any other value: always.
     rows_adapt: RowsAdapt = .off,
-    /// OPENMX_COPY_MAX (bench): with no set rows, the most rows of a forward whose drafts are copied from the text
-    /// (0: `draft_rows`, as the head's drafts). A copied draft needs no pass of the head, and every draft is verified.
+    /// With no set rows (the `exact` profile: `exact_profile.copy_max`; OPENMX_COPY_MAX in the bench build), the most
+    /// rows of a forward whose drafts are copied from the text (0: `draft_rows`, as the head's drafts). A copied draft
+    /// needs no pass of the head, and every draft is verified.
     copy_max: usize = 0,
     draft_log: bool = false,
     /// Bench evidence dumps, to stderr. OPENMX_TWIN: before each 2-row decode forward, the same token and draft run as
@@ -1078,7 +1090,6 @@ pub const Model = struct {
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
-        if (knob("OPENMX_COPY_MAX")) |v| md.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
@@ -1089,6 +1100,7 @@ pub const Model = struct {
         md.chain = tuning.chain;
         md.copy_rows = tuning.copy_rows;
         md.copy_window = tuning.copy_window;
+        md.copy_max = tuning.copy_max;
         md.force_rows = tuning.force_rows;
         md.force_count = tuning.force_count;
         md.tile = tuning.tile;
@@ -2735,7 +2747,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE" };
+    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX" };
     for (names) |n| _ = c.unsetenv(n);
     defer for (names) |n| {
         _ = c.unsetenv(n);
@@ -2751,6 +2763,8 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(speed_profile.chain, plain.chain);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
+    // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
+    try std.testing.expectEqual(@as(usize, 0), plain.copy_max);
 
     _ = c.setenv("OPENMX_ROWS", "2,3", 1);
     _ = c.setenv("OPENMX_TILE", "ffn_down", 1);
@@ -2776,4 +2790,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(@as(usize, 0), exact.force_count);
     try std.testing.expect(exact.repack == null);
     try std.testing.expect(exact.draft_below == null);
+    try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
+    _ = c.setenv("OPENMX_COPY_MAX", "0", 1);
+    try std.testing.expectEqual(@as(usize, 0), Tuning.resolve().copy_max);
 }
