@@ -1,4 +1,12 @@
-# Build output and Zig caches (./build.sh)
-/out
-/.zig-cache
+# Build output
+/out/
+/.out/
+/zig-out/
+/mote
+/openmx
+# Zig caches
+.zig-cache/
+/zig-cache/
+# A Zig toolchain unpacked into the repository
+/.zig-toolchain
 .DS_Store
