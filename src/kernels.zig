@@ -116,6 +116,9 @@ pub const Kernels = struct {
     /// "file|NAME=v|..." -> pipeline.
     pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
     lock: os.Mutex = .{},
+    /// Pipelines compiled and the time spent compiling them (summed over threads), for OPENMX_TIMING's load line.
+    compiled: usize = 0,
+    compile_ns: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
         // OPENMX_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
@@ -370,18 +373,21 @@ pub const Kernels = struct {
         // the weight makes no more than OPENMX_TILE_WIDE (1024) simdgroups in all, and while each simdgroup's tile at
         // one unit a step and its partial sums over the `tm` rows of room fit the threadgroup's memory. By the room,
         // not by `m`: a row's sums must not depend on how many rows the forward has.
+        // What the threadgroup's memory leaves the tiles and sums: 30 KB of the 32 less the codebook grid the kernel
+        // stages beside them (`GG_STAGE`).
+        const room = (30 << 10) - stagedGridBytes(ty);
         var split: usize = 1;
         const units = k / 32;
         if (n % 32 == 0) {
             const per_sg = 32 * (32 + 8) * 2 + tm * 32 * 4;
-            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0 and split * 2 * per_sg <= 30 << 10) split *= 2;
+            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0 and split * 2 * per_sg <= room) split *= 2;
         }
         // Units a step: OPENMX_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
         // parts' sums fit the threadgroup's memory.
         var ups: usize = num("OPENMX_TILE_UPS", 2);
         const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
-        while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > 30 << 10)) ups /= 2;
-        std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums <= 32 << 10);
+        while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > room)) ups /= 2;
+        std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums + stagedGridBytes(ty) <= 32 << 10);
         const p = try self.get("dense_tile", &.{
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
             .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
@@ -392,6 +398,20 @@ pub const Kernels = struct {
             self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
+    }
+
+    /// The threadgroup memory a kernel's `GG_STAGE` takes for `ty`'s codebook grid (kernels/quant_types.h, quant.h):
+    /// the IQ2 grids staged as two half4 an entry (`GG_DEQ_H`), the IQ3 grids as their own entries; none for a type
+    /// without a staged grid.
+    fn stagedGridBytes(ty: GgmlType) usize {
+        return switch (ty) {
+            .iq2_xxs => 256 * 2 * 8,
+            .iq2_xs => 512 * 2 * 8,
+            .iq2_s => 1024 * 2 * 8,
+            .iq3_xxs => 256 * 4,
+            .iq3_s => 512 * 4,
+            else => 0,
+        };
     }
 
     /// The `n` weights at w as halfs, for `gemm`: buffers w, out.
@@ -435,6 +455,7 @@ pub const Kernels = struct {
 
         const pool = metal.Pool.open();
         defer pool.close();
+        const t0 = os.nowNs();
         var diag: []const u8 = "";
         const lib = self.dev.library(src, macros, &diag) catch |e| {
             std.debug.print("kernel {s}: {s}\n", .{ key, diag });
@@ -445,6 +466,8 @@ pub const Kernels = struct {
 
         self.lock.lock();
         defer self.lock.unlock();
+        self.compiled += 1;
+        self.compile_ns += os.nowNs() - t0;
         const gop = try self.pipelines.getOrPut(self.gpa, key);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.gpa.dupe(u8, key);

@@ -24,7 +24,7 @@ const reply_interval = 1024;
 /// The shortest run of tokens that must repeat for the tokens after its earlier occurrence to be drafted, and how far
 /// back the search looks.
 const copy_match = 3;
-const copy_window = 8192;
+const copy_window = model.default_copy_window;
 /// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
 const copy_far = 32;
 const copy_buckets = 4;
@@ -249,7 +249,7 @@ pub const Slot = struct {
         // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
         var copy: [model.max_wide - 1]u32 = undefined;
         const most_copied = if (md.wide != 0) md.wide - 1 else model.slots - 1;
-        var match = copied(st.ids.items, token, copy[0..most_copied], if (md.copy_rows) md.copy_window else copy_window);
+        var match = copied(st.ids.items, token, copy[0..most_copied], md.copy_window);
         if (md.copy_resume) self.resumeCopy(st.ids.items, token, copy[0..most_copied], &match);
         const found = match.n;
         self.bucket = match.bucket;
@@ -1718,6 +1718,34 @@ test "copied drafts past the draft rows give the same greedy tokens in fewer for
     try std.testing.expectEqual(@as(usize, 1), most[0]);
     try std.testing.expect(most[1] > 1);
     try std.testing.expect(forwards[1] < forwards[0]);
+}
+
+test "the product and the bench build decode the same tokens in the same forwards, under both profiles" {
+    // Run in both builds (`./build.sh test` runs this file under each): the digests are constants, so a build whose
+    // decode differs fails here. Greedy and drawn, the fast profile's sampling and the exact one, copied drafts on.
+    const before = model.profile;
+    defer model.profile = before;
+    var digest = std.hash.Wyhash.init(0);
+    for ([_]model.Profile{ .exact, .fast }) |p| for ([_]f32{ 0, 1 }) |temperature| {
+        model.profile = p;
+        var fm = RH.Fake{ .slots = model.slots, .copy_max = model.slots };
+        var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        var s = sample.Sampler{ .temperature = temperature, .top_k = 0, .top_p = 1, .rng = .init(5) };
+        try slot.st.ids.appendSlice(fm.gpa, &RH.prompt);
+        fm.rows[0] = .{ RH.prompt[RH.prompt.len - 2], RH.prompt[RH.prompt.len - 1] };
+        fm.begin(&slot);
+        var last: ?u32 = null;
+        var tokens: [400]u32 = undefined;
+        for (&tokens) |*t| {
+            t.* = try RH.step(&slot, &fm, &s, last);
+            last = t.*;
+        }
+        const counts = [_]usize{ fm.narrow_forwards, slot.made, slot.came };
+        std.debug.print("parity {s} T{d}: forwards {d}, drafts made {d} came {d}\n", .{ @tagName(p), temperature, counts[0], counts[1], counts[2] });
+        digest.update(std.mem.sliceAsBytes(&tokens));
+        digest.update(std.mem.sliceAsBytes(&counts));
+    };
+    try std.testing.expectEqual(@as(u64, 11745675889930187090), digest.final());
 }
 
 test "a token's place among the head's candidates" {

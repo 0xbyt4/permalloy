@@ -237,6 +237,7 @@ fn reason(status: u16) []const u8 {
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         else => "Internal Server Error",
     };
@@ -464,6 +465,22 @@ test "a body past what the budget has left is read, dropped and refused as busy"
     try std.testing.expect(c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT) < 0);
 }
 
+test "a head past 64 KiB is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    // A send buffer that holds the whole head, so the sends return before the read starts.
+    const room: c_int = 256 << 10;
+    try std.testing.expectEqual(0, c.setsockopt(p.client, c.SOL.SOCKET, c.SO.SNDBUF, &room, @sizeOf(c_int)));
+    const start = "GET /health HTTP/1.1\r\nX-Long: ";
+    const long: [80 << 10]u8 = @splat('a');
+    try std.testing.expectEqual(@as(isize, start.len), c.send(p.client, start, start.len, 0));
+    try std.testing.expectEqual(@as(isize, long.len), c.send(p.client, &long, long.len, 0));
+    try std.testing.expectError(error.HeaderTooLarge, p.conn.read(arena.allocator()));
+}
+
 test "a declared body past the limit is refused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -519,4 +536,45 @@ test "a connection past the limit gets a 503 and the others go on" {
     try std.testing.expect(std.mem.startsWith(u8, reply[0..@intCast(n)], "HTTP/1.1 503 "));
     hold.open.store(true, .release);
     while (connections.load(.monotonic) > 0) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+}
+
+test "cut and mutated requests read as a request or an error, and give their body budget back" {
+    var prng = std.Random.DefaultPrng.init(0x4854);
+    const rng = prng.random();
+    const before = bodies_in_flight.load(.monotonic);
+    const pieces = [_][]const u8{
+        "POST /v1/chat/completions?x=1 HTTP/1.1\r\n", "GET /health HTTP/1.1\r\n", "Host: 127.0.0.1:{d}\r\n", "Host: localhost:{d}\r\n",
+        "Content-Type: application/json\r\n",          "Content-Length: 7\r\n",    "Content-Length: 99999999999999999999\r\n",
+        "Content-Length: -1\r\n",                      "Content-Length: 600000000\r\n", "Transfer-Encoding: chunked\r\n",
+        "Expect: 100-continue\r\n",                    "Origin: http://127.0.0.1:1\r\n", "Origin: null\r\n",
+        "Host: [::1]\r\n",                             ":\r\n",                     "\r\n",
+        "{\"a\":1}",                                   " ",                        "\x00\xff",
+    };
+    for (0..400) |_| {
+        var p = try testPair();
+        defer _ = c.close(p.client);
+        var req: [1024]u8 = undefined;
+        var len: usize = 0;
+        for (0..rng.intRangeAtMost(usize, 0, 8)) |_| {
+            const piece = pieces[rng.uintLessThan(usize, pieces.len)];
+            const text = if (std.mem.indexOf(u8, piece, "{d}")) |at|
+                try std.fmt.bufPrint(req[len..], "{s}{d}{s}", .{ piece[0..at], p.port, piece[at + 3 ..] })
+            else
+                try std.fmt.bufPrint(req[len..], "{s}", .{piece});
+            len += text.len;
+        }
+        // A byte changed, then the request cut; the client sends no more, so every read ends.
+        if (len > 0 and rng.boolean()) req[rng.uintLessThan(usize, len)] = rng.int(u8);
+        const sent = rng.uintAtMost(usize, len);
+        if (sent > 0) _ = c.send(p.client, &req, sent, 0);
+        _ = c.shutdown(p.client, c.SHUT.WR);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        if (p.conn.read(arena.allocator())) |r| {
+            try std.testing.expect(r.body.len <= sent);
+        } else |_| {}
+        p.conn.release();
+        _ = c.close(p.conn.fd);
+    }
+    try std.testing.expectEqual(before, bodies_in_flight.load(.monotonic));
 }

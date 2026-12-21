@@ -202,6 +202,7 @@ pub const Server = struct {
             error.ConnectionClosed => {},
             error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
             error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
+            error.HeaderTooLarge => fail(conn, a, 431, null, "request head too large"),
             error.Busy => conn.respond(503, "application/json", http.busy),
             error.Timeout => fail(conn, a, 408, null, "the request did not arrive in time"),
             error.ForbiddenHost => fail(conn, a, 403, null, "the Host header must be 127.0.0.1, localhost or [::1] with this server's port"),
@@ -210,8 +211,10 @@ pub const Server = struct {
             else => fail(conn, a, 400, null, "malformed request"),
         };
         const get = std.mem.eql(u8, req.method, "GET");
-        if (get and std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", health(self.tower != null));
-        if (get and std.mem.eql(u8, req.path, "/v1/models")) {
+        // A known path with the wrong method is a 405, as on the POST endpoints below, not a 404.
+        if (!get and (std.mem.eql(u8, req.path, "/health") or std.mem.eql(u8, req.path, "/v1/models"))) return fail(conn, a, 405, null, "use GET");
+        if (std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", health(self.tower != null));
+        if (std.mem.eql(u8, req.path, "/v1/models")) {
             var body: std.ArrayList(u8) = .empty;
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
             http.jsonString(a, &body, self.model_name) catch return;
@@ -219,6 +222,7 @@ pub const Server = struct {
             body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"openmx\"}}]}}", .{os.unixTime()}) catch return;
             return conn.respond(200, "application/json", body.items);
         }
+        if (nestsDeeper(req.body, max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{max_nesting}));
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.chatCompletions(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
@@ -230,6 +234,10 @@ pub const Server = struct {
         if (std.mem.eql(u8, req.path, "/tokenize")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.tokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+        }
+        if (std.mem.eql(u8, req.path, "/detokenize")) {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            return self.detokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
         fail(conn, a, 404, null, "no such endpoint");
     }
@@ -495,6 +503,16 @@ pub const Server = struct {
         conn.respond(200, "application/json", out.items);
     }
 
+    /// llama-server's `POST /detokenize`: `tokens`, a list of ids, as their text, control tokens written out. A client
+    /// of `/completion`, which streams ids only, reads its reply with it.
+    fn detokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
+        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        switch (try detokenized(a, root, self.tok.tokens)) {
+            .ok => |out| conn.respond(200, "application/json", out),
+            .bad => |text| fail(conn, a, 400, null, text),
+        }
+    }
+
     /// Puts each image's tokens where `ids` has its `<|image_pad|>`: `images` are the prompt's, in order, as their
     /// message parts give them (a `data:` URL, or an object with one as `url`). An image's rows are the tower's
     /// work once, while the model keeps them.
@@ -733,12 +751,12 @@ pub const Run = struct {
         return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
     }
 
-    /// A line to stderr: what ran, and how fast.
     /// Tokens a second the reply has come at.
     pub fn speed(r: *const Run) f64 {
         return rate(r.made, r.clock);
     }
 
+    /// A line to stderr: what ran, and how fast.
     pub fn log(r: *const Run) void {
         std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
             r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
@@ -1033,6 +1051,34 @@ fn slotOf(root: Value) ?usize {
     return if (n >= 0 and n < state.max_slots) @intFromFloat(n) else null;
 }
 
+/// The deepest a request body's arrays and objects may nest. The chat template writes tool schemas and arguments
+/// back as JSON by recursion (`chat.pyDumps`), and some 30,000 levels overflow a server thread's stack.
+const max_nesting = 512;
+
+/// Whether `body`'s arrays and objects nest deeper than `limit`, brackets inside strings not counted. Run on the raw
+/// bytes, before the JSON is parsed or walked.
+fn nestsDeeper(body: []const u8, limit: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (body) |ch| {
+        if (in_string) {
+            if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') in_string = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > limit) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
 pub fn field(v: Value, key: []const u8) ?Value {
     const x = if (v == .object) v.object.get(key) orelse return null else return null;
     return if (x == .null) null else x;
@@ -1078,6 +1124,42 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     if (code) |c| http.jsonString(a, &body, c) catch return else body.appendSlice(a, "null") catch return;
     body.appendSlice(a, "}}") catch return;
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
+}
+
+/// The `/detokenize` reply for `root`: `{"content":...}`, the text of `tokens` (`vocab` holds each id's bytes).
+fn detokenized(a: std.mem.Allocator, root: Value, vocab: []const []const u8) !union(enum) { ok: []const u8, bad: []const u8 } {
+    const list = field(root, "tokens") orelse return .{ .bad = "`tokens` is required" };
+    if (list != .array) return .{ .bad = "`tokens` must be a list of token ids" };
+    var text: std.ArrayList(u8) = .empty;
+    for (list.array.items, 0..) |v, i| {
+        if (v != .integer or v.integer < 0 or v.integer >= vocab.len) {
+            return .{ .bad = try std.fmt.allocPrint(a, "`tokens[{d}]` is not a token id below {d}", .{ i, vocab.len }) };
+        }
+        try text.appendSlice(a, vocab[@intCast(v.integer)]);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "{\"content\":");
+    try http.jsonString(a, &out, text.items);
+    try out.append(a, '}');
+    return .{ .ok = out.items };
+}
+
+test "/detokenize writes the ids' text out whole, and refuses what is not an id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = [_][]const u8{ "Hel", "lo", "<|im_end|>", "\n", "\xc3", "\xa9" };
+    const parse = struct {
+        fn f(al: std.mem.Allocator, text: []const u8) !Value {
+            return std.json.parseFromSliceLeaky(Value, al, text, .{});
+        }
+    }.f;
+    // A character split over two ids comes out whole once both are in.
+    const ok = try detokenized(a, try parse(a, "{\"tokens\":[0,1,2,3,4,5]}"), &vocab);
+    try std.testing.expectEqualStrings("{\"content\":\"Hello<|im_end|>\\n\u{e9}\"}", ok.ok);
+    try std.testing.expectEqualStrings("{\"content\":\"\"}", (try detokenized(a, try parse(a, "{\"tokens\":[]}"), &vocab)).ok);
+    for ([_][]const u8{ "{}", "{\"tokens\":3}", "{\"tokens\":[6]}", "{\"tokens\":[-1]}", "{\"tokens\":[\"a\"]}", "[]" }) |body|
+        try std.testing.expect((try detokenized(a, try parse(a, body), &vocab)) == .bad);
 }
 
 /// A `/completion` body with `n` pictures.
@@ -1145,6 +1227,36 @@ test "/health says whether requests may hold pictures, and keeps its status" {
         try std.testing.expectEqualStrings("ok", string(field(got, "status")).?);
         try std.testing.expectEqual(images, boolean(field(got, "images")).?);
         try std.testing.expectEqual(@as(usize, 2), got.object.count());
+    }
+}
+
+test "a GET path asked with another method is a 405, as the POST paths are" {
+    // /health and /v1/models read only these two fields.
+    var server: Server = undefined;
+    server.tower = null;
+    server.model_name = "m";
+    const cases = [_]struct { head: []const u8, status: []const u8 }{
+        .{ .head = "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "POST /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "GET /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .head = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .head = "GET /nothing HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 404 " },
+    };
+    for (cases) |case| {
+        var p = try http.testPair();
+        defer _ = std.c.close(p.conn.fd);
+        defer _ = std.c.close(p.client);
+        var buf: [512]u8 = undefined;
+        const at = std.mem.indexOf(u8, case.head, "{d}").?;
+        const head = try std.fmt.bufPrint(&buf, "{s}{d}{s}", .{ case.head[0..at], p.port, case.head[at + 3 ..] });
+        _ = std.c.send(p.client, head.ptr, head.len, 0);
+        server.handle(&p.conn);
+        p.conn.release();
+        var reply: [512]u8 = undefined;
+        const n = std.c.recv(p.client, &reply, reply.len, 0);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(reply[0..@intCast(n)], case.status);
     }
 }
 
@@ -1524,11 +1636,12 @@ test "requests the server refuses get their status and message, before any model
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"stop\":[\"x\"]}", .status = "400", .message = "`stop` words are not supported" },
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"n_probs\":3}", .status = "400", .message = "`n_probs` is not supported" },
         .{ .path = "/tokenize", .body = "{\"content\":7}", .status = "400", .message = "`content` must be a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"tools\":" ++ testNest(600) ++ "}", .status = "400", .message = "request body nests deeper than 512 levels" },
     };
     for (cases) |case| {
         var p = try http.testPair();
         defer _ = c.close(p.client);
-        var head: [256]u8 = undefined;
+        var head: [2048]u8 = undefined;
         const text = try std.fmt.bufPrint(&head, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{
             case.method, case.path, p.port, case.body.len, case.body,
         });
@@ -1555,6 +1668,45 @@ test "requests the server refuses get their status and message, before any model
         try std.testing.expectEqualStrings(case.message, string(field(err, "message")).?);
         try std.testing.expectEqualStrings("invalid_request_error", string(field(err, "type")).?);
     }
+}
+
+/// `n` arrays, one inside the next.
+fn testNest(comptime n: usize) *const [2 * n]u8 {
+    const nest = comptime blk: {
+        var s: [2 * n]u8 = undefined;
+        @memset(s[0..n], '[');
+        @memset(s[n..], ']');
+        break :blk s;
+    };
+    return &nest;
+}
+
+test "nesting is counted over arrays and objects, not over brackets inside strings" {
+    try std.testing.expect(!nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 4));
+    try std.testing.expect(nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 3));
+    try std.testing.expect(!nestsDeeper("[\"[[[[\\\"[[[[\"]", 1));
+    try std.testing.expect(nestsDeeper("[\"\\\\\",[[]]]", 2));
+    try std.testing.expect(!nestsDeeper("]]]][[", 2));
+}
+
+test "a body at the nesting limit is written back as JSON on a server thread's stack" {
+    const Deep = struct {
+        fn dump(ok: *bool) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const body = testNest(max_nesting);
+            const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return;
+            var out: std.ArrayList(u8) = .empty;
+            chat.pyDumps(a, &out, v) catch return;
+            ok.* = std.mem.eql(u8, out.items, body);
+        }
+    };
+    var ok = false;
+    // The http server's threads take std.Thread's default stack, as this one does.
+    const t = try std.Thread.spawn(.{}, Deep.dump, .{&ok});
+    t.join();
+    try std.testing.expect(ok);
 }
 
 /// A parser holding a finished reply's parts, as `Reply` reads them (no tokenizer: `Reply` never feeds it).

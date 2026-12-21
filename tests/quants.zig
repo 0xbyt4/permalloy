@@ -576,6 +576,897 @@ test "a matvec over listed rows leaves the plain matvec's outputs for those rows
     }
 }
 
+test "gemm and its split-K equal a CPU dot product of the same halfs: ragged rows and outputs, float and half outputs, the SwiGLU's second half" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.dev.matrixUnits()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    defer ctl.deinit();
+    const k = 2048;
+    const most = 70;
+    const a = try g.dev.buffer(most * k * 2);
+    defer a.deinit();
+    const av = a.as(f16)[0 .. most * k];
+    for (av) |*v| v.* = @floatCast(rng.float(f32) - 0.5);
+    // The hyper-connections' 260 outputs (a half-wide tile) and a weight's 512; split-K's shapes as a short chunk
+    // takes them (model.zig: K 2048, at most 512 outputs, four slices).
+    for ([_]usize{ 260, 512 }) |n| {
+        const b = try g.dev.buffer(n * k * 2);
+        defer b.deinit();
+        const bv = b.as(f16)[0 .. n * k];
+        for (bv) |*v| v.* = @floatCast(rng.float(f32) - 0.5);
+        const gate = try g.dev.buffer(most * n * 4);
+        defer gate.deinit();
+        for (gate.as(f32)[0 .. most * n]) |*v| v.* = (rng.float(f32) - 0.5) * 4;
+        const out = try g.dev.buffer(most * n * 4);
+        defer out.deinit();
+        const part = try g.dev.buffer(4 * most * n * 4);
+        defer part.deinit();
+        for ([_]usize{ 1, 7, 64, most }) |rows| {
+            ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
+            const Way = struct { act: kernels.Act, half: bool, split: bool };
+            const ways = [_]Way{ .{ .act = .none, .half = false, .split = false }, .{ .act = .none, .half = true, .split = false }, .{ .act = .swiglu, .half = false, .split = false }, .{ .act = .none, .half = false, .split = true }, .{ .act = .swiglu, .half = true, .split = true } };
+            for (ways) |way| {
+                if (way.split and n % 4 != 0) continue;
+                @memset(out.bytes()[0 .. most * n * 4], 0xff);
+                if (way.split) {
+                    var l = try g.ks.gemmSplitK(k, n, 32, 32, 2, 4, 1);
+                    l.groups[1] = (rows + 31) / 32;
+                    try g.run(l, &.{ a, b, part, part, ctl }, &.{ 0, 0, 0, 0, 0 });
+                    var r = try g.ks.gemmReduce(n, 4, way.act, 0, 0, way.half, 1);
+                    r.groups[1] = rows;
+                    try g.run(r, &.{ part, out, gate, ctl }, &.{ 0, 0, 0, 0 });
+                } else {
+                    var l = try g.ks.gemm(k, n, way.act, 0, 0, way.half, 1);
+                    l.groups[1] = (rows + kernels.GEMM_ROWS - 1) / kernels.GEMM_ROWS;
+                    try g.run(l, &.{ a, b, out, gate, ctl }, &.{ 0, 0, 0, 0, 0 });
+                }
+                for (0..rows) |m| for (0..n) |c| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (av[m * k ..][0..k], bv[c * k ..][0..k]) |x, w| {
+                        sum += @as(f64, x) * @as(f64, w);
+                        scale += @abs(@as(f64, x) * @as(f64, w));
+                    }
+                    var want = sum;
+                    var tol = 1e-5 * scale;
+                    if (way.act == .swiglu) {
+                        const gv: f64 = gate.as(f32)[m * n + c];
+                        want *= silu(gv);
+                        tol *= @abs(silu(gv));
+                    }
+                    const got: f64 = if (way.half) out.as(f16)[m * n + c] else out.as(f32)[m * n + c];
+                    if (way.half) tol += @abs(want) * 1e-3;
+                    if (!(@abs(want - got) <= tol + 1e-30)) {
+                        std.debug.print("gemm n={d} rows={d} {s} half={} split={}: row {d} out {d}: gpu {d} cpu {d}\n", .{ n, rows, @tagName(way.act), way.half, way.split, m, c, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+}
+
+test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the normed stream: every type, 1-8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(31);
+    const rng = prng.random();
+    // The model's low rank and stream count; a narrower DIM keeps it short. The low-rank rows sit XS apart, as the
+    // down projection's 260 outputs leave them.
+    const low = 256;
+    const hc = 4;
+    const dim = 512;
+    const xs = 260;
+    inline for (all_types) |ty| {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, low) * hc * dim);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, low * hc * dim);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, low, hc * dim, w.bytes(), ref);
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |m| {
+            const a = try g.dev.buffer(m * xs * 4);
+            defer a.deinit();
+            for (a.as(f32)[0 .. m * xs]) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+            const hn = try g.dev.buffer(m * hc * dim * 4);
+            defer hn.deinit();
+            for (hn.as(f32)[0 .. m * hc * dim]) |*v| v.* = rng.float(f32) - 0.5;
+            const out = try g.dev.buffer(m * dim * 4);
+            defer out.deinit();
+            @memset(out.bytes()[0 .. m * dim * 4], 0xff);
+            try g.run(try g.ks.hcMix(ty, low, dim, hc, m, xs), &.{ w, a, hn, out }, &.{ 0, 0, 0, 0 });
+            for (0..m) |mi| for (0..dim) |i| {
+                var want: f64 = 0;
+                var tol: f64 = 0;
+                for (0..hc) |st| {
+                    var dot: f64 = 0;
+                    var scale: f64 = 0;
+                    for (a.as(f32)[mi * xs ..][0..low], ref[(st * dim + i) * low ..][0..low]) |x, wv| {
+                        dot += @as(f64, x) * wv;
+                        scale += @abs(@as(f64, x) * wv);
+                    }
+                    const h: f64 = hn.as(f32)[mi * hc * dim + st * dim + i];
+                    const sig = 1 / (1 + @exp(-dot));
+                    want += sig * h / hc;
+                    // sigmoid's slope is at most 1/4.
+                    tol += (1e-5 * scale / 4 + 1e-6) * @abs(h) / hc;
+                }
+                const got: f64 = out.as(f32)[mi * dim + i];
+                if (!(@abs(want - got) <= tol)) {
+                    std.debug.print("hc_mix {s} m={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), m, mi, i, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            };
+        }
+    }
+}
+
+/// A forward's control block with `n` rows from position `pos`.
+fn control(g: *Gpu, pos: u32, n: u32) !metal.Buffer {
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    const c = &ctl.as(openmx.model.Ctl)[0];
+    c.pos = pos;
+    c.n = n;
+    return ctl;
+}
+
+test "attn_decode and attn_combine equal the CPU's gated softmax attention: dense and QSA-picked keys, ragged key counts, 2-8 splits" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(37);
+    const rng = prng.random();
+    // The model's heads; a small BUDGET so that a short history already goes past it and attends picked blocks.
+    const heads = 16;
+    const kv = 2;
+    const hd = 256;
+    const ratio = 4;
+    const budget = 64;
+    const picks = budget / ratio;
+    const kvs = kv * hd;
+    const most_keys = 300;
+    const rows = 3;
+    const kc = try g.dev.buffer(most_keys * kvs * 2);
+    defer kc.deinit();
+    const vc = try g.dev.buffer(most_keys * kvs * 2);
+    defer vc.deinit();
+    for (kc.as(f16)[0 .. most_keys * kvs], vc.as(f16)[0 .. most_keys * kvs]) |*k, *v| {
+        k.* = @floatCast(rng.float(f32) * 2 - 1);
+        v.* = @floatCast(rng.float(f32) * 2 - 1);
+    }
+    const q = try g.dev.buffer(rows * heads * hd * 4);
+    defer q.deinit();
+    for (q.as(f32)[0 .. rows * heads * hd]) |*v| v.* = (rng.float(f32) - 0.5) * 4;
+    const qg = try g.dev.buffer(rows * heads * 2 * hd * 4);
+    defer qg.deinit();
+    for (qg.as(f32)[0 .. rows * heads * 2 * hd]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const sel = try g.dev.buffer(rows * picks * 4);
+    defer sel.deinit();
+    const out = try g.dev.buffer(rows * heads * hd * 4);
+    defer out.deinit();
+    const weights = try gpa.alloc(f64, most_keys);
+    defer gpa.free(weights);
+    // Positions: a few keys (fewer than a split's step), around the budget's edge, and past it.
+    for ([_]u32{ 0, 5, 61, 62, 63, 64, 200, 290 }) |pos| for ([_]usize{ 2, 8 }) |splits| {
+        const ctl = try control(g, pos, rows);
+        defer ctl.deinit();
+        // Each row's picked blocks: distinct, in any order, of the whole blocks it sees.
+        for (0..rows) |m| {
+            const blocks = (pos + m + 1) / ratio;
+            var ids: [most_keys / ratio]u32 = undefined;
+            for (ids[0..blocks], 0..) |*b, i| b.* = @intCast(i);
+            rng.shuffle(u32, ids[0..blocks]);
+            for (0..picks) |i| sel.as(u32)[m * picks + i] = if (i < blocks) ids[i] else 0;
+        }
+        const macros = [_]kernels.Macro{
+            .{ .name = "HEADS", .value = heads },   .{ .name = "KV", .value = kv },         .{ .name = "HD", .value = hd },
+            .{ .name = "KVS", .value = kvs },       .{ .name = "BUDGET", .value = budget }, .{ .name = "RATIO", .value = ratio },
+            .{ .name = "SPLITS", .value = @intCast(splits) },
+        };
+        const part = try g.dev.buffer(rows * heads * splits * (hd + 4) * 4);
+        defer part.deinit();
+        @memset(out.bytes()[0 .. rows * heads * hd * 4], 0xff);
+        const dec = kernels.Launch{ .pipeline = try g.ks.get("attn_decode", &macros), .groups = .{ kv, rows, splits }, .group = .{ 32, heads / kv, 1 } };
+        try g.run(dec, &.{ q, kc, vc, part, ctl, sel }, &.{ 0, 0, 0, 0, 0, 0 });
+        const comb = kernels.Launch{ .pipeline = try g.ks.get("attn_combine", &macros), .groups = .{ heads, rows, 1 }, .group = .{ hd / 4, 1, 1 } };
+        try g.run(comb, &.{ part, qg, out, ctl }, &.{ 0, 0, 0, 0 });
+        for (0..rows) |m| for (0..heads) |h| {
+            // The keys row m sees, as model.h's `visible` lists them.
+            const seen: usize = pos + m + 1;
+            const blocks = seen / ratio;
+            const picked: usize = @min(blocks, picks);
+            const count = picked * ratio + seen - blocks * ratio;
+            const kvh = h / (heads / kv);
+            var top: f64 = -std.math.inf(f64);
+            for (0..count) |i| {
+                const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                var d: f64 = 0;
+                for (0..hd) |j| d += @as(f64, q.as(f32)[(m * heads + h) * hd + j]) * @as(f64, kc.as(f16)[t * kvs + kvh * hd + j]);
+                weights[i] = d / @sqrt(@as(f64, hd));
+                top = @max(top, weights[i]);
+            }
+            var total: f64 = 0;
+            for (weights[0..count]) |*w| {
+                w.* = @exp(w.* - top);
+                total += w.*;
+            }
+            for (0..hd) |j| {
+                var v: f64 = 0;
+                for (0..count) |i| {
+                    const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                    v += weights[i] / total * @as(f64, vc.as(f16)[t * kvs + kvh * hd + j]);
+                }
+                const gate: f64 = qg.as(f32)[((m * heads + h) * 2 + 1) * hd + j];
+                const want = v / (1 + @exp(-gate));
+                const got: f64 = out.as(f32)[(m * heads + h) * hd + j];
+                if (!(@abs(want - got) <= 2e-5)) {
+                    std.debug.print("attention pos={d} splits={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ pos, splits, m, h, j, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    };
+}
+
+test "moe_route picks the largest logits, the lower index on a tie, with their softmax among themselves and the shared gate: both kernels' paths" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(41);
+    const rng = prng.random();
+    const dim = 2048;
+    const rows = 5;
+    // The model's 256 experts and 8 picks (the simdgroup path), and the general one's ranks over parts.
+    const Case = struct { n: usize, picks: usize, parts: usize };
+    for ([_]Case{ .{ .n = 256, .picks = 8, .parts = 1 }, .{ .n = 128, .picks = 4, .parts = 2 }, .{ .n = 256, .picks = 10, .parts = 1 } }) |c| {
+        const logits = try g.dev.buffer(rows * c.n * 4);
+        defer logits.deinit();
+        const lv = logits.as(f32)[0 .. rows * c.n];
+        // Few distinct values, so that ties fall inside the picks and on their edge.
+        for (lv, 0..) |*v, i| v.* = if (i / c.n < 2) @floatFromInt(rng.uintLessThan(u32, 12)) else rng.float(f32) * 8 - 4;
+        const x = try g.dev.buffer(rows * dim * 4);
+        defer x.deinit();
+        for (x.as(f32)[0 .. rows * dim]) |*v| v.* = rng.float(f32) - 0.5;
+        const wg = try g.dev.buffer(dim * 4);
+        defer wg.deinit();
+        for (wg.as(f32)[0..dim]) |*v| v.* = (rng.float(f32) - 0.5) * 0.1;
+        const pick = try g.dev.buffer(rows * c.picks * 8);
+        defer pick.deinit();
+        const gate = try g.dev.buffer(rows * 4);
+        defer gate.deinit();
+        const macros = [_]kernels.Macro{
+            .{ .name = "N", .value = @intCast(c.n) },       .{ .name = "PICKS", .value = @intCast(c.picks) }, .{ .name = "DIM", .value = dim },
+            .{ .name = "PARTS", .value = @intCast(c.parts) }, .{ .name = "PICK_MIN", .value = 0 },            .{ .name = "PICK_NORM", .value = 0 },
+        };
+        const l = kernels.Launch{ .pipeline = try g.ks.get("moe_route", &macros), .groups = .{ rows, 1, 1 }, .group = .{ c.n * c.parts, 1, 1 } };
+        try g.run(l, &.{ logits, pick, x, wg, gate }, &.{ 0, 0, 0, 0, 0 });
+        for (0..rows) |m| {
+            const row = lv[m * c.n ..][0..c.n];
+            var order: [256]u32 = undefined;
+            for (order[0..c.n], 0..) |*o, i| o.* = @intCast(i);
+            std.mem.sort(u32, order[0..c.n], row, struct {
+                fn before(r: []const f32, a: u32, b: u32) bool {
+                    return r[a] > r[b] or (r[a] == r[b] and a < b);
+                }
+            }.before);
+            var total: f64 = 0;
+            for (order[0..c.picks]) |e| total += @exp(@as(f64, row[e]) - row[order[0]]);
+            for (order[0..c.picks], 0..) |e, i| {
+                const got_id = pick.as(u32)[2 * (m * c.picks + i)];
+                const got_w: f64 = pick.as(f32)[2 * (m * c.picks + i) + 1];
+                const want_w = @exp(@as(f64, row[e]) - row[order[0]]) / total;
+                if (got_id != e or !(@abs(got_w - want_w) <= 1e-6)) {
+                    std.debug.print("moe_route n={d} picks={d} parts={d}: row {d} pick {d}: gpu {d} {d} cpu {d} {d}\n", .{ c.n, c.picks, c.parts, m, i, got_id, got_w, e, want_w });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            var d: f64 = 0;
+            var scale: f64 = 0;
+            for (x.as(f32)[m * dim ..][0..dim], wg.as(f32)[0..dim]) |a, b| {
+                d += @as(f64, a) * b;
+                scale += @abs(@as(f64, a) * b);
+            }
+            const want_g = 1 / (1 + @exp(-d));
+            if (!(@abs(want_g - gate.as(f32)[m]) <= 1e-5 * scale + 1e-6)) {
+                std.debug.print("moe_route shared gate row {d}: gpu {d} cpu {d}\n", .{ m, gate.as(f32)[m], want_g });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "hc adds a block's output into every stream by its injection weight and RMS-norms the streams, as the CPU does: the MoE sum, float and half norms" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(43);
+    const rng = prng.random();
+    const dim = 2048;
+    const hc = 4;
+    const low = 256;
+    const xs = low + hc;
+    const picks = 8;
+    const rows = 3;
+    const h0 = try gpa.alloc(f32, rows * hc * dim);
+    defer gpa.free(h0);
+    for (h0) |*v| v.* = rng.float(f32) * 2 - 1;
+    const h = try g.dev.buffer(rows * hc * dim * 4);
+    defer h.deinit();
+    const y = try g.dev.buffer(rows * picks * dim * 4);
+    defer y.deinit();
+    const yv = y.as(f32)[0 .. rows * picks * dim];
+    for (yv) |*v| v.* = rng.float(f32) - 0.5;
+    const lowb = try g.dev.buffer(rows * xs * 4);
+    defer lowb.deinit();
+    for (lowb.as(f32)[0 .. rows * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+    const w = try g.dev.buffer(hc * dim * 4);
+    defer w.deinit();
+    for (w.as(f32)[0 .. hc * dim]) |*v| v.* = rng.float(f32) + 0.5;
+    const hn = try g.dev.buffer(rows * hc * dim * 4);
+    defer hn.deinit();
+    const shared = try g.dev.buffer(rows * dim * 4);
+    defer shared.deinit();
+    for (shared.as(f32)[0 .. rows * dim]) |*v| v.* = rng.float(f32) - 0.5;
+    const sgate = try g.dev.buffer(rows * 4);
+    defer sgate.deinit();
+    for (sgate.as(f32)[0..rows]) |*v| v.* = rng.float(f32);
+    const Way = struct { add: bool, norm: bool, moe: bool, half: bool, threads: usize };
+    const ways = [_]Way{
+        .{ .add = true, .norm = false, .moe = false, .half = false, .threads = 512 },
+        .{ .add = false, .norm = true, .moe = false, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = false, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = true, .half = false, .threads = 512 },
+        .{ .add = true, .norm = true, .moe = false, .half = true, .threads = 128 },
+    };
+    const want_h = try gpa.alloc(f64, dim);
+    defer gpa.free(want_h);
+    for (ways) |way| {
+        @memcpy(h.as(f32)[0 .. rows * hc * dim], h0);
+        @memset(hn.bytes()[0 .. rows * hc * dim * 4], 0xff);
+        const macros = [_]kernels.Macro{
+            .{ .name = "DIM", .value = dim },                     .{ .name = "HC", .value = hc },                       .{ .name = "ADD", .value = @intFromBool(way.add) },
+            .{ .name = "NORM", .value = @intFromBool(way.norm) }, .{ .name = "XS", .value = xs },                       .{ .name = "LOW", .value = low },
+            .{ .name = "HALF", .value = @intFromBool(way.half) }, .{ .name = "THREADS", .value = @intCast(way.threads) }, .{ .name = "MOE", .value = @intFromBool(way.moe) },
+            .{ .name = "PICKS", .value = picks },
+        };
+        const l = kernels.Launch{ .pipeline = try g.ks.get("hc", &macros), .groups = .{ hc, rows, 1 }, .group = .{ way.threads, 1, 1 } };
+        try g.run(l, &.{ h, y, lowb, w, hn, shared, sgate }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+        for (0..rows) |m| for (0..hc) |st| {
+            const inj: f64 = lowb.as(f32)[m * xs + low + st];
+            var sq: f64 = 0;
+            for (0..dim, want_h) |i, *wh| {
+                var add: f64 = 0;
+                if (way.moe) {
+                    add = @as(f64, sgate.as(f32)[m]) * shared.as(f32)[m * dim + i];
+                    for (0..picks) |e| add += yv[(m * picks + e) * dim + i];
+                } else if (way.add) add = yv[m * dim + i];
+                wh.* = @as(f64, h0[(m * hc + st) * dim + i]) + (if (way.add) add * inj else 0);
+                sq += wh.* * wh.*;
+                const got: f64 = h.as(f32)[(m * hc + st) * dim + i];
+                if (!(@abs(got - wh.*) <= 1e-6 * (1 + @abs(wh.*)))) {
+                    std.debug.print("hc {}: row {d} stream {d} at {d}: h gpu {d} cpu {d}\n", .{ way, m, st, i, got, wh.* });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            if (!way.norm) continue;
+            const scale = 1 / @sqrt(sq / dim + 1e-6);
+            for (0..dim, want_h) |i, wh| {
+                const want = wh * scale * w.as(f32)[st * dim + i];
+                const at = (m * hc + st) * dim + i;
+                const got: f64 = if (way.half) hn.as(f16)[at] else hn.as(f32)[at];
+                const tol: f64 = if (way.half) 1e-3 * @abs(want) + 1e-6 else 1e-5 * (1 + @abs(want));
+                if (!(@abs(got - want) <= tol)) {
+                    std.debug.print("hc {}: row {d} stream {d} at {d}: hn gpu {d} cpu {d}\n", .{ way, m, st, i, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    }
+}
+
+test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 1-5 tokens, the state's slots, 1-4 lanes a value dim" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(47);
+    const rng = prng.random();
+    // The model's key dim; fewer heads. Value head t pairs with key head t % NK.
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const xs = (2 * nk + 2 * nv) * dk + 64;
+    const slots = 3;
+    const slot = nv * dk * dk;
+    const most = 5;
+    const qkvz = try g.dev.buffer(most * xs * 4);
+    defer qkvz.deinit();
+    for (qkvz.as(f32)[0 .. most * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+    const ba = try g.dev.buffer(most * 2 * nv * 4);
+    defer ba.deinit();
+    for (ba.as(f32)[0 .. most * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const a = try g.dev.buffer(nv * 4);
+    defer a.deinit();
+    for (a.as(f32)[0..nv]) |*v| v.* = -(rng.float(f32) * 0.9 + 0.1);
+    const dt = try g.dev.buffer(nv * 4);
+    defer dt.deinit();
+    for (dt.as(f32)[0..nv]) |*v| v.* = rng.float(f32) - 0.5;
+    const w = try g.dev.buffer(dk * 4);
+    defer w.deinit();
+    for (w.as(f32)[0..dk]) |*v| v.* = rng.float(f32) + 0.5;
+    const state = try g.dev.buffer(slots * slot * 4);
+    defer state.deinit();
+    const s0 = try gpa.alloc(f32, slots * slot);
+    defer gpa.free(s0);
+    for (s0) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const out = try g.dev.buffer(most * nv * dk * 4);
+    defer out.deinit();
+    // The CPU's state of one value head: [value dim][key dim], as the kernel's columns.
+    const st = try gpa.alloc(f64, dk * dk);
+    defer gpa.free(st);
+    const o = try gpa.alloc(f64, dk);
+    defer gpa.free(o);
+    for ([_]usize{ 1, 2, 4 }) |lanes| for ([_]u32{ 1, 3, 5 }) |n| {
+        const cur: u32 = 1;
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].cur = cur;
+        @memcpy(state.as(f32)[0 .. slots * slot], s0);
+        @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
+        const macros = [_]kernels.Macro{
+            .{ .name = "NK", .value = nk },       .{ .name = "NV", .value = nv },     .{ .name = "DK", .value = dk },
+            .{ .name = "XS", .value = xs },       .{ .name = "LANES", .value = @intCast(lanes) },
+            .{ .name = "SLOTS", .value = slots }, .{ .name = "SLOT", .value = slot },
+        };
+        const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &macros), .groups = .{ nv, 1, 1 }, .group = .{ dk * lanes, 1, 1 } };
+        try g.run(l, &.{ qkvz, ba, a, dt, w, state, out, ctl }, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+        for (0..nv) |t| {
+            for (st, 0..) |*v, i| v.* = s0[cur * slot + t * dk * dk + i];
+            for (0..n) |m| {
+                const row = qkvz.as(f32)[m * xs ..][0..xs];
+                const q = row[(t % nk) * dk ..][0..dk];
+                const k = row[(nk + t % nk) * dk ..][0..dk];
+                var qq: f64 = 0;
+                var kk: f64 = 0;
+                for (q, k) |qi, ki| {
+                    qq += @as(f64, qi) * qi;
+                    kk += @as(f64, ki) * ki;
+                }
+                const qs = 1 / @sqrt(qq + 1e-6) / @sqrt(@as(f64, dk));
+                const ks = 1 / @sqrt(kk + 1e-6);
+                const bav = ba.as(f32)[m * 2 * nv ..][0 .. 2 * nv];
+                const beta = 1 / (1 + @exp(-@as(f64, bav[t])));
+                const rate = @as(f64, bav[nv + t]) + dt.as(f32)[t];
+                const decay = @exp(@as(f64, a.as(f32)[t]) * (if (rate > 20) rate else @log(1 + @exp(rate))));
+                var oo: f64 = 0;
+                for (0..dk) |j| {
+                    const col = st[j * dk ..][0..dk];
+                    var mem: f64 = 0;
+                    for (col, k) |sv, ki| mem += sv * ki;
+                    const delta = (@as(f64, row[(2 * nk + t) * dk + j]) - decay * ks * mem) * beta;
+                    var oj: f64 = 0;
+                    for (col, k, q) |*sv, ki, qi| {
+                        sv.* = sv.* * decay + ki * ks * delta;
+                        oj += sv.* * qi;
+                    }
+                    o[j] = oj * qs;
+                    oo += o[j] * o[j];
+                }
+                const scale = 1 / @sqrt(oo / dk + 1e-6);
+                for (0..dk) |j| {
+                    const z: f64 = row[(2 * nk + nv + t) * dk + j];
+                    const want = w.as(f32)[j] * o[j] * scale / (1 + @exp(-z));
+                    const got: f64 = out.as(f32)[(m * nv + t) * dk + j];
+                    if (!(@abs(got - want) <= 1e-4 * (1 + @abs(want)))) {
+                        std.debug.print("gdn_step lanes={d} n={d}: token {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ lanes, n, m, t, j, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+                // The state after token m sits in slot min(m, SLOTS - 1), where a later token does not overwrite it.
+                if (!(m < slots - 1 or m + 1 == n)) continue;
+                const at = @as(usize, @min(m, slots - 1)) * slot + t * dk * dk;
+                for (st, state.as(f32)[at..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-5 * (1 + @abs(want)))) {
+                    std.debug.print("gdn_step lanes={d} n={d}: token {d} head {d} state {d}: gpu {d} cpu {d}\n", .{ lanes, n, m, t, i, got, want });
+                    return error.TestUnexpectedResult;
+                };
+            }
+        }
+    };
+}
+
+test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU's token by token: ragged blocks, a keep inside a block, the kept state" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.dev.matrixUnits()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(53);
+    const rng = prng.random();
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const ch = (2 * nk + nv) * dk;
+    const c = 64;
+    const most = 192;
+    const gin = try g.dev.buffer(most * ch * 2);
+    defer gin.deinit();
+    const gv = gin.as(f16)[0 .. most * ch];
+    // q and k l2-normed (q also / sqrt(DK)), as gdn_prep leaves them; v as it comes.
+    for (0..most) |m| for (0..2 * nk + nv) |h| {
+        const head = gv[m * ch + h * dk ..][0..dk];
+        var sq: f32 = 0;
+        var raw: [dk]f32 = undefined;
+        for (&raw) |*v| {
+            v.* = rng.float(f32) * 2 - 1;
+            sq += v.* * v.*;
+        }
+        const scale: f32 = if (h < nk) 1 / @sqrt(sq) / @sqrt(@as(f32, dk)) else if (h < 2 * nk) 1 / @sqrt(sq) else 1;
+        for (head, raw) |*to, v| to.* = @floatCast(v * scale);
+    };
+    const gb = try g.dev.buffer(most * 2 * nv * 4);
+    defer gb.deinit();
+    for (0..most) |m| for (0..nv) |t| {
+        gb.as(f32)[m * 2 * nv + t] = -rng.float(f32) * 0.5;
+        gb.as(f32)[m * 2 * nv + nv + t] = rng.float(f32);
+    };
+    const state = try g.dev.buffer(nv * dk * dk * 4);
+    defer state.deinit();
+    const kept = try g.dev.buffer(nv * dk * dk * 4);
+    defer kept.deinit();
+    const s0 = try gpa.alloc(f32, nv * dk * dk);
+    defer gpa.free(s0);
+    for (s0) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const out = try g.dev.buffer(most * nv * dk * 4);
+    defer out.deinit();
+    const work = try g.dev.buffer(nv * (dk + 2 * c) * dk * 2 + nv * 4 * c * 32 * 4);
+    defer work.deinit();
+    const st = try gpa.alloc(f64, dk * dk);
+    defer gpa.free(st);
+    const macros = [_]kernels.Macro{ .{ .name = "NK", .value = nk }, .{ .name = "NV", .value = nv }, .{ .name = "DK", .value = dk }, .{ .name = "CH", .value = ch }, g.ks.run() };
+    const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_scan", &macros), .groups = .{ dk / 32, nv, 1 }, .group = .{ 256, 1, 1 } };
+    // The outputs are about 0.03 at most and come within 1e-5 of the CPU's (the state goes through halfs); 1e-4
+    // still catches a strength 1% off.
+    // [rows, keep]: one row, part of a block, a whole one, blocks and a rest; a keep inside a block and on its edge.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 37, 37 }, .{ 64, 64 }, .{ 150, 150 }, .{ 150, 37 }, .{ 150, 64 }, .{ 100, 99 } }) |nk_| {
+        const n = nk_[0];
+        const keep = nk_[1];
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].keep = keep;
+        @memcpy(state.as(f32)[0 .. nv * dk * dk], s0);
+        @memset(kept.bytes()[0 .. nv * dk * dk * 4], 0xff);
+        @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
+        try g.run(l, &.{ gin, gb, state, out, ctl, kept, work }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+        for (0..nv) |t| {
+            for (st, 0..) |*v, i| v.* = s0[t * dk * dk + i];
+            for (0..n) |m| {
+                if (m == keep) for (st, kept.as(f32)[t * dk * dk ..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-3)) {
+                    std.debug.print("gdn_scan n={d} keep={d}: head {d} kept {d}: gpu {d} cpu {d}\n", .{ n, keep, t, i, got, want });
+                    return error.TestUnexpectedResult;
+                };
+                const q = gv[m * ch + (t % nk) * dk ..][0..dk];
+                const k = gv[m * ch + (nk + t % nk) * dk ..][0..dk];
+                const decay = @exp(@as(f64, gb.as(f32)[m * 2 * nv + t]));
+                const b: f64 = gb.as(f32)[m * 2 * nv + nv + t];
+                for (0..dk) |j| {
+                    const row = st[j * dk ..][0..dk];
+                    var sk: f64 = 0;
+                    for (row, k) |*sv, ki| {
+                        sv.* *= decay;
+                        sk += sv.* * @as(f64, ki);
+                    }
+                    const u = b * (@as(f64, gv[m * ch + (2 * nk + t) * dk + j]) - sk);
+                    var o: f64 = 0;
+                    for (row, k, q) |*sv, ki, qi| {
+                        sv.* += u * @as(f64, ki);
+                        o += sv.* * @as(f64, qi);
+                    }
+                    const got: f64 = out.as(f32)[(m * nv + t) * dk + j];
+                    if (!(@abs(got - o) <= 1e-4)) {
+                        std.debug.print("gdn_scan n={d} keep={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ n, keep, m, t, j, got, o });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+            for (st, state.as(f32)[t * dk * dk ..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-3)) {
+                std.debug.print("gdn_scan n={d} keep={d}: head {d} state {d}: gpu {d} cpu {d}\n", .{ n, keep, t, i, got, want });
+                return error.TestUnexpectedResult;
+            };
+        }
+    }
+}
+
+test "attn_tile and attn_walk equal the CPU's gated softmax attention over a chunk: dense and QSA-picked keys, rows across a block's edge" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(59);
+    const rng = prng.random();
+    // The kernels' fixed layout (8 query heads of 256 dims a key-value head, blocks of 4); a small BUDGET.
+    const heads = 16;
+    const kv = 2;
+    const hd = 256;
+    const ratio = 4;
+    const budget = 64;
+    const picks = budget / ratio;
+    const kvs = kv * hd;
+    const most_keys = 320;
+    const rows = 9;
+    const kc = try g.dev.buffer(most_keys * kvs * 2);
+    defer kc.deinit();
+    const vc = try g.dev.buffer(most_keys * kvs * 2);
+    defer vc.deinit();
+    for (kc.as(f16)[0 .. most_keys * kvs], vc.as(f16)[0 .. most_keys * kvs]) |*k, *v| {
+        k.* = @floatCast(rng.float(f32) * 2 - 1);
+        v.* = @floatCast(rng.float(f32) * 2 - 1);
+    }
+    const q = try g.dev.buffer(rows * heads * hd * 2);
+    defer q.deinit();
+    for (q.as(f16)[0 .. rows * heads * hd]) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 4);
+    const qg = try g.dev.buffer(rows * heads * 2 * hd * 4);
+    defer qg.deinit();
+    for (qg.as(f32)[0 .. rows * heads * 2 * hd]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const sel = try g.dev.buffer(rows * picks * 4);
+    defer sel.deinit();
+    const out = try g.dev.buffer(rows * heads * hd * 2);
+    defer out.deinit();
+    const weights = try gpa.alloc(f64, most_keys);
+    defer gpa.free(weights);
+    const macros = [_]kernels.Macro{
+        .{ .name = "HEADS", .value = heads }, .{ .name = "KV", .value = kv },         .{ .name = "HD", .value = hd },
+        .{ .name = "KVS", .value = kvs },     .{ .name = "BUDGET", .value = budget }, .{ .name = "RATIO", .value = ratio },
+    };
+    for ([_][]const u8{ "tile", "walk" }) |which| {
+        if (which[0] == 't' and !g.dev.matrixUnits()) continue;
+        const pipeline = if (which[0] == 't') try g.ks.get("attn_tile", &macros) else try g.ks.get("attn_walk", &macros);
+        for ([_]u32{ 0, 3, 55, 60, 200, 300 }) |pos| {
+            const ctl = try control(g, pos, rows);
+            defer ctl.deinit();
+            for (0..rows) |m| {
+                const blocks = (pos + m + 1) / ratio;
+                var ids: [most_keys / ratio]u32 = undefined;
+                for (ids[0..blocks], 0..) |*b, i| b.* = @intCast(i);
+                rng.shuffle(u32, ids[0..blocks]);
+                for (0..picks) |i| sel.as(u32)[m * picks + i] = if (i < blocks) ids[i] else 0;
+            }
+            @memset(out.bytes()[0 .. rows * heads * hd * 2], 0xff);
+            try g.run(.{ .pipeline = pipeline, .groups = .{ rows, kv, 1 }, .group = .{ 32, 2, 1 } }, &.{ q, kc, vc, qg, out, ctl, sel }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+            for (0..rows) |m| for (0..heads) |h| {
+                const seen: usize = pos + m + 1;
+                const blocks = seen / ratio;
+                const picked: usize = @min(blocks, picks);
+                const count = picked * ratio + seen - blocks * ratio;
+                const kvh = h / (heads / kv);
+                var top: f64 = -std.math.inf(f64);
+                for (0..count) |i| {
+                    const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                    var d: f64 = 0;
+                    for (0..hd) |j| d += @as(f64, q.as(f16)[(m * heads + h) * hd + j]) * @as(f64, kc.as(f16)[t * kvs + kvh * hd + j]);
+                    weights[i] = d / @sqrt(@as(f64, hd));
+                    top = @max(top, weights[i]);
+                }
+                var total: f64 = 0;
+                for (weights[0..count]) |*w| {
+                    w.* = @exp(w.* - top);
+                    total += w.*;
+                }
+                for (0..hd) |j| {
+                    var v: f64 = 0;
+                    for (0..count) |i| {
+                        const t = if (picked == blocks) i else if (i < picked * ratio) sel.as(u32)[m * picks + i / ratio] * ratio + i % ratio else blocks * ratio + i - picked * ratio;
+                        v += weights[i] / total * @as(f64, vc.as(f16)[t * kvs + kvh * hd + j]);
+                    }
+                    const gate: f64 = qg.as(f32)[((m * heads + h) * 2 + 1) * hd + j];
+                    const want = v / (1 + @exp(-gate));
+                    const got: f64 = out.as(f16)[(m * heads + h) * hd + j];
+                    // The weights meet the values as halfs, and the output is one.
+                    if (!(@abs(want - got) <= 2e-3)) {
+                        std.debug.print("attn_{s} pos={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ which, pos, m, h, j, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            };
+        }
+    }
+}
+
+fn sigmoid(v: f64) f64 {
+    return 1 / (1 + @exp(-v));
+}
+
+test "GatedDeltaNet's chunk kernels (gdn_prep, gdn_keep, gdn_gate) and the row family's gdn_conv equal the CPU's: the conv across the history, norms, decays, the kept history" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(61);
+    const rng = prng.random();
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const taps = 4;
+    const ch = (2 * nk + nv) * dk;
+    const xs = ch + nv * dk + 16;
+    const hist = taps - 1;
+    const most = 7;
+    const qkvz = try g.dev.buffer(most * xs * 2);
+    defer qkvz.deinit();
+    const xv = qkvz.as(f16)[0 .. most * xs];
+    for (xv) |*v| v.* = @floatCast(rng.float(f32) * 2 - 1);
+    const w = try g.dev.buffer(ch * taps * 4);
+    defer w.deinit();
+    for (w.as(f32)[0 .. ch * taps]) |*v| v.* = rng.float(f32) - 0.5;
+    const state = try g.dev.buffer(3 * ch * hist * 4);
+    defer state.deinit();
+    const s0 = try gpa.alloc(f32, 3 * ch * hist);
+    defer gpa.free(s0);
+    for (s0) |*v| v.* = rng.float(f32) * 2 - 1;
+    const ba = try g.dev.buffer(most * 2 * nv * 4);
+    defer ba.deinit();
+    for (ba.as(f32)[0 .. most * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const a = try g.dev.buffer(nv * 4);
+    defer a.deinit();
+    for (a.as(f32)[0..nv]) |*v| v.* = -(rng.float(f32) + 0.1);
+    const dt = try g.dev.buffer(nv * 4);
+    defer dt.deinit();
+    for (dt.as(f32)[0..nv]) |*v| v.* = rng.float(f32) - 0.5;
+    const gin = try g.dev.buffer(most * ch * 2);
+    defer gin.deinit();
+    const gb = try g.dev.buffer(most * 2 * nv * 4);
+    defer gb.deinit();
+    const kept = try g.dev.buffer(ch * hist * 4);
+    defer kept.deinit();
+    const conv = try gpa.alloc(f64, ch);
+    defer gpa.free(conv);
+    const chunk = [_]kernels.Macro{ .{ .name = "NK", .value = nk }, .{ .name = "NV", .value = nv }, .{ .name = "DK", .value = dk }, .{ .name = "CH", .value = ch }, .{ .name = "TAPS", .value = taps }, .{ .name = "XS", .value = xs } };
+    // Channel c's input `back` rows before row m: a row of the forward, or the history.
+    const Input = struct {
+        fn at(x: []const f16, st: []const f32, c: usize, m: usize, back: usize) f64 {
+            return if (back <= m) x[(m - back) * xs + c] else st[c * hist + hist + m - back];
+        }
+    };
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 2 }, .{ 7, 7 }, .{ 7, 1 }, .{ 7, 5 } }) |nkp| {
+        const n = nkp[0];
+        const keep = nkp[1];
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].keep = keep;
+        @memcpy(state.as(f32)[0 .. ch * hist], s0[0 .. ch * hist]);
+        @memset(gin.bytes()[0 .. most * ch * 2], 0xff);
+        @memset(kept.bytes()[0 .. ch * hist * 4], 0xff);
+        try g.run(.{ .pipeline = try g.ks.get("gdn_prep", &chunk), .groups = .{ 2 * nk + nv, n, 1 }, .group = .{ dk, 1, 1 } }, &.{ qkvz, w, state, ba, a, dt, gin, gb, ctl }, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        for (0..n) |m| {
+            for (conv, 0..) |*v, c| {
+                var sum: f64 = 0;
+                for (0..taps) |k| sum += @as(f64, w.as(f32)[c * taps + k]) * Input.at(xv, s0, c, m, taps - 1 - k);
+                v.* = sum * sigmoid(sum);
+            }
+            for (0..2 * nk + nv) |h| {
+                const head = conv[h * dk ..][0..dk];
+                var scale: f64 = 1;
+                if (h < 2 * nk) {
+                    var sq: f64 = 0;
+                    for (head) |v| sq += v * v;
+                    scale = 1 / @sqrt(sq + 1e-6);
+                    if (h < nk) scale /= @sqrt(@as(f64, dk));
+                }
+                for (head, 0..) |v, j| {
+                    const got: f64 = gin.as(f16)[m * ch + h * dk + j];
+                    if (!(@abs(got - v * scale) <= 1e-3 * @abs(v * scale) + 1e-4)) {
+                        std.debug.print("gdn_prep n={d}: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ n, m, h, j, got, v * scale });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+            for (0..nv) |t| {
+                const bav = ba.as(f32)[m * 2 * nv ..][0 .. 2 * nv];
+                const rate = @as(f64, bav[nv + t]) + dt.as(f32)[t];
+                const want = [2]f64{ @as(f64, a.as(f32)[t]) * (if (rate > 20) rate else @log(1 + @exp(rate))), sigmoid(bav[t]) };
+                for (want, 0..) |v, i| {
+                    const got: f64 = gb.as(f32)[m * 2 * nv + i * nv + t];
+                    if (!(@abs(got - v) <= 1e-5 * (1 + @abs(v)))) {
+                        std.debug.print("gdn_prep n={d}: row {d} head {d} gb {d}: gpu {d} cpu {d}\n", .{ n, m, t, i, got, v });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+        }
+        // The history after the forward, and ahead of row `keep` when it is inside it.
+        try g.run(.{ .pipeline = try g.ks.get("gdn_keep", &chunk), .groups = .{ (ch + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } }, &.{ qkvz, state, ctl, kept }, &.{ 0, 0, 0, 0 });
+        for (0..ch) |c| for (0..hist) |k| {
+            const want: f64 = if (k + n < hist) s0[c * hist + k + n] else xv[(k + n - hist) * xs + c];
+            if (state.as(f32)[c * hist + k] != @as(f32, @floatCast(want))) {
+                std.debug.print("gdn_keep n={d}: channel {d} tap {d}: gpu {d} cpu {d}\n", .{ n, c, k, state.as(f32)[c * hist + k], want });
+                return error.TestUnexpectedResult;
+            }
+            if (keep < n) {
+                const want_k: f64 = if (k + keep < hist) s0[c * hist + k + keep] else xv[(k + keep - hist) * xs + c];
+                if (kept.as(f32)[c * hist + k] != @as(f32, @floatCast(want_k))) {
+                    std.debug.print("gdn_keep n={d} keep={d}: channel {d} tap {d}: gpu {d} cpu {d}\n", .{ n, keep, c, k, kept.as(f32)[c * hist + k], want_k });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    }
+
+    // gdn_gate: w o / rms(o) * sigmoid(z), as halfs.
+    const o = try g.dev.buffer(most * nv * dk * 4);
+    defer o.deinit();
+    for (o.as(f32)[0 .. most * nv * dk]) |*v| v.* = rng.float(f32) - 0.5;
+    const nw = try g.dev.buffer(dk * 4);
+    defer nw.deinit();
+    for (nw.as(f32)[0..dk]) |*v| v.* = rng.float(f32) + 0.5;
+    const gated = try g.dev.buffer(most * nv * dk * 2);
+    defer gated.deinit();
+    {
+        const ctl = try control(g, 0, most);
+        defer ctl.deinit();
+        @memset(gated.bytes()[0 .. most * nv * dk * 2], 0xff);
+        try g.run(.{ .pipeline = try g.ks.get("gdn_gate", &chunk), .groups = .{ nv, most, 1 }, .group = .{ dk, 1, 1 } }, &.{ o, qkvz, nw, ctl, gated }, &.{ 0, 0, 0, 0, 0 });
+        for (0..most) |m| for (0..nv) |t| {
+            const ov = o.as(f32)[(m * nv + t) * dk ..][0..dk];
+            var sq: f64 = 0;
+            for (ov) |v| sq += @as(f64, v) * v;
+            const scale = 1 / @sqrt(sq / dk + 1e-6);
+            for (ov, 0..) |v, j| {
+                const z: f64 = xv[m * xs + (2 * nk + nv + t) * dk + j];
+                const want = @as(f64, nw.as(f32)[j]) * v * scale * sigmoid(z);
+                const got: f64 = gated.as(f16)[(m * nv + t) * dk + j];
+                if (!(@abs(got - want) <= 1e-3 * @abs(want) + 1e-4)) {
+                    std.debug.print("gdn_gate: row {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ m, t, j, got, want });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    }
+
+    // gdn_conv: the row family's conv in place over float rows, from slot 1 of the history, into slots 0..2.
+    const slots = 3;
+    const slot = ch * hist;
+    const rowsf = try g.dev.buffer(most * xs * 4);
+    defer rowsf.deinit();
+    const conv_macros = [_]kernels.Macro{ .{ .name = "CH", .value = ch }, .{ .name = "TAPS", .value = taps }, .{ .name = "XS", .value = xs }, .{ .name = "SLOTS", .value = slots }, .{ .name = "SLOT", .value = slot } };
+    for ([_]u32{ 1, 2, 5 }) |n| {
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].cur = 1;
+        for (rowsf.as(f32)[0 .. most * xs], xv) |*to, v| to.* = v;
+        @memcpy(state.as(f32)[0 .. slots * slot], s0);
+        try g.run(.{ .pipeline = try g.ks.get("gdn_conv", &conv_macros), .groups = .{ (ch + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } }, &.{ rowsf, w, state, ctl }, &.{ 0, 0, 0, 0 });
+        const from = s0[slot..][0..slot];
+        for (0..n) |m| for (0..ch) |c| {
+            var sum: f64 = 0;
+            for (0..taps) |k| sum += @as(f64, w.as(f32)[c * taps + k]) * Input.at(xv, from, c, m, taps - 1 - k);
+            const want = sum * sigmoid(sum);
+            const got: f64 = rowsf.as(f32)[m * xs + c];
+            if (!(@abs(got - want) <= 1e-5 * (1 + @abs(want)))) {
+                std.debug.print("gdn_conv n={d}: row {d} channel {d}: gpu {d} cpu {d}\n", .{ n, m, c, got, want });
+                return error.TestUnexpectedResult;
+            }
+            // The history after row m in slot min(m, SLOTS - 1), where a later row does not overwrite it.
+            if (!(m < slots - 1 or m + 1 == n)) continue;
+            for (0..hist) |k| {
+                const want_h = Input.at(xv, from, c, m, hist - 1 - k);
+                const got_h = state.as(f32)[@as(usize, @min(m, slots - 1)) * slot + c * hist + k];
+                if (got_h != @as(f32, @floatCast(want_h))) {
+                    std.debug.print("gdn_conv n={d}: row {d} channel {d} history {d}: gpu {d} cpu {d}\n", .{ n, m, c, k, got_h, want_h });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+    }
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
@@ -590,12 +1481,13 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
     if (!g.dev.matrixUnits()) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(23);
     const rng = prng.random();
-    // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's; outputs ragged against a
+    // The output head's types (q4_1 repacked, q6_k as packed) and a few of the trunk's, with the codebook types whose
+    // grid the kernel stages in threadgroup memory beside its tiles; outputs ragged against a
     // simdgroup's 32, and enough of them that K is not split (the head's 248,320), or few (a few hundred), and a
     // multiple of 32, which splits K among a threadgroup's simdgroups.
     const k = 2048;
     const most = 128;
-    inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16 }) |ty| {
+    inline for (.{ GgmlType.q4_1, GgmlType.q6_k, GgmlType.q8_0, GgmlType.iq4_xs, GgmlType.bf16, GgmlType.iq2_s, GgmlType.iq2_xs, GgmlType.iq3_s }) |ty| {
         for ([_]usize{ 40_000 + 13, 300, 256 }) |n| {
             const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
             defer w.deinit();

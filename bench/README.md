@@ -37,6 +37,7 @@ Useful options (run `--help` for all of them):
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
+| `--endpoint` | `chat` | `completion` sends token ids to `/completion` (see below). |
 | `--drop-reasoning` | off | In the `turns` and `agent` workloads, send each reply back without its `reasoning_content`, as some clients do. |
 | `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
@@ -70,7 +71,10 @@ Each run of a workload sends two streamed requests with the same messages:
 3. If the generation time is shorter than the probe's wall time, the tool does not report the generation
    speed. The generation time is the difference of two requests, and the prompt time varies from run to run.
    When the reply is short, that variation is a large part of the difference. The run then has
-   `generate_tok_s: null` and a `generate_note` that says why.
+   `generate_tok_s: null` and a `generate_note` that says why. This happens at long contexts too, where the
+   prompt takes longer than the reply. If the server sends its own clock (see below), use
+   `server_generate_tok_s` then: the note says so, and the progress line shows that rate in place of the
+   client's.
 
 The server's own clock gives a second pair of rates, when the stream carries a llama-server `timings`
 object (openmx sends one in the last chunk). `server_generate_tok_s` is `predicted_n / predicted_ms` of the
@@ -242,6 +246,32 @@ Limits:
   thought to the end of the call, not the time of each token.
 - The draft counters cover the whole reply, thought and text together.
 
+## The completion endpoint
+
+With `--endpoint completion` the tool does not use `/v1/chat/completions`. It does what an app that keeps token
+ids does:
+
+1. Render each request's messages in the Qwen4 chat protocol, as the engine's renderer (`src/chat.zig`) does.
+   Scaffolding is tokenized with control tokens recognized, message data without.
+2. Tokenize each segment with the server's `/tokenize`.
+3. Send the ids to `/completion`, streamed, with the same seed and sampling fields.
+
+The two endpoints can sample differently, so their rates can differ. The token counts come from the ids: the
+prompt is the ids sent, the reply is the ids received less the stop token. `cached_tokens` is the server's
+`cache_n`. `server_generate_tok_s` is `predicted_n / predicted_ms`, as on the chat endpoint. The tool reads
+the reply's text with the server's `/detokenize` and parses its thought, content and tool calls in the Qwen4
+format. `output_chars` counts that text.
+
+In the `turns` and `agent` workloads, each later turn sends the last turn's prompt and reply ids back as they
+came. Only the end of the reply's turn, the tools' answers (or the user's follow-up) and the generation prompt
+are rendered anew. In the `agent` workload, the thought's tokens are counted from the ids (the ids before
+`</think>`), not estimated by tokenizing the text again, and the thinking and text rates use the time each id
+came. `--drop-reasoning` needs the chat endpoint.
+
+The renderer supports text content only. Its tests check the order of the control tokens against the
+reference encoder's ids in `tests/fixtures/oracle.json`. To check the full ids with a model, run both endpoints
+with the same `--tag` and compare the `prompt_tokens` of each workload: they must be equal.
+
 ## Compare two results
 
 ```sh
@@ -309,3 +339,16 @@ To try the tool by hand, start the fake server in one terminal and run the tool 
 python3 -I bench/fake_server.py --port 8099
 python3 -I bench/bench.py --url http://127.0.0.1:8099 --runs 1
 ```
+
+## Where a forward's time goes by its rows
+
+`bench/profile_rows.py` reads a server log of the bench build run with `OPENMX_PROFILE=1`. It prints, for each
+kernel or weight, the milliseconds of a decode forward at each number of rows, and how much one more row adds.
+Give it a second log from the same build run with `OPENMX_TIMING=1` to scale the profile's milliseconds to the
+real GPU time of each forward. The profile alone runs each dispatch on its own and is 1.3 to 3 times slower.
+
+```sh
+python3 -I bench/profile_rows.py profile.log timing.log --rows 2-5
+```
+
+`--request N` keeps one request's tables. Its tests run without a server: `python3 -I bench/test_profile_rows.py`.
