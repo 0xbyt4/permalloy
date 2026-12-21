@@ -71,7 +71,7 @@ The product build does not read these variables.
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
-| `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. Not measured on a model yet. | exact |
+| `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. Measured once on an M5 Pro with the bench build, `--profile fast` and `bench/bench.py` at temperature 0: prose was faster with it, copy was not slower. The `fast` profile does not set it yet. | exact |
 | `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed` or `stepwise`. The product build always uses `fixed`. | exact |
 | `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
 | `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
