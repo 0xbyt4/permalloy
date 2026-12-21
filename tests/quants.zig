@@ -1083,6 +1083,169 @@ test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 
     };
 }
 
+test "OPENMX_GDN_LAZY: forwards that log GatedDeltaNet's updates give the outputs and states of those that write every row's state, bit for bit: cut-backs, a full log, copies, a chunk's start, a state put back" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(48);
+    const rng = prng.random();
+    // Two GatedDeltaNet layers of the model's key dim, fewer heads.
+    var hp: openmx.model.Hparams = undefined;
+    hp.layers = 2;
+    hp.interval = 4;
+    hp.nk = 2;
+    hp.nv = 4;
+    hp.dk = 128;
+    hp.taps = 4;
+    hp.ple_taps = 2;
+    hp.ngram = 1;
+    hp.hc = 1;
+    hp.dim = 2;
+    var md: openmx.model.Model = undefined;
+    md.hp = hp;
+    md.dev = g.dev;
+    md.ker = g.ks;
+    md.slots = 3;
+    md.gdn_lazy = true;
+    md.settle = null;
+    md.settle_ctl = null;
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const most = 5;
+    const xs = (2 * nk + 2 * nv) * dk;
+    const layers = 2;
+    const layer = hp.gdnBytes();
+    const whole = hp.gdnState();
+    const S = struct {
+        fn state(m: *const openmx.model.Model) !openmx.model.State {
+            return .{
+                .gdn = try m.dev.buffer(m.slots * m.hp.gdnState()),
+                .hist = try m.dev.buffer(m.slots * m.hp.histBytes()),
+                .log = try m.dev.buffer(2 * m.hp.gdnLogBytes()),
+                .kv_k = undefined,
+                .kv_v = undefined,
+                .idx_k = undefined,
+                .idx_b = undefined,
+                .far = undefined,
+            };
+        }
+        fn free(st: *openmx.model.State) void {
+            st.gdn.deinit();
+            st.hist.deinit();
+            st.log.deinit();
+        }
+        fn same(a: []const u8, b: []const u8, what: []const u8, round: usize) !void {
+            if (std.mem.eql(u8, a, b)) return;
+            std.debug.print("lazy gdn, round {d}: {s} not the same\n", .{ round, what });
+            return error.TestUnexpectedResult;
+        }
+    };
+    // `full` writes every row's state (its own steps from slot `cur`), `lazy` logs.
+    var full = try S.state(&md);
+    defer S.free(&full);
+    var lazy = try S.state(&md);
+    defer S.free(&lazy);
+    for (full.gdn.as(f32)) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (full.hist.as(f32)) |*v| v.* = rng.float(f32);
+    @memcpy(lazy.gdn.bytes()[0..], full.gdn.bytes());
+    @memcpy(lazy.hist.bytes()[0..], full.hist.bytes());
+    @memset(lazy.log.bytes(), 0xff);
+    const qkvz = try g.dev.buffer(most * xs * 4);
+    defer qkvz.deinit();
+    const ba = try g.dev.buffer(most * 2 * nv * 4);
+    defer ba.deinit();
+    const heads = try g.dev.buffer(nv * 4);
+    defer heads.deinit();
+    for (heads.as(f32)[0..nv]) |*v| v.* = -(rng.float(f32) * 0.1 + 0.01);
+    const w = try g.dev.buffer(dk * 4);
+    defer w.deinit();
+    for (w.as(f32)[0..dk]) |*v| v.* = rng.float(f32) + 0.5;
+    const out = [2]metal.Buffer{ try g.dev.buffer(most * nv * dk * 4), try g.dev.buffer(most * nv * dk * 4) };
+    defer for (out) |b| b.deinit();
+    const ctl = try control(g, 0, 1);
+    defer ctl.deinit();
+    const c = &ctl.as(openmx.model.Ctl)[0];
+    const kept = openmx.model.Recurrent{ .gdn = try g.dev.buffer(whole), .hist = try g.dev.buffer(hp.histBytes()) };
+    defer {
+        kept.gdn.deinit();
+        kept.hist.deinit();
+    }
+    var flushed: usize = 0;
+    var wrapped: usize = 0;
+    var places: [5]usize = @splat(0);
+    for (0..160) |round| {
+        const n: u32 = rng.intRangeAtMost(u32, 1, most);
+        for (qkvz.as(f32)[0 .. most * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+        for (ba.as(f32)[0 .. most * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
+        c.n = n;
+        c.cur = lazy.cur;
+        try std.testing.expectEqual(full.cur, lazy.cur);
+        lazy.logCtl(md.slots, c);
+        if (c.log_flush != 0) flushed += 1;
+        if (c.log_at + c.log_n + n > openmx.model.gdn_log) wrapped += 1;
+        for (0..layers) |i| for ([_]*openmx.model.State{ &full, &lazy }, 0..) |st, mode| {
+            const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
+                .{ .name = "NK", .value = nk },          .{ .name = "NV", .value = nv },   .{ .name = "DK", .value = dk },
+                .{ .name = "XS", .value = xs },          .{ .name = "LANES", .value = 4 }, .{ .name = "LAZY", .value = @intCast(mode) },
+                .{ .name = "LOG", .value = openmx.model.gdn_log }, .{ .name = "SLOTS", .value = @intCast(md.slots) }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
+            }), .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
+            const binds = [_]metal.Buffer{ qkvz, ba, heads, heads, w, st.gdn, out[mode], ctl, st.log };
+            const offs = [_]usize{ 0, 0, 0, 0, 0, i * layer, 0, 0, i * hp.gdnLogBytes() };
+            const count: usize = 8 + mode;
+            try g.run(l, binds[0..count], offs[0..count]);
+            if (mode == 1) try S.same(out[0].bytes()[0 .. n * nv * dk * 4], out[1].bytes()[0 .. n * nv * dk * 4], "outputs", round);
+        };
+        lazy.logged(c, n);
+        // The matvec's conv and the n-gram history go to every slot in both.
+        for (0..@min(n, md.slots)) |m| {
+            for (0..layers) |i| for (nv * dk * dk..layer / 4) |f| {
+                const v = rng.float(f32);
+                full.gdn.as(f32)[(m * whole + i * layer) / 4 + f] = v;
+                lazy.gdn.as(f32)[(m * whole + i * layer) / 4 + f] = v;
+            };
+            for (0..hp.histBytes() / 4) |f| {
+                const v = rng.float(f32);
+                full.hist.as(f32)[m * hp.histBytes() / 4 + f] = v;
+                lazy.hist.as(f32)[m * hp.histBytes() / 4 + f] = v;
+            }
+        }
+        // As many of the rows stand as came, then more as drafts come one at a time, a copy taken before the last.
+        const top: u32 = @intCast(@min(n, md.slots) - 1);
+        const cut = if (n > md.slots) top else rng.intRangeAtMost(u32, 0, top);
+        const first = if (n > md.slots) top else rng.intRangeAtMost(u32, 0, cut);
+        for ([_]u32{ first, cut }) |cur| {
+            full.cur = cur;
+            lazy.cur = cur;
+            const want = full.recurrent(&md, cur);
+            try md.copyState(kept, &lazy);
+            try S.same(want.gdn.bytes()[want.gdn_at..][0..whole], kept.gdn.bytes()[0..whole], "copied state", round);
+            try S.same(want.hist.bytes()[want.hist_at..][0..hp.histBytes()], kept.hist.bytes()[0..hp.histBytes()], "copied history", round);
+        }
+        const way: usize = if (round % 7 == 6) rng.intRangeAtMost(usize, 1, 4) else 0;
+        places[way] += 1;
+        switch (way) {
+            // A chunk forward or a wide round starts from the first slot.
+            1 => for ([_]*openmx.model.State{ &full, &lazy }) |st| try md.toFirst(st),
+            // A mark's or a wide round's saved state is put back.
+            2 => for ([_]*openmx.model.State{ &full, &lazy }) |st| st.restore(&md, kept, 0),
+            3 => for ([_]*openmx.model.State{ &full, &lazy }) |st| md.loadWide(st, kept),
+            // What a twin run kept goes back to its slot.
+            4 => for ([_]*openmx.model.State{ &full, &lazy }) |st| md.putState(st, cut, kept),
+            else => {},
+        }
+        if (way != 0) {
+            const a = full.recurrent(&md, full.cur);
+            try std.testing.expectEqual(full.cur, lazy.cur);
+            try S.same(a.gdn.bytes()[a.gdn_at..][0..whole], lazy.gdn.bytes()[a.gdn_at..][0..whole], "state put in a slot", round);
+            try S.same(a.hist.bytes()[a.hist_at..][0..hp.histBytes()], lazy.hist.bytes()[a.hist_at..][0..hp.histBytes()], "history put in a slot", round);
+        }
+    }
+    try std.testing.expect(flushed > 10 and wrapped > 5);
+    for (places) |p| try std.testing.expect(p > 0);
+}
+
 test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU's token by token: ragged blocks, a keep inside a block, the kept state" {
     const pool = metal.Pool.open();
     defer pool.close();
