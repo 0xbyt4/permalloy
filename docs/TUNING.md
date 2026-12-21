@@ -1,8 +1,6 @@
 # Tuning variables
 
 This page lists every `OPENMX_*` environment variable that the engine reads in `src/`.
-MOTE_* names are still accepted: for each variable the engine reads `OPENMX_<name>` first, then the upstream
-name `MOTE_<name>`.
 Most of them are for measurement work. A normal user needs none of them: use `--profile` and the command-line
 options in the [README](../README.md) instead.
 
@@ -109,7 +107,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 
 | Variable | Default | What it prints or does | Output |
 |---|---|---|---|
-| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance and whether it came. | no output effect |
+| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance, whether it came, the place of the token that came among the head's candidates by chance (0: its best; -1: not among them) and that token's chance under the head. Above temperature 0 only: a greedy draft has one candidate. | no output effect |
 | `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
 | `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
 | `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |

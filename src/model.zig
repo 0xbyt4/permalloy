@@ -13,7 +13,7 @@ const root = @import("root");
 
 /// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
 /// OPENMX_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
-pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
+pub const bench = if (@hasDecl(root, "bench_build")) root.bench_build else true;
 
 /// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
 /// `fast`: `speed_profile` applied at load, which is lossy.
@@ -75,10 +75,10 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
-/// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
 /// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
 pub const RowsAdapt = enum { off, always, greedy };
 
+/// An OPENMX_* knob of the bench build (`os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);
@@ -242,6 +242,8 @@ pub const Clock = struct {
     run_ns: [4]u64 = @splat(0),
     cmdbufs: [4]u64 = @splat(0),
     dispatches: [4]u64 = @splat(0),
+    /// Barriers: dispatches that wait for all before them in their command buffer.
+    barriers: [4]u64 = @splat(0),
     blits: u64 = 0,
     top_ns: u64 = 0,
     tops: u64 = 0,
@@ -1959,9 +1961,9 @@ pub const Model = struct {
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
             if (n == 0) continue;
-            std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each\n", .{
+            std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each, {d:.0} of them behind a barrier\n", .{
                 name, n, per(t.rows[k], n), ms(t.prep_ns[k], n), ms(t.ngrams_ns[k], n), ms(t.embd_ns[k], n), ms(t.encode_ns[k], n),
-                ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n),
+                ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n), per(t.barriers[k], n),
             });
             std.debug.print("timing {s} gaps: ms each: sched {d:.3} (driver {d:.3}) between {d:.3} wake {d:.3}; {d} forwards waited over 1 ms past their GPU time, the most {d:.3} ms\n", .{
                 name, ms(t.sched_ns[k], n), ms(t.driver_ns[k], n), ms(t.between_ns[k], n), ms(t.wake_ns[k], n), t.slow[k], ms(t.worst_ns[k], 1),
@@ -2402,6 +2404,7 @@ pub const Model = struct {
         const t0 = os.nowNs();
         var commit_first: f64 = 0;
         var dispatched: u64 = 0;
+        var barriers: u64 = 0;
         var cmds = md.dev.concurrent();
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
@@ -2435,7 +2438,10 @@ pub const Model = struct {
                 .fixed => |buf| buf,
                 .slot => |field| st.buf(field),
             }, bind.off, bind.index);
-            if (wait) cmds.barrier();
+            if (wait) {
+                cmds.barrier();
+                barriers += 1;
+            }
             wait = false;
             cmds.dispatch(groups, step.launch.group);
             dispatched += 1;
@@ -2478,6 +2484,7 @@ pub const Model = struct {
             clock.run_ns[k] += t_end - t0;
             clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
             clock.dispatches[k] += dispatched;
+            clock.barriers[k] += barriers;
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
             if (trunk) |f| gpu += f.gpuSeconds();
