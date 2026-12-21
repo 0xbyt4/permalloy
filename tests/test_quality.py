@@ -55,6 +55,9 @@ class QualityTest(unittest.TestCase):
         self.assertAlmostEqual(r["copied_tv_mean"], 0.0)
         self.assertAlmostEqual(r["stood_share"], 1 / 3)
         self.assertAlmostEqual(r["stand_chance_mean"], 0.4)
+        # The first head draft goes on with a repeat of 2: lenient there adds 0.3 towards the repeat.
+        self.assertEqual(r["head_in_repeat_rows"], 2)
+        self.assertAlmostEqual(r["head_in_repeat_tv_sum"], 0.3)
 
     def test_lenient_moves_exactly_the_chance_it_adds(self):
         rng = random.Random(7)

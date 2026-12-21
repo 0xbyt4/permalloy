@@ -152,6 +152,7 @@ def pq_rows(lines):
 def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
     rows = tv_sum = tv_max = extra = stood_sum = stand_sum = 0.0
     by_kind = {0: [0, 0.0], 1: [0, 0.0]}
+    in_repeat = [0, 0.0]
     for copied, repeat, stood, draft, p, q, _ in pq_rows(lines):
         # Copied drafts are held to all of q while copy rows are on, as in fast (api.zig speculateAt call); a head
         # draft that goes on with a long repeat of the text too (`sample.share`).
@@ -172,6 +173,10 @@ def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
         stood_sum += stood
         by_kind[copied][0] += 1
         by_kind[copied][1] += d
+        if not copied and 0 < repeat:
+            # Head drafts that go on with a repeat of the text: what the lenient rule adds towards repeating.
+            in_repeat[0] += 1
+            in_repeat[1] += d
     return {
         "rows": int(rows),
         "tv_mean": tv_sum / rows if rows else 0.0,
@@ -183,6 +188,8 @@ def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
         "head_tv_mean": by_kind[0][1] / by_kind[0][0] if by_kind[0][0] else 0.0,
         "copied_rows": by_kind[1][0],
         "copied_tv_mean": by_kind[1][1] / by_kind[1][0] if by_kind[1][0] else 0.0,
+        "head_in_repeat_rows": in_repeat[0],
+        "head_in_repeat_tv_sum": in_repeat[1],
     }
 
 
