@@ -533,7 +533,7 @@ pub const Hparams = struct {
             .picks = try int(f, p ++ "expert_used_count"),
             .ffn = try int(f, p ++ "expert_feed_forward_length"),
             .shared_ffn = try int(f, p ++ "expert_shared_feed_forward_length"),
-            .ple_layer = @intCast((f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0)),
+            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0) orelse return error.BadMetadata) orelse return error.BadMetadata,
             .ngram = try int(f, p ++ "ple.ngram_size"),
             .ple_heads = (try int(f, p ++ "ple.ngram_size") - 1) * try int(f, p ++ "ple.heads_per_ngram"),
             .ple_row = try int(f, p ++ "embedding_length_per_layer_input"),
@@ -547,6 +547,11 @@ pub const Hparams = struct {
         // What the kernels assume beyond their macros.
         if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 8 or hp.hd % 128 != 0 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
             hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram) return error.UnsupportedModel;
+        // `stageNgrams` reads these as unsigned, divides by the sizes, and `loadParams` checks the rows they reach.
+        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return error.BadMetadata;
+        for (0..hp.ple_heads) |h| {
+            if ((hp.sizes.int(h) orelse 0) <= 0 or (hp.offsets.int(h) orelse -1) < 0) return error.BadMetadata;
+        }
         return hp;
     }
 
@@ -554,7 +559,7 @@ pub const Hparams = struct {
     fn compressRatio(ratios: gguf.Array) !usize {
         var ratio: i64 = 0;
         for (0..ratios.len) |i| {
-            const r = ratios.int(i);
+            const r = ratios.int(i) orelse return error.UnsupportedModel;
             if (r != 0 and ratio != 0 and r != ratio) return error.UnsupportedModel;
             if (r != 0) ratio = r;
         }
@@ -1168,6 +1173,12 @@ pub const Model = struct {
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
+        // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
+        if (!table.ty.supported()) return error.UnsupportedModel;
+        for (0..hp.ple_heads) |h| {
+            const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch return error.UnsupportedModel;
+            if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
+        }
         const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
 
         md.* = .{
@@ -2875,16 +2886,16 @@ pub const Model = struct {
         const hp = md.hp;
         const per_order = hp.ple_heads / (hp.ngram - 1);
         for (ids, 0..) |id, m| {
-            var mixed: u64 = @as(u64, md.plain(id)) *% @as(u64, @intCast(hp.mults.int(0)));
+            var mixed: u64 = @as(u64, md.plain(id)) *% @as(u64, @intCast(hp.mults.int(0).?));
             var cut = false;
             for (1..hp.ngram) |back| {
                 const at = past.len + m;
                 var prev: u32 = hp.eos;
                 if (!cut and at >= back) prev = md.plain(if (at - back < past.len) past[at - back] else ids[at - back - past.len]);
                 cut = cut or prev == hp.eos;
-                mixed ^= @as(u64, prev) *% @as(u64, @intCast(hp.mults.int(back)));
+                mixed ^= @as(u64, prev) *% @as(u64, @intCast(hp.mults.int(back).?));
                 for ((back - 1) * per_order..back * per_order) |head| {
-                    md.ngram_rows[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head))) + @as(u64, @intCast(hp.offsets.int(head)));
+                    md.ngram_rows[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head).?)) + @as(u64, @intCast(hp.offsets.int(head).?));
                 }
             }
         }
@@ -3096,6 +3107,13 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "compress ratios that are not integers are refused, not read" {
+    const ints = "\x00\x00\x00\x00\x04\x00\x00\x00";
+    try std.testing.expectEqual(@as(usize, 4), try Hparams.compressRatio(.{ .elem_type = .i32, .len = 2, .bytes = ints }));
+    try std.testing.expectError(error.UnsupportedModel, Hparams.compressRatio(.{ .elem_type = .f32, .len = 2, .bytes = ints }));
+    try std.testing.expectError(error.UnsupportedModel, Hparams.compressRatio(.{ .elem_type = .string, .len = 0, .bytes = "" }));
 }
 
 test "the paging counters read the system's vm statistics in their layout" {
