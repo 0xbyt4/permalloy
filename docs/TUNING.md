@@ -1,0 +1,132 @@
+# Tuning variables
+
+This page lists every `OPENMX_*` environment variable that the engine reads in `src/`.
+MOTE_* names are still accepted: for each variable the engine reads `OPENMX_<name>` first, then the upstream
+name `MOTE_<name>`.
+Most of them are for measurement work. A normal user needs none of them: use `--profile` and the command-line
+options in the [README](../README.md) instead.
+
+## Which build reads what
+
+The repository makes two binaries (see [BUILD.md](BUILD.md)):
+
+- The **product build** (`src/main.zig`). It reads only the four variables in [Read by every build](#read-by-every-build).
+  It ignores all other `OPENMX_*` variables.
+- The **bench build** (`src/bench.zig`). It reads all variables on this page.
+  It starts with the `exact` profile, so the variables alone decide how it runs.
+  With `--profile fast`, the values of the `fast` profile replace the variables that the profile sets.
+
+The kernel tests (`tests/quants.zig`) read the variables of the bench build too.
+
+## Words in the tables
+
+| Word | Meaning |
+|---|---|
+| exact | The variable does not change the output distribution of the model. Drafts are verified, so draft settings change speed only. |
+| lossy | The variable changes the output distribution. |
+| wrong output | The variable breaks the output on purpose, to measure the time of one part. Use it for measurement only. |
+| no output effect | The variable prints data or changes thread or wait behaviour only. |
+
+The `fast` column gives the value that `--profile fast` sets (`model.speed_profile` in `src/model.zig`).
+"-" means that the profile does not set the variable.
+
+## Read by every build
+
+| Variable | Default | What it does | Output | `fast` |
+|---|---|---|---|---|
+| `OPENMX_NO_WARM` | unset | When set, the engine does not read the n-gram table into the file cache after the load. Same as `--no-warm`. | no output effect | - |
+| `OPENMX_NO_COPY` | unset | When set, the engine makes no drafts copied from the text. Same as `--no-copy`. | exact | - |
+| `OPENMX_TIMING` | unset | When set, the engine prints where the time of each request goes, by kind of forward and per reply token. It also runs an extra reference pass of the output projection, so it adds work. | no output effect | - |
+| `OPENMX_PROFILE` | unset | When set, the engine prints the GPU time of each kernel. It runs every dispatch as its own command buffer, so it makes the engine slower. | no output effect | - |
+
+## Profile settings
+
+These variables set the same values that the `fast` profile sets. In the bench build they let you try other values.
+
+| Variable | Default | What it does | Output | `fast` |
+|---|---|---|---|---|
+| `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx` and `out` (the output head). | lossy | `out=q4_1` |
+| `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. | lossy below 1 | 0.5 |
+| `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
+| `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel. | exact | `attn_qkv_gate,attn_q.,output.weight` |
+| `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | exact | 3 |
+| `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 5 |
+| `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
+| `OPENMX_COPY` | unset | When set, a forward with a set row count takes its drafts from the text where the text repeats. | exact | on |
+| `OPENMX_COPY_WINDOW` | 8192 | How far back, in tokens, the source of a copied draft may lie. | exact | 1048576 |
+| `OPENMX_DRAFT_SHORT` | 98304 | The MTP head drafts only over token ids below this value (and the special tokens). 0: over every id. | exact | 32768 |
+| `OPENMX_DRAFT_SEEN` | 0 | The draft shortlist also holds up to this many ids above `OPENMX_DRAFT_SHORT` that the conversation already has. | exact | 2048 |
+| `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
+| `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
+
+The project counts three parts of the `fast` profile as lossy: the output head repack, lenient acceptance and
+wide copy rounds. It counts all other parts as exact.
+
+## Bench-only variables
+
+The product build does not read these variables.
+
+### Drafting and scheduling
+
+| Variable | Default | What it does | Output |
+|---|---|---|---|
+| `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
+| `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed`, `stepwise` or `old`. The product build always uses `fixed`. | exact |
+| `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
+| `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
+| `OPENMX_BANK_ONCE` | unset | An expert bank reads each expert once for all tokens of a forward that picked it. It was slower on the M5 Pro. | exact |
+| `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
+| `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
+
+### Model changes
+
+| Variable | Default | What it does | Output |
+|---|---|---|---|
+| `OPENMX_PICKS` | the model's | The number of experts per token, when lower than the model's. | lossy |
+| `OPENMX_PICK_MIN` | 0 | An expert whose routing weight is under this many 1024ths is left out. | lossy |
+| `OPENMX_PICK_NORM` | unset | With `OPENMX_PICK_MIN`: the remaining routing weights are scaled to sum to 1 again. | lossy |
+| `OPENMX_SKIP` | unset | Step-name prefixes, separated by commas, that a decode forward leaves out. | wrong output |
+
+### Kernel layout
+
+| Variable | Default | What it does | Output |
+|---|---|---|---|
+| `OPENMX_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
+| `OPENMX_TILE_TM` | 8 | The rows that one `dense_tile` multiply takes. | not checked |
+| `OPENMX_TILE_LO` | unset | A tile's rows run twice: as halfs, and as what the halfs left out. | not checked |
+| `OPENMX_TILE_SPLIT` | 8 | The most simdgroups that split the K dimension of a `dense_tile` weight with few rows. | not checked |
+| `OPENMX_TILE_WIDE` | 1024 | The most simdgroups of one `dense_tile` weight when K is split. | not checked |
+| `OPENMX_TILE_UPS` | 2 | The 32-weight units of one `dense_tile` step. | not checked |
+| `OPENMX_TILE_REG` | unset | Uses the `dense_reg` kernel (operands from registers) where it fits. | not checked |
+| `OPENMX_TILE_RP` | unset | The tile multiply runs at reduced precision. | lossy |
+| `OPENMX_TILE_DBG` | 0 | Measurement only: 1 skips the multiply, 2 skips the decode. | wrong output when not 0 |
+| `OPENMX_MV_COLS_ROWS` | 1 with matrix units, else 2 | The most activation rows of the column-major matvec walk. | not checked |
+| `OPENMX_MV_RPT` | depends on the shape | Weight rows per simdgroup of a plain matvec of more than one row. | not checked |
+
+"Not checked" means that this page does not claim the result is bit-identical. These variables change how a
+kernel adds its numbers, and nobody measured the effect for this page.
+
+### Logs and evidence (printed to stderr)
+
+| Variable | Default | What it prints or does | Output |
+|---|---|---|---|
+| `OPENMX_DRAFTLOG` | unset | A line per verified draft of the head: its place, its chance, the head's best chance and whether it came. | no output effect |
+| `OPENMX_PQLOG` | unset | A line per verified draft: p(draft), q(draft), the sum of min(p, q) and whether it stood. | no output effect |
+| `OPENMX_CANDLOG` | unset | A line per picked token with the candidates it was picked from. | no output effect |
+| `OPENMX_TWIN` | unset | Before each 2-row decode forward, runs the same rows as two 1-row forwards and compares the logits bit for bit. | no output effect (slower) |
+| `OPENMX_WIDE_TWIN` | unset | Before each wide round, runs its read-out rows on the row family and compares the logits. | no output effect (slower) |
+| `OPENMX_SHORTCHECK` | unset | Runs each shortlist draft pass again over the full head and compares the two. | no output effect (slower) |
+| `OPENMX_SHARE` | unset | Counts on the GPU how many distinct experts the rows of a decode forward pick in each layer. | no output effect |
+
+### Sampling
+
+| Variable | Default | What it does | Output |
+|---|---|---|---|
+| `OPENMX_DRY` | unset | `multiplier,base,allowed,open,close`: DRY repeat-penalty settings for requests that do not set `dry_multiplier`. | changes sampling like the request fields |
+
+## Other variables
+
+- `OPENMX_NO_DP4A` is read only by the CUDA backend (`src/kernels.zig`). openmx builds only for Metal, so it has
+  no effect.
+- `OPENMX_TEST_GGUF` is read by the kernel tests (`tests/quants.zig`), not by the engine. Set it to the first file
+  of a model to add tests on real tensors.

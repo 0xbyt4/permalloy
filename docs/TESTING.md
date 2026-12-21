@@ -1,0 +1,69 @@
+# Testing
+
+There are two groups of tests:
+
+- Tests that need no model. Run them before every commit. They take minutes.
+- Tests that need the model files, and some of them other programs. Run them when you change the model code,
+  the kernels, the server or the sampler.
+
+Build commands and the Zig version are in [BUILD.md](BUILD.md).
+
+## Tests without a model
+
+```sh
+./build.sh test      # unit tests on the CPU
+./build.sh kernels   # kernel tests on the GPU
+```
+
+### `./build.sh test`
+
+Unit tests in the source files. No model, no GPU.
+
+A Zig test binary runs the tests of every file that its root file uses.
+The script builds three test binaries:
+
+| Root | Tests that run |
+|---|---|
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, penalties. `sample.zig`: the sampler and the draft acceptance rule. `vision.zig`: picture size limits. |
+| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `sample.zig` again. |
+| `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
+
+The tests in `state.zig` run the real slot loop over a fake model, so they need no GPU.
+
+### `./build.sh kernels`
+
+`tests/quants.zig` runs every quantization type through every kernel shape on the GPU.
+It compares each result with a CPU reference.
+The weights come from `tests/fixtures/*.bin`.
+No model file is read.
+
+One case reads rows from a real model file.
+It is skipped unless `OPENMX_TEST_GGUF` names the first file of a model:
+
+```sh
+OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
+```
+
+### Settings that change the unit tests
+
+The test binaries read the `OPENMX_*` environment variables, as the bench build does.
+For example, `OPENMX_LENIENT` changes the draft acceptance rule.
+Run the tests with no `OPENMX_*` variable set.
+
+## Tests that need the model
+
+These scripts take the path of the model's first file.
+Each one builds the bench build first (`./build.sh bench`) and uses `out/openmx-bench`.
+With no `OPENMX_*` variable set, the bench build has no lossy setting.
+
+| Script | What it checks | What it needs besides the model |
+|---|---|---|
+| `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, the chat API end to end (`tests/api.py`), and the terminal agent on one small task | `curl` and `python3`. Ports 8794 and 8795 must be free. |
+| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `torch`, `transformers` and `pillow` for the vision part |
+| `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | llmprobe and mlx-serve (`LLMPROBE`, `MLX_SERVE` name them) |
+
+`tests/gen_oracle.py` makes `tests/fixtures/oracle.json` again from the model release's tokenizer.
+It needs `tiktoken`. You need it only when the tokenizer or the chat template changes.
+
+The servers that these scripts start listen on 127.0.0.1 only.
+They write their logs to `/tmp/openmx-*.log`.

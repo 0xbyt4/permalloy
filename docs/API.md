@@ -375,8 +375,9 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
 - There is an entry for every generated token: thought tokens, answer tokens, tool call tokens and control
   tokens (for example `</think>`). So the entries do not line up with `content` alone.
 - In a stream, each chunk carries the entries of the tokens since the chunk before it.
-- With the speed profile, the output head is requantized to q4_1 at load. The log probabilities then come
-  from that head, not from the head in the model file.
+- With the `fast` profile (the default), the output head is requantized to q4_1 at load. The log probabilities
+  then come from that head, not from the head in the model file. With `--profile exact` they come from the
+  head in the model file.
 
 ### Images
 

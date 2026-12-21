@@ -74,7 +74,7 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
-/// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
+/// An OPENMX_* knob of the bench build (or its older OPENMX_* name, `os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);

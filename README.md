@@ -108,7 +108,7 @@ value wins when both are set.
 |---|---|
 | `--profile exact\|fast` | the profile; `fast` unless given |
 | `--port N` | the API port; 8080 unless given |
-| `--ctx N` | the context in tokens; as many as the memory holds unless given, 131072 at most |
+| `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
 | `--ple <file>` | the n-gram table, when the engine does not find it on its own |
 | `--no-vision` | do not load the vision tower: text only |
@@ -151,8 +151,15 @@ We did not measure:
 - any other model or quant
 - the `exact` profile
 
-These numbers are true only under the conditions above. To measure your own machine, use the tool in
-[bench/](bench/).
+These numbers are true only under the conditions above. The record of these runs does not say whether the
+engine's extra timing pass (`OPENMX_TIMING`) was on. We will measure again on the release build before the
+first release.
+
+To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
+speed for four public workloads: prose, code, a tool call that copies a file, and a long context. The table
+above was not made with this tool: it came from earlier runs with other prompts. Thus a result of
+`bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
+run `bench/bench.py` on each with the same options.
 
 mote's own README reports measurements on other Macs and other quants. Those are mote's numbers, not
 ours. See the [mote repository](https://github.com/ddalcu/mote).
