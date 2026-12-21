@@ -3,8 +3,8 @@
     python3 -I bench/fake_server.py [--port 8099] [--prompt-tok-s 2000] [--generate-tok-s 100]
 
 It counts one token per word, sleeps as long as a server with the given speeds would take, and streams
-made-up words. With `tools` in the request it answers with one `write_file` call, sent whole at the end
-as openmx sends tool calls. Its prefix cache works as openmx's: a prompt's tokens that equal the start of an
+made-up words. With `tools` in the request it answers with one call of the first tool, sent whole at the
+end as openmx sends tool calls. `POST /tokenize` counts the words of `content`, unless `no_tokenize`. Its prefix cache works as openmx's: a prompt's tokens that equal the start of an
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
 the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
@@ -75,9 +75,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         cfg = self.server.cfg
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/tokenize"):
             return self._json(404, {"error": {"message": "not found"}})
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if self.path == "/tokenize":
+            if cfg.get("no_tokenize"):
+                return self._json(404, {"error": {"message": "not found"}})
+            return self._json(200, {"tokens": list(range(len(words(body.get("content")))))})
         if cfg.get("key") and self.headers.get("Authorization") != f"Bearer {cfg['key']}":
             return self._json(401, {"error": {"message": "bad key"}})
         messages = body["messages"]
@@ -90,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         thought = min(limit, cfg["reasoning_tokens"])
         made = min(limit - thought, cfg["reply_tokens"])
         tools = bool(body.get("tools"))
+        tool_name = tools and body["tools"][0]["function"]["name"]
         include_usage = (body.get("stream_options") or {}).get("include_usage", False)
 
         self.send_response(200)
@@ -119,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({"content": f"w{i} "})
         if tools:
             args = json.dumps({"path": "shop/inventory.py", "content": " ".join(made_words)})
-            call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": "write_file", "arguments": args}}
+            call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": tool_name, "arguments": args}}
             reply["tool_calls"] = [call]
             chunk({"tool_calls": [call]})
         # What the cache keeps: the prompt, then the reply as a client sends it back (its role is the prompt's
@@ -154,7 +159,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(
-    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0, timings=False
+    port=0,
+    prompt_tok_s=2000.0,
+    generate_tok_s=100.0,
+    reply_tokens=40,
+    key=None,
+    no_usage=False,
+    drafts=False,
+    reasoning_tokens=0,
+    timings=False,
+    no_tokenize=False,
 ):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -168,6 +182,7 @@ def serve(
         "drafts": drafts,
         "reasoning_tokens": reasoning_tokens,
         "timings": timings,
+        "no_tokenize": no_tokenize,
     }
     server.lock = threading.Lock()
     server.kept = []
