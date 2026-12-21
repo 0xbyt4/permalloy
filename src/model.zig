@@ -76,6 +76,9 @@ pub const speed_profile = struct {
 };
 
 /// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
+/// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
+pub const RowsAdapt = enum { off, always, greedy };
+
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);
@@ -982,8 +985,9 @@ pub const Model = struct {
     chain: f32 = 0,
     /// OPENMX_ROWS_ADAPT (bench): the set rows (OPENMX_ROWS or the profile's) are the most a decode forward takes;
     /// the slot fills only as many with the head's drafts as its measured rates and times pay for
-    /// (`state.Slot.next`). Off: every such forward takes the set rows.
-    rows_adapt: bool = false,
+    /// (`state.Slot.next`). Off: every such forward takes the set rows. OPENMX_ROWS_ADAPT=greedy: only while the
+    /// drafts are not drawn (temperature 0, or OPENMX_SPEC=0); any other value: always.
+    rows_adapt: RowsAdapt = .off,
     draft_log: bool = false,
     /// Bench evidence dumps, to stderr. OPENMX_TWIN: before each 2-row decode forward, the same token and draft run as
     /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
@@ -1083,7 +1087,7 @@ pub const Model = struct {
         md.spin = knob("OPENMX_SPIN") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        md.rows_adapt = knob("OPENMX_ROWS_ADAPT") != null;
+        if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
