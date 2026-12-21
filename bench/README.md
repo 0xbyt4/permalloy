@@ -194,7 +194,9 @@ and `turn2_prompt_s`, then B / A of the medians. The last
 column says `overlap` when the two ranges overlap: the difference is then within the run-to-run spread, and
 more runs are needed before you call it a gain or a loss. `apart` means the ranges do not overlap. The command
 prints a note when the two results used a different `--seed`, `--temperature`, `--top-p`, `--top-k`,
-`--samplers` or `--thinking`.
+`--samplers` or `--thinking`. It prints a warning when they used a different `--context-records` or
+`--long-records`: the prompt length changes the rates themselves, so the two results are not comparable. A
+result without `context_records` (made before that option) counts as 0.
 
 When you publish a result, also state the machine, its memory, the operating system, the model file and
 the server's options. A number without these conditions cannot be compared.

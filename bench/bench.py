@@ -640,6 +640,12 @@ def compare(path_a, path_b, out):
     settings = ("seed", "temperature", "top_p", "top_k", "samplers", "thinking")
     if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
         out("note: the two results were made with different --seed, --temperature, --top-p, --top-k, --samplers or --thinking")
+    # The prompt's length changes the rates themselves: a longer context makes every step slower.
+    size = {"context_records": 0, "long_records": None}
+    differ = [k for k, missing in size.items() if a.get(k, missing) != b.get(k, missing)]
+    if differ:
+        shown = ", ".join(f"--{k.replace('_', '-')} {a.get(k, size[k])} vs {b.get(k, size[k])}" for k in differ)
+        out(f"warning: the two results were made at different context lengths ({shown}); their rates are not comparable")
     out("")
     out(f"{'workload':9} {'rate':21} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
 
