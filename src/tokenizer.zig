@@ -120,6 +120,24 @@ pub const Tokenizer = struct {
 
     const none = std.math.maxInt(u32);
 
+    /// A tokenizer for tests, with no model file: ids 0-255 are the single bytes, then `merges` in rank order, then
+    /// `controls`. `a` must outlive it (an arena).
+    pub fn forTests(a: std.mem.Allocator, merges: []const []const u8, controls: []const []const u8) !Tokenizer {
+        var t = Tokenizer{ .tokens = try a.alloc([]const u8, 256 + merges.len + controls.len) };
+        for (0..256) |b| {
+            const one = try a.alloc(u8, 1);
+            one[0] = @intCast(b);
+            t.tokens[b] = one;
+        }
+        for (merges, 256..) |m, id| t.tokens[id] = m;
+        for (t.tokens[0 .. 256 + merges.len], 0..) |text, id| try t.ranks.put(a, text, @intCast(id));
+        for (controls, 256 + merges.len..) |c, id| {
+            t.tokens[id] = c;
+            try t.specials.put(a, c, @intCast(id));
+        }
+        return t;
+    }
+
     /// The same merges for a long piece (a page of one repeated character would cost the scan above a quadratic
     /// pass): candidate pairs in a heap by (rank, position), stale ones skipped as they surface.
     fn bpeLong(self: *const Tokenizer, gpa: std.mem.Allocator, piece: []const u8, out: *std.ArrayList(u32)) !void {
@@ -280,4 +298,114 @@ fn pieceEnd(text: []const u8, pos: usize) usize {
     if (last_newline_end != 0) return last_newline_end;
     if (count > 1 and p < text.len) return last_start;
     return p;
+}
+
+fn repeat(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
+    const out = try a.alloc(u8, s.len * n);
+    for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+    return out;
+}
+
+/// The pieces the pre-tokenizer cuts `text` into, joined by `|`.
+fn piecesOf(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const end = pieceEnd(text, pos);
+        if (pos > 0) try out.append(a, '|');
+        try out.appendSlice(a, text[pos..end]);
+        pos = end;
+    }
+    return out.items;
+}
+
+test "the pre-tokenizer cuts text as the qwen4 split pattern does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "Hello world", "Hello| world" },
+        // Contractions, also in capitals, and the long s that folds to s.
+        .{ "it's we'LL I'VE x'\u{17F}", "it|'s| we|'LL| I|'VE| x|'\u{17F}" },
+        // A space before a word stays with it; the last of several spaces goes with the next word.
+        .{ "a   b", "a|  | b" },
+        .{ "a   ", "a|   " },
+        // Newlines: a whitespace run ends at its last newline.
+        .{ "a\n\nb", "a|\n\n|b" },
+        .{ "a \t\n  b", "a| \t\n| | b" },
+        .{ "x\r\ny", "x|\r\n|y" },
+        // Numbers go one digit a piece, also other scripts' digits.
+        .{ "v12", "v|1|2" },
+        .{ "\u{663}\u{664}", "\u{663}|\u{664}" },
+        // Punctuation takes one space before it and the newlines after it; one may lead a run of letters.
+        .{ "f(x) {\n\n}", "f|(x|)| {\n\n|}" },
+        .{ " !!\n\nok", " !!\n\n|ok" },
+        // Letters outside ASCII: with a caron, a stroke, a tilde and a horn.
+        .{ "\u{10C}\u{142}\u{F1}\u{1B0} \u{10C}x", "\u{10C}\u{142}\u{F1}\u{1B0}| \u{10C}x" },
+        // A combining mark stays with its letter; a mark can start a run.
+        .{ "e\u{301}t\u{301}", "e\u{301}t\u{301}" },
+        .{ "\u{301}a", "\u{301}a" },
+        // Han letters are one run; emoji are symbols, cut from the letters before them.
+        .{ "\u{4E2D}\u{6587}ok", "\u{4E2D}\u{6587}ok" },
+        .{ "hi\u{1F44D}\u{1F3FD}!", "hi|\u{1F44D}\u{1F3FD}!" },
+        // One non-letter may lead a run of letters (an underscore, a quote).
+        .{ "_tmp \"q\"", "_tmp| \"|q|\"" },
+        // An invalid byte reads as U+FFFD, a symbol: it may lead a letter run.
+        .{ "a\xffb \xff", "a|\xffb| \xff" },
+        .{ "\xc3", "\xc3" },
+    };
+    for (cases) |c| try std.testing.expectEqualStrings(c[1], try piecesOf(a, c[0]));
+}
+
+test "encode: control tokens only where allowed, merges by rank, long pieces the same as short ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 256 "ab", 257 "cd", 258 "abcd", 259 " ab"; 260 <|im_end|>, 261 <think>.
+    const t = try Tokenizer.forTests(a, &.{ "ab", "cd", "abcd", " ab" }, &.{ "<|im_end|>", "<think>" });
+    var out: std.ArrayList(u32) = .empty;
+
+    try t.encode(a, "xabcdx ab", false, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 'x', 258, 'x', 259 }, out.items);
+
+    // A control token's text in data is plain bytes; in scaffolding it is the token, even inside other '<'.
+    out.clearRetainingCapacity();
+    try t.encode(a, "<|im_end|>", false, &out);
+    try std.testing.expectEqual(@as(usize, 10), out.items.len);
+    try std.testing.expect(std.mem.indexOfScalar(u32, out.items, 260) == null);
+    out.clearRetainingCapacity();
+    try t.encode(a, "<<|im_end|>><think", true, &out);
+    try std.testing.expectEqualSlices(u32, &.{ '<', 260, '>', '<', 't', 'h', 'i', 'n', 'k' }, out.items);
+
+    // The heap path (128 bytes and more) gives the merges the scan gives.
+    for ([_]usize{ 63, 64, 65, 300 }) |pairs| {
+        out.clearRetainingCapacity();
+        const text = try repeat(a, "ab", pairs);
+        try t.encode(a, text, false, &out);
+        try std.testing.expectEqual(pairs, out.items.len);
+        for (out.items) |id| try std.testing.expectEqual(@as(u32, 256), id);
+    }
+    out.clearRetainingCapacity();
+    const word = try std.mem.concat(a, u8, &.{ try repeat(a, "abcd", 40), "a" });
+    try t.encode(a, word, false, &out);
+    try std.testing.expectEqual(@as(usize, 41), out.items.len);
+    try std.testing.expectEqual(@as(u32, 'a'), out.items[40]);
+}
+
+test "encode then decode gives the bytes back, also for text that is not UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try Tokenizer.forTests(a, &.{ "ab", " ab", "\xc5\x82" }, &.{"<|im_end|>"});
+    const texts = [_][]const u8{
+        "",                       " ",                                                           "\n\n\n",                                      "\u{10C}\u{142} \u{F1}", "\xff\xfe\xc3", "\xed\xa0\x80 surrogate", "<|im_end|>",
+        try repeat(a, "a", 1000), try std.mem.concat(a, u8, &.{ try repeat(a, " ", 200), "x" }), "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+    };
+    for (texts) |text| for ([_]bool{ false, true }) |allow| {
+        var out: std.ArrayList(u32) = .empty;
+        try t.encode(a, text, allow, &out);
+        var back: std.ArrayList(u8) = .empty;
+        for (out.items) |id| try back.appendSlice(a, t.tokens[id]);
+        try std.testing.expectEqualStrings(text, back.items);
+    };
 }
