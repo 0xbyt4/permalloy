@@ -241,6 +241,8 @@ pub const Pos = [3]u32;
 /// OPENMX_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
 /// and per reply token (`Run.next`). Printed and reset after each request.
 pub const Clock = struct {
+    /// The kinds of forward the counters are kept by (`kind`).
+    const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
     on: bool = false,
     forwards: [4]u64 = @splat(0),
     rows: [4]u64 = @splat(0),
@@ -335,6 +337,64 @@ pub const WideStats = struct {
 /// The QoS class a thread asks for with OPENMX_QOS=ui (sys/qos.h), once per thread.
 const qos_user_interactive: c_uint = 0x21;
 threadlocal var qos_set = false;
+/// OPENMX_STALLS: the system's page-ins, swap-ins and decompressions (host_statistics64, HOST_VM_INFO64) and this
+/// process's major faults (getrusage), to tell a stall that waited on memory from one that waited on the GPU.
+const Paging = struct {
+    pageins: u64 = 0,
+    swapins: u64 = 0,
+    decompressions: u64 = 0,
+    majflt: u64 = 0,
+
+    /// mach/vm_statistics.h `vm_statistics64`, in its order.
+    const VmStats = extern struct {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    };
+    const host_vm_info64: c_int = 4;
+    extern "c" fn mach_host_self() c_uint;
+    extern "c" fn host_statistics64(host: c_uint, flavor: c_int, info: *VmStats, count: *c_uint) c_int;
+
+    fn now() Paging {
+        var out = Paging{};
+        var vm: VmStats = undefined;
+        var count: c_uint = @sizeOf(VmStats) / @sizeOf(c_int);
+        if (host_statistics64(mach_host_self(), host_vm_info64, &vm, &count) == 0) {
+            out.pageins = vm.pageins;
+            out.swapins = vm.swapins;
+            out.decompressions = vm.decompressions;
+        }
+        const ru = std.posix.getrusage(std.posix.rusage.SELF);
+        out.majflt = @intCast(ru.majflt);
+        return out;
+    }
+
+    fn since(a: Paging, b: Paging) Paging {
+        return .{ .pageins = a.pageins -| b.pageins, .swapins = a.swapins -| b.swapins, .decompressions = a.decompressions -| b.decompressions, .majflt = a.majflt -| b.majflt };
+    }
+};
+
 extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
 extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, relative: *c_int) c_int;
 
@@ -994,6 +1054,10 @@ pub const Model = struct {
     qos: bool = false,
     /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
+    /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
+    /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
+    /// it waited (0: off).
+    stall_ms: u64 = 0,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
@@ -1135,6 +1199,7 @@ pub const Model = struct {
         }
         md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("OPENMX_SPIN") != null;
+        if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -2072,7 +2137,7 @@ pub const Model = struct {
         const t = &clock;
         // The bench build's check of the GPU's speed (a slow period shows apart from code changes).
         if (bench) md.reference() catch {};
-        const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
+        const names = Clock.names;
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
             if (n == 0) continue;
@@ -2649,6 +2714,7 @@ pub const Model = struct {
         const commit_last = metal.hostSeconds();
         cmds.commit();
         const t_commit = os.nowNs();
+        const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
         // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
         // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
@@ -2699,6 +2765,12 @@ pub const Model = struct {
             clock.wake_ns[k] += ns(woke - last.gpu_end);
             const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
             if (extra > 1_000_000) clock.slow[k] += 1;
+            if (md.stall_ms != 0 and extra >= md.stall_ms * 1_000_000) {
+                const d = Paging.now().since(paged);
+                std.debug.print("stall {s}: {d} rows, waited {d:.1} ms past its {d:.3} ms of GPU (sched {d:.1}, driver {d:.1}); while waiting: system page-ins {d}, swap-ins {d}, decompressions {d}; this process's major faults {d}\n", .{
+                    Clock.names[k], n, @as(f64, @floatFromInt(extra)) / 1e6, gpu * 1e3, (head.gpu_start - (if (first != null) commit_first else commit_last)) * 1e3, (head.gpu_start - head.kernel_start) * 1e3, d.pageins, d.swapins, d.decompressions, d.majflt,
+                });
+            }
             clock.worst_ns[k] = @max(clock.worst_ns[k], extra);
             if (k == 0 and n <= slots) {
                 clock.by_rows[n - 1] += 1;
@@ -3001,4 +3073,17 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "the paging counters read the system's vm statistics in their layout" {
+    const a = Paging.now();
+    var vm: Paging.VmStats = undefined;
+    var count: c_uint = @sizeOf(Paging.VmStats) / @sizeOf(c_int);
+    try std.testing.expectEqual(@as(c_int, 0), Paging.host_statistics64(Paging.mach_host_self(), Paging.host_vm_info64, &vm, &count));
+    // The kernel fills the whole struct (HOST_VM_INFO64_COUNT), and its page counts fit in physical memory.
+    try std.testing.expectEqual(@as(c_uint, @sizeOf(Paging.VmStats) / @sizeOf(c_int)), count);
+    const pages = @as(u64, vm.free_count) + vm.active_count + vm.inactive_count + vm.wire_count;
+    try std.testing.expect(pages > 0 and pages * std.heap.pageSize() <= try std.process.totalSystemMemory());
+    const b = Paging.now();
+    try std.testing.expect(b.pageins >= a.pageins and b.majflt >= a.majflt);
 }
