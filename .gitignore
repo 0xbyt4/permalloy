@@ -1,4 +1,12 @@
+# Build output
+/out/
+/.out/
+/zig-out/
 /mote
-# The pinned Zig, downloaded by build.sh
+/openmx
+# Zig caches
+.zig-cache/
+/zig-cache/
+# A Zig toolchain unpacked into the repository
 /.zig-toolchain
 .DS_Store
