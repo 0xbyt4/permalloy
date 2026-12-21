@@ -16,7 +16,13 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
 ## Requirements
 
 - An Apple Silicon Mac. We measured openmx on one machine only: see [Measurements](#measurements).
+  [docs/HARDWARE.md](docs/HARDWARE.md) tells what the engine assumes about M1 to M4 GPUs and how it
+  divides the memory.
+- macOS 27. This is the only version that we tested. We do not know the minimum version yet: the engine
+  needs a Metal compiler that accepts Metal Shading Language 4.0.
 - Zig 0.17.1, installed before you build. The build script does not download anything.
+- The Xcode Command Line Tools, for the system frameworks and the linker.
+  [docs/BUILD.md](docs/BUILD.md) tells how to install Zig.
 - About 57.4 GB of free disk space for the model files.
 - Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB.
 
