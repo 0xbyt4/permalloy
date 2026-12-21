@@ -119,7 +119,7 @@ same command again (`--continue-at -`).
 5. Start the engine with the path of part 1:
 
    ```sh
-   mote ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
    ```
 
 The folder name `~/models/qwen4-gsq-rco` is an example. Any folder works, if the three files keep this layout.

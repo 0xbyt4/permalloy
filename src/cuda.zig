@@ -5,7 +5,7 @@
 //! writes is a `hostBuffer` (pinned memory beside the device copy), and `publish` / `fetch` move the part of it
 //! that changed, in order with the launches (on Metal they do nothing).
 //!
-//! Compiled kernels are kept as cubins in ~/.cache/mote, named by a hash of their source, macros and the compiler.
+//! Compiled kernels are kept as cubins in ~/.cache/openmx, named by a hash of their source, macros and the compiler.
 const std = @import("std");
 const os = @import("os.zig");
 

@@ -11,7 +11,7 @@ const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const root = @import("root");
 
-/// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how mote runs are read, and
+/// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
 /// OPENMX_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
 pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
 
