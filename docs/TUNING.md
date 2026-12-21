@@ -44,7 +44,7 @@ These variables set the same values that the `fast` profile sets. In the bench b
 
 | Variable | Default | What it does | Output | `fast` |
 |---|---|---|---|---|
-| `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx` and `out` (the output head). | lossy | `out=q4_1` |
+| `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx` and `out` (the output head). The type `bf16` is exact for an f32 weight whose values are all bf16 values (`router=bf16` for a pack whose router was made from bf16). | lossy, except such a `bf16` | `out=q4_1` |
 | `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. | lossy below 1 | 0.5 |
 | `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
 | `OPENMX_LENIENT_TV` | unset | The most that a lenient row's draw may differ from the model's own distribution (total variation distance, 0 to 1). The lenient rule moves exactly as much probability as it adds to the chance that a draft stands; this caps that added chance on every row. Unset: no cap. When set, every lenient row draws one random number, so a run is not draw for draw the same as one without it, even at a large cap. | lossy, by at most this much a row (it limits `OPENMX_LENIENT`) | unset |
