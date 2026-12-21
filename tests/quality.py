@@ -13,7 +13,8 @@ over the tokens both top 5 lists hold. Its ids file holds token ids separated by
 
 `pq` reads a server log written with OPENMX_PQLOG=1 (bench build) and computes, for each verified draft, the
 distribution the lenient acceptance rule actually draws from against the model's own (`sample.zig`
-`speculateAt`), and their total variation distance. The exact rule gives 0. No model run is needed beyond the one
+`speculateAt`), and their total variation distance. The exact rule gives 0, and so do copied drafts, which fast
+holds to the exact rule. No model run is needed beyond the one
 that wrote the log.
 
 `widetwin` reads a server log written with OPENMX_WIDE_TWIN=1 (bench build) and sums its per-row comparison of
@@ -146,7 +147,9 @@ def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
     rows = tv_sum = tv_max = extra = stood_sum = stand_sum = 0.0
     by_kind = {0: [0, 0.0], 1: [0, 0.0]}
     for copied, repeat, stood, draft, p, q in pq_rows(lines):
-        held = 1.0 if repeat_run and repeat >= repeat_run else lenient
+        # Copied drafts are held to all of q while copy rows are on, as in fast (api.zig speculateAt call); a head
+        # draft that goes on with a long repeat of the text too (`sample.share`).
+        held = 1.0 if copied or (repeat_run and repeat >= repeat_run) else lenient
         total = sum(p.values())
         if total <= 0:
             continue

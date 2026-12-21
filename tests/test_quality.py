@@ -36,21 +36,25 @@ class QualityTest(unittest.TestCase):
         self.assertAlmostEqual(drawn[0], 0.5)
         self.assertAlmostEqual(drawn[1], 0.5)
 
-    def test_report_holds_repeats_to_all_of_q(self):
+    def test_report_holds_repeats_and_copies_to_all_of_q(self):
         lines = [
-            "pq 1 3e-01 1e+00 3e-01 1 2",
+            "pq 0 3e-01 1e+00 3e-01 1 2",
             "pqd 1 0 p 0:0.30000 1:0.70000 q 0:1.00000",
-            "pq 1 3e-01 1e+00 3e-01 0 20",
+            "pq 0 3e-01 1e+00 3e-01 0 20",
             "pqd 2 0 p 0:0.30000 1:0.70000 q 0:1.00000",
+            "pq 1 3e-01 1e+00 3e-01 0 2",
+            "pqd 1 0 p 0:0.30000 1:0.70000 q 0:1.00000",
             "timing tokens: unrelated",
         ]
         r = quality.lenient_report(lines)
-        self.assertEqual(r["rows"], 2)
-        self.assertEqual(r["copied_rows"], 2)
-        self.assertAlmostEqual(r["tv_mean"], 0.15)
+        # A head draft held to half; a head draft past a long repeat and a copied draft held to all of q.
+        self.assertEqual(r["rows"], 3)
+        self.assertEqual((r["head_rows"], r["copied_rows"]), (2, 1))
+        self.assertAlmostEqual(r["tv_mean"], 0.1)
         self.assertAlmostEqual(r["tv_max"], 0.3)
-        self.assertAlmostEqual(r["stood_share"], 0.5)
-        self.assertAlmostEqual(r["stand_chance_mean"], 0.45)
+        self.assertAlmostEqual(r["copied_tv_mean"], 0.0)
+        self.assertAlmostEqual(r["stood_share"], 1 / 3)
+        self.assertAlmostEqual(r["stand_chance_mean"], 0.4)
 
     def test_compare_logits(self):
         exact = quality.parse_logits("0 5 1:-0.1 2:-2.5 3:-3.0 4:-4.0 6:-5.0\n1 1 2:-0.2 1:-1.8 3:-3.0 4:-4.0 6:-5.0\nload 3 ms\n")
