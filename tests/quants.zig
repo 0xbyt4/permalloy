@@ -2,10 +2,10 @@
 //! and (OPENMX_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
 //! Run with `./build.sh kernels`.
 const std = @import("std");
-const mote = @import("mote");
-const quants = mote.quants;
-const metal = mote.metal;
-const kernels = mote.kernels;
+const openmx = @import("openmx");
+const quants = openmx.quants;
+const metal = openmx.metal;
+const kernels = openmx.kernels;
 const GgmlType = quants.GgmlType;
 const gpa = std.testing.allocator;
 
@@ -583,12 +583,12 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
 }
 
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
-    const path = std.mem.span(mote.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
+    const path = std.mem.span(openmx.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
     defer g.deinit();
-    var f = try mote.gguf.File.open(gpa, path);
+    var f = try openmx.gguf.File.open(gpa, path);
     defer f.deinit();
     const page = std.heap.pageSize();
     const shard = try g.dev.bufferNoCopy(f.maps[0][0 .. f.maps[0].len / page * page]);

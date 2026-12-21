@@ -84,7 +84,7 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 ## How to check a new Mac
 
 1. Run the kernel tests. They use synthetic weights and need no model file:
-   `OPENMX_KERNELS=$PWD/kernels zig test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
+   `OPENMX_KERNELS=$PWD/kernels zig test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
 2. Run the engine's `models` command with input from `/dev/null` (for example `out/openmx models </dev/null`). It
    prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
    command goes on to offer a download of more than 15 GB; the redirect skips that question.

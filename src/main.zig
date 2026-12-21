@@ -3,7 +3,7 @@ const std = @import("std");
 /// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how openmx
 /// runs (OPENMX_ROWS, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
 /// the bench build's root.
-pub const mote_bench = false;
+pub const bench_build = false;
 pub const gguf = @import("gguf.zig");
 pub const quants = @import("quants.zig");
 pub const metal = @import("gpu.zig");
@@ -23,7 +23,6 @@ const out = os.out;
 const usage =
     \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
-    \\         --no-agent: accepted for older scripts; it does nothing
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
@@ -97,8 +96,6 @@ pub fn main(init: std.process.Init) !void {
             warm_table = false;
         } else if (std.mem.eql(u8, arg, "--no-copy")) {
             copy_drafts = false;
-        } else if (std.mem.eql(u8, arg, "--no-agent")) {
-            // The terminal agent this flag turned off is gone; older command lines still carry the flag.
         } else {
             i += 1;
             if (i == args.items.len) return out("{s}", .{usage});

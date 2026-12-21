@@ -1,8 +1,6 @@
 # Tuning variables
 
 This page lists every `OPENMX_*` environment variable that the engine reads in `src/`.
-MOTE_* names are still accepted: for each variable the engine reads `OPENMX_<name>` first, then the upstream
-name `MOTE_<name>`.
 Most of them are for measurement work. A normal user needs none of them: use `--profile` and the command-line
 options in the [README](../README.md) instead.
 
