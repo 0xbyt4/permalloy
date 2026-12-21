@@ -1,0 +1,63 @@
+(version 1)
+; sandbox-exec profile for the API server. Everything that no rule below allows is denied.
+;
+; Start (all paths are real paths, without symlinks; see docs/SANDBOX.md):
+;   sandbox-exec -f sandbox/server.sb \
+;     -D BINARY=<the mote binary> -D KERNELS=<its kernels folder> \
+;     -D MODEL_DIR=<a folder that holds the model, the vision tower and the n-gram table> \
+;     -D USER_CACHE="$(getconf DARWIN_USER_CACHE_DIR)" \
+;     <the mote binary> <model.gguf> --port 8080 ...
+(deny default)
+
+; The base rules of a macOS process: dyld, the system libraries and frameworks (read and map), /dev/null, /dev/random,
+; sysctl reads, logging, and lookups of the Mach services that system.sb names.
+(import "system.sb")
+; The GPU: Metal's user clients of the accelerator (IOAccelerator) and IOSurface, and a few graphics Mach services.
+(system-graphics)
+
+; Mach lookups: of the services that system.sb and (system-graphics) allow, deny the ones that the server does not
+; need. What stays: logging, com.apple.bsd.dirhelper (the user's cache folder, where Metal keeps its shader cache)
+; and the user and group lookups. No rule allows any other global service (nsurlsessiond, the pasteboard,
+; LaunchServices, Apple events, the window server, mDNSResponder, tccd, ...), so its lookup is denied.
+(deny mach-lookup
+      (global-name "com.apple.analyticsd" "com.apple.analyticsd.messagetracer" "com.apple.appsleep"
+                   "com.apple.cfprefsd.agent" "com.apple.cfprefsd.daemon" "com.apple.dt.automationmode.reader"
+                   "com.apple.runningboard" "com.apple.secinitd" "com.apple.system.notification_center"
+                   "com.apple.trustd" "com.apple.trustd.agent" "com.apple.xpc.activity.unmanaged"
+                   "com.apple.CARenderServer" "com.apple.CoreDisplay.master" "com.apple.CoreDisplay.Notification"
+                   "com.apple.cvmsServ" "com.apple.gpumemd.source" "com.apple.lsd.mapdb"))
+; system.sb allows the XPC services of every framework that a process loads. Keep only Metal's shader compiler: the
+; engine compiles its kernels from source when it loads.
+(deny mach-lookup (xpc-service-name-prefix ""))
+(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
+
+; Reads: the program, its kernels folder and the model folder. The engine opens the shards after the first, the
+; n-gram table and the vision tower by name inside that folder. No other file outside the system paths of system.sb.
+(allow file-read* (literal (param "BINARY")) (subpath (param "KERNELS")) (subpath (param "MODEL_DIR")))
+; Metadata (stat, no contents) of the folders above the program and above the model folder: Metal looks at the
+; program's folder, and the engine looks for the n-gram table and the vision tower one folder above the model.
+(allow file-read-metadata (path-ancestors (param "BINARY")) (path-ancestors (param "MODEL_DIR")))
+
+; Metal's shader compiler is a service outside this sandbox. It builds the header modules of Metal's standard
+; library in the user's cache folder (com.apple.metalfe); the kernels compile only with those modules. Metal looks at
+; the cache folder (its metadata) and gives the compiler a read-write extension for it. The server itself cannot
+; read or write the folder: the profile honours no extension.
+(allow file-read-metadata (literal (param "USER_CACHE")))
+(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read-write")
+                                         (subpath (string-append (param "USER_CACHE") "/com.apple.metalfe"))))
+
+; No other program: only the binary itself may be exec'd (sandbox-exec execs it). No rule allows a fork, so the
+; agent mode (shell commands) and the model downloader (curl) cannot run.
+(allow process-exec (literal (param "BINARY")))
+
+; The API: accept connections on this Mac's addresses. A listener's replies on the connections it accepted need no
+; outbound rule, and no rule allows an outbound connection to any address, 127.0.0.1 included. A rule cannot name
+; 127.0.0.1 alone ("localhost" is every address of this Mac, its LAN address too), and the sandbox does not check a
+; bind to one of this Mac's addresses: the server itself binds to 127.0.0.1 only (src/http.zig).
+(allow network-inbound (local ip "localhost:*"))
+
+; system.sb lets a process create a file in /cores (a core dump): not this one.
+(deny file-write* (prefix "/cores/"))
+; No rule here allows a file write: the server writes no file. What stays are the writes that system.sb allows to
+; /dev/null, /dev/zero, /dev/fd and /dev/dtracehelper. No rule allows a signal to another process, or any other
+; operation.

@@ -1,0 +1,64 @@
+# Sandbox profiles
+
+The `sandbox/` folder has two profiles for macOS `sandbox-exec`. They limit what the engine and the build can do.
+
+| Profile | Use | What it allows |
+|---|---|---|
+| `sandbox/server.sb` | the API server | reads of the binary, the kernels folder and one model folder; connections to the API; Metal |
+| `sandbox/build.sb` | a build | everything, except the network |
+
+`sandbox-exec` is deprecated by Apple, but it is still on macOS and it still works.
+
+## Defaults without a sandbox
+
+The engine is safe by default, also without a profile:
+
+- The engine starts the API server. The agent mode starts only with `--agent`.
+- The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
+- `--no-agent` is still accepted, so older scripts work. It has no effect.
+
+The agent mode reads, writes and edits files and runs shell commands in the current folder. It does not ask
+before it does these things. Use it only in a folder that you can lose.
+
+## Run the server in the sandbox
+
+`server.sb` denies everything that it does not allow. It needs four parameters. Give real paths, without symlinks.
+
+| Parameter | Value |
+|---|---|
+| `BINARY` | the `mote` binary |
+| `KERNELS` | the `kernels` folder beside the binary |
+| `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`) and the n-gram table (`ngram/`) |
+| `USER_CACHE` | the user's cache folder: `getconf DARWIN_USER_CACHE_DIR`, without the last `/` |
+
+1. Put the model files in one folder, for example `models/qwen4`.
+2. Run the server:
+
+```sh
+BIN=$(realpath ./mote)
+MODELS=$(realpath models/qwen4)
+CACHE=$(getconf DARWIN_USER_CACHE_DIR)
+sandbox-exec -f sandbox/server.sb \
+  -D BINARY="$BIN" -D KERNELS="$(dirname "$BIN")/kernels" \
+  -D MODEL_DIR="$MODELS" -D USER_CACHE="${CACHE%/}" \
+  "$BIN" "$MODELS/<model>-00001-of-00002.gguf" --port 8080
+```
+
+In this profile:
+
+- The server can read only the binary, the kernels folder, the model folder and the system libraries.
+- The server can write no file.
+- The server can accept connections. It cannot open a connection to any address, 127.0.0.1 included.
+- The server cannot start another program. The agent mode and the model download do not work in this profile.
+- Metal can compile the kernels. The shader compiler is a system service outside the sandbox.
+
+A rule in a profile cannot name 127.0.0.1 alone: `localhost` in a rule means every address of this Mac. The profile
+allows connections to all addresses of this Mac. The server itself binds to 127.0.0.1 only.
+
+## Build in the sandbox
+
+`build.sb` allows everything except the network. Use it to make sure that a build downloads nothing:
+
+```sh
+sandbox-exec -f sandbox/build.sb <build command>
+```
