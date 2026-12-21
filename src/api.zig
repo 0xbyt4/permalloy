@@ -198,6 +198,7 @@ pub const Server = struct {
             error.ConnectionClosed => {},
             error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
             error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
+            error.HeaderTooLarge => fail(conn, a, 431, null, "request head too large"),
             error.Busy => conn.respond(503, "application/json", http.busy),
             error.Timeout => fail(conn, a, 408, null, "the request did not arrive in time"),
             error.ForbiddenHost => fail(conn, a, 403, null, "the Host header must be 127.0.0.1, localhost or [::1] with this server's port"),
@@ -206,8 +207,10 @@ pub const Server = struct {
             else => fail(conn, a, 400, null, "malformed request"),
         };
         const get = std.mem.eql(u8, req.method, "GET");
-        if (get and std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", health(self.tower != null));
-        if (get and std.mem.eql(u8, req.path, "/v1/models")) {
+        // A known path with the wrong method is a 405, as on the POST endpoints below, not a 404.
+        if (!get and (std.mem.eql(u8, req.path, "/health") or std.mem.eql(u8, req.path, "/v1/models"))) return fail(conn, a, 405, null, "use GET");
+        if (std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", health(self.tower != null));
+        if (std.mem.eql(u8, req.path, "/v1/models")) {
             var body: std.ArrayList(u8) = .empty;
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
             http.jsonString(a, &body, self.model_name) catch return;
@@ -728,12 +731,12 @@ pub const Run = struct {
         return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
     }
 
-    /// A line to stderr: what ran, and how fast.
     /// Tokens a second the reply has come at.
     pub fn speed(r: *const Run) f64 {
         return rate(r.made, r.clock);
     }
 
+    /// A line to stderr: what ran, and how fast.
     pub fn log(r: *const Run) void {
         std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
             r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
@@ -1140,6 +1143,36 @@ test "/health says whether requests may hold pictures, and keeps its status" {
         try std.testing.expectEqualStrings("ok", string(field(got, "status")).?);
         try std.testing.expectEqual(images, boolean(field(got, "images")).?);
         try std.testing.expectEqual(@as(usize, 2), got.object.count());
+    }
+}
+
+test "a GET path asked with another method is a 405, as the POST paths are" {
+    // /health and /v1/models read only these two fields.
+    var server: Server = undefined;
+    server.tower = null;
+    server.model_name = "m";
+    const cases = [_]struct { head: []const u8, status: []const u8 }{
+        .{ .head = "POST /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "POST /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "GET /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 405 " },
+        .{ .head = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .head = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 200 " },
+        .{ .head = "GET /nothing HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .status = "HTTP/1.1 404 " },
+    };
+    for (cases) |case| {
+        var p = try http.testPair();
+        defer _ = std.c.close(p.conn.fd);
+        defer _ = std.c.close(p.client);
+        var buf: [512]u8 = undefined;
+        const at = std.mem.indexOf(u8, case.head, "{d}").?;
+        const head = try std.fmt.bufPrint(&buf, "{s}{d}{s}", .{ case.head[0..at], p.port, case.head[at + 3 ..] });
+        _ = std.c.send(p.client, head.ptr, head.len, 0);
+        server.handle(&p.conn);
+        p.conn.release();
+        var reply: [512]u8 = undefined;
+        const n = std.c.recv(p.client, &reply, reply.len, 0);
+        try std.testing.expect(n > 0);
+        try std.testing.expectStringStartsWith(reply[0..@intCast(n)], case.status);
     }
 }
 
