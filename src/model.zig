@@ -15,10 +15,31 @@ const root = @import("root");
 /// MOTE_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
 pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
 
-/// The speed build (src/speed.zig as the root): the product build with `speed_profile` applied at load.
-pub const speed = @hasDecl(root, "mote_speed") and root.mote_speed;
+/// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
+/// `fast`: `speed_profile` applied at load, which is lossy.
+pub const Profile = enum {
+    exact,
+    fast,
 
-/// The speed build's settings, the bench knobs of the fastest configuration measured (results/speed2-table.md):
+    /// The profile a `--profile` value names, null for any other text.
+    pub fn parse(text: []const u8) ?Profile {
+        return std.meta.stringToEnum(Profile, text);
+    }
+};
+
+/// The profile of the product build when `--profile` is not given.
+pub const default_profile: Profile = .fast;
+
+/// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
+/// MOTE_* knobs alone decide how it runs; `--profile fast` there fixes the knobs `speed_profile` sets.
+pub var profile: Profile = if (bench) .exact else default_profile;
+
+/// Whether the `fast` profile runs.
+pub fn fast() bool {
+    return profile == .fast;
+}
+
+/// The `fast` profile's settings, the bench knobs of the fastest configuration measured (results/speed2-table.md):
 /// MOTE_REPACK=out=q4_1 MOTE_LENIENT=0.5 MOTE_TILE=attn_qkv_gate,attn_q.,output.weight MOTE_TILE_MIN=3
 /// MOTE_ROWS=5 MOTE_CHAIN=0.65.
 pub const speed_profile = struct {
@@ -889,7 +910,7 @@ pub const Model = struct {
     draft_rows: usize = default_draft_rows,
     /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
-    /// MOTE_COPY (bench) or the speed build's profile: a forward whose rows are set (MOTE_ROWS, the profile's `rows`)
+    /// MOTE_COPY (bench) or the `fast` profile: a forward whose rows are set (MOTE_ROWS, the profile's `rows`)
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
@@ -1000,7 +1021,7 @@ pub const Model = struct {
             if (knob("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
             if (knob("MOTE_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
             if (knob("MOTE_SEEN_FAR")) |v| md.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
-            if (speed) {
+            if (fast()) {
                 md.draft_below = speed_profile.draft_below;
                 md.draft_seen = speed_profile.draft_seen;
                 md.seen_far = speed_profile.seen_far;
@@ -1022,7 +1043,7 @@ pub const Model = struct {
         md.short_check = knob("MOTE_SHORTCHECK") != null;
         md.cand_log = knob("MOTE_CANDLOG") != null;
         if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
-        if (speed) {
+        if (fast()) {
             md.chain = speed_profile.chain;
             md.copy_rows = speed_profile.copy_rows;
             md.copy_window = speed_profile.copy_window;
@@ -1034,7 +1055,7 @@ pub const Model = struct {
         if (knob("MOTE_WIDE")) |v| md.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("MOTE_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
         md.wide_twin = knob("MOTE_WIDE_TWIN") != null;
-        if (speed) md.wide = speed_profile.wide;
+        if (fast()) md.wide = speed_profile.wide;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
         if (md.wide != 0) md.wide = std.math.clamp(md.wide, slots + 1, max_wide);
@@ -1061,7 +1082,7 @@ pub const Model = struct {
         if (knob("MOTE_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("MOTE_TILE_LO") != null;
         try md.wrapShards();
-        if (speed) try md.repackWeights(speed_profile.repack);
+        if (fast()) try md.repackWeights(speed_profile.repack);
         if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
@@ -2735,3 +2756,19 @@ pub const Model = struct {
         return best + @as(f32, @floatCast(@log(total)));
     }
 };
+
+test "a run profile is named exactly: exact or fast, nothing else" {
+    try std.testing.expectEqual(Profile.exact, Profile.parse("exact").?);
+    try std.testing.expectEqual(Profile.fast, Profile.parse("fast").?);
+    try std.testing.expectEqual(@as(?Profile, null), Profile.parse(""));
+    try std.testing.expectEqual(@as(?Profile, null), Profile.parse("Fast"));
+    try std.testing.expectEqual(@as(?Profile, null), Profile.parse("speed"));
+    try std.testing.expectEqual(@as(?Profile, null), Profile.parse("fast "));
+}
+
+test "the bench build starts exact, so its knobs alone decide how it runs; the product build's default is fast" {
+    try std.testing.expect(bench);
+    try std.testing.expectEqual(Profile.exact, profile);
+    try std.testing.expect(!fast());
+    try std.testing.expectEqual(Profile.fast, default_profile);
+}

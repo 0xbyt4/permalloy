@@ -3,7 +3,7 @@ const std = @import("std");
 const Cand = @import("model.zig").Cand;
 const isImage = @import("model.zig").isImage;
 const knob = @import("model.zig").knob;
-const speed = @import("model.zig").speed;
+const fast = @import("model.zig").fast;
 const speed_lenient = @import("model.zig").speed_profile.lenient;
 const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
@@ -11,9 +11,9 @@ var lenient_set: ?f32 = null;
 var repeat_run_set: ?usize = null;
 
 /// MOTE_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
-/// held to all of q whatever `lenient` says; 0: none is. The speed build's is `model.speed_profile.repeat_run`.
+/// held to all of q whatever `lenient` says; 0: none is. The `fast` profile's is `model.speed_profile.repeat_run`.
 fn repeatRun() usize {
-    if (speed) return speed_repeat_run;
+    if (fast()) return speed_repeat_run;
     if (repeat_run_set) |v| return v;
     const v: usize = if (knob("MOTE_LENIENT_REPEAT")) |t| std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0 else 0;
     repeat_run_set = v;
@@ -30,10 +30,10 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
-/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the speed build's
+/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the `fast` profile's
 /// is `model.speed_profile.lenient`.
 fn lenient() f32 {
-    if (speed) return speed_lenient;
+    if (fast()) return speed_lenient;
     if (lenient_set) |v| return v;
     const v: f32 = if (knob("MOTE_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
     lenient_set = v;
@@ -591,6 +591,18 @@ test "the share of q: lenient for a draft that repeats nothing or little, all of
     try std.testing.expectEqual(@as(f32, 0.5), share(3));
     try std.testing.expectEqual(@as(f32, 1), share(4));
     try std.testing.expectEqual(@as(f32, 1), share(33));
+}
+
+test "the fast profile holds a draft to half of q, and to all of q once it goes on with a repeat of 16 tokens" {
+    const model = @import("model.zig");
+    const before = model.profile;
+    defer model.profile = before;
+    model.profile = .fast;
+    try std.testing.expectEqual(@as(f32, 0.5), share(0));
+    try std.testing.expectEqual(@as(f32, 0.5), share(15));
+    try std.testing.expectEqual(@as(f32, 1), share(16));
+    model.profile = .exact;
+    try std.testing.expectEqual(@as(f32, 1), share(0));
 }
 
 test "the DRY rule penalises the token that goes on with a long repeat of the thought's own text, and nothing outside a thought" {
