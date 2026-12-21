@@ -65,11 +65,11 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "selftest") and args.items.len == 3) return selftest(gpa, args.items[1], args.items[2]);
     if (std.mem.eql(u8, cmd, "weights") and args.items.len == 2) return weights(gpa, args.items[1]);
     if (std.mem.eql(u8, cmd, "tower") and args.items.len >= 4) {
-        return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) try std.fmt.parseInt(usize, args.items[4], 10) else 2048);
+        return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) std.fmt.parseInt(usize, args.items[4], 10) catch return out("{s}", .{usage}) else 2048);
     }
     const drafts = std.mem.eql(u8, cmd, "drafts");
     if ((drafts or std.mem.eql(u8, cmd, "logits")) and args.items.len >= 3) {
-        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) try std.fmt.parseInt(usize, args.items[3], 10) else 1, drafts);
+        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) std.fmt.parseInt(usize, args.items[3], 10) catch return out("{s}", .{usage}) else 1, drafts);
     }
 
     var path: ?[]const u8 = null;
@@ -103,20 +103,20 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.items.len) return out("{s}", .{usage});
             if (std.mem.eql(u8, arg, "--port")) {
-                port = try std.fmt.parseInt(u16, args.items[i], 10);
+                port = std.fmt.parseInt(u16, args.items[i], 10) catch return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--ctx")) {
-                ctx = try std.fmt.parseInt(usize, args.items[i], 10);
+                ctx = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--mmproj")) {
                 mmproj = args.items[i];
             } else if (std.mem.eql(u8, arg, "--ple")) {
                 ple = args.items[i];
             } else if (std.mem.eql(u8, arg, "--draft-rows")) {
-                draft_rows = try std.fmt.parseInt(usize, args.items[i], 10);
+                draft_rows = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
                 if (draft_rows < 1 or draft_rows > 2) return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--profile")) {
                 profile = model.Profile.parse(args.items[i]) orelse return out("{s}", .{usage});
             } else if (std.mem.eql(u8, arg, "--slots")) {
-                slots = try std.fmt.parseInt(usize, args.items[i], 10);
+                slots = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
                 if (slots < 1 or slots > state.max_slots) return out("{s}", .{usage});
             } else return out("{s}", .{usage});
         }
