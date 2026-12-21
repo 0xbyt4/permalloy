@@ -91,7 +91,7 @@ pub const Slot = struct {
     wide_out: usize = 0,
     /// Tests: a round that can be wide is, with this many rows read out at most (0: as `wideOut` weighs it).
     force_wide: usize = 0,
-    /// MOTE_WIDE_TWIN (bench): the row family's logits rows of the last wide round's read-out rows (`wideTwin`).
+    /// OPENMX_WIDE_TWIN (bench): the row family's logits rows of the last wide round's read-out rows (`wideTwin`).
     wide_twin_rows: []f32 = &.{},
     /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
     /// taken greedily.
@@ -124,10 +124,10 @@ pub const Slot = struct {
     /// runs that made one.
     by_chance: [10]f32 = .{ 0.3, 0.45, 0.5, 0.55, 0.57, 0.58, 0.6, 0.65, 0.7, 0.9 },
     first_comes: f32 = 0.8,
-    /// Each draft's chance under the head that drew it and the head's best chance, for MOTE_DRAFTLOG.
+    /// Each draft's chance under the head that drew it and the head's best chance, for OPENMX_DRAFTLOG.
     chance: [model.slots - 1]f32 = undefined,
     top_chance: [model.slots - 1]f32 = undefined,
-    /// MOTE_TWIN (bench, `twin`): a spare copy of the recurrent state, and the 1-row forwards' logits rows.
+    /// OPENMX_TWIN (bench, `twin`): a spare copy of the recurrent state, and the 1-row forwards' logits rows.
     twin_save: ?model.Recurrent = null,
     twin_rows: []f32 = &.{},
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
@@ -291,7 +291,7 @@ pub const Slot = struct {
         }
         const drawn = if (self.sampler) |sp| md.speculative and sp.temperature > 0 else false;
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
-        // MOTE_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
+        // OPENMX_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
         var chain: f32 = 1;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
@@ -526,7 +526,7 @@ pub const Slot = struct {
         self.shadow_live = false;
     }
 
-    /// A wide round's draft at `row`, verified: the copy's chance of going on, and MOTE_TIMING's counts.
+    /// A wide round's draft at `row`, verified: the copy's chance of going on, and OPENMX_TIMING's counts.
     fn wideVerified(self: *Slot, came: bool) void {
         const rate = &self.wide_comes[self.bucket];
         rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 32;
@@ -563,7 +563,7 @@ pub const Slot = struct {
         self.chunked = false;
     }
 
-    /// MOTE_WIDE_TWIN (bench): runs `ids` (a wide round's, from the state it starts from) on the row family, in
+    /// OPENMX_WIDE_TWIN (bench): runs `ids` (a wide round's, from the state it starts from) on the row family, in
     /// forwards of up to 5 rows (the narrow rounds' widest in the speed profile), keeps the logits of its last `out`
     /// rows, and puts the state back as it was. The wide forward that follows overwrites the keys, values and head
     /// history these wrote.
@@ -589,7 +589,7 @@ pub const Slot = struct {
         st.cur = cur;
     }
 
-    /// MOTE_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
+    /// OPENMX_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
     /// row: `widetwin <position of its token> <row> <best ids the same 0/1> <largest |logit difference| among either
     /// path's best 64> <KL(row family || wide) over the whole vocabulary, nats> <best id, row family> <best id, wide>
     /// <the row family's gap between its best two logits>`.
@@ -634,7 +634,7 @@ pub const Slot = struct {
 
     const Plan = struct { n: usize, rate: f32 };
 
-    /// MOTE_TWIN (bench): runs `ids` (the token and its draft) as two forwards of one row from the slot's state, keeps
+    /// OPENMX_TWIN (bench): runs `ids` (the token and its draft) as two forwards of one row from the slot's state, keeps
     /// each one's logits, and puts the state back as it was: the 2-row forward that follows starts from the same
     /// state, so its rows can be compared with these (`twinCompare`). The 2-row forward overwrites the keys, values
     /// and head history the 1-row forwards wrote.
@@ -657,7 +657,7 @@ pub const Slot = struct {
         st.cur = cur;
     }
 
-    /// MOTE_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
+    /// OPENMX_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
     /// state. A line a row: `twin <position> <row> <logits whose bits differ> <max |diff|> <argmax 1-row> <argmax
     /// 2-row> <1-row gap between its best two logits>`.
     fn twinCompare(self: *Slot, md: *model.Model, pos: usize) void {

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build and test with a Zig that is already installed. This script never downloads anything.
 #
-#   ./build.sh            product build (--profile exact|fast, fast by default) -> out/mote
-#   ./build.sh bench      bench build (reads the MOTE_* knobs)   -> out/mote-bench
+#   ./build.sh            product build (--profile exact|fast, fast by default) -> out/openmx
+#   ./build.sh bench      bench build (reads the OPENMX_* knobs)   -> out/openmx-bench
 #   ./build.sh test       unit tests (no model, no GPU)
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
 #   ./build.sh clean      remove out/ and .zig-cache/
@@ -12,7 +12,7 @@ set -eu
 cd "$(dirname "$0")"
 
 ZIG_VERSION=0.17.1
-NAME=mote
+NAME=openmx
 OUT=out
 FW="-lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 
@@ -94,6 +94,6 @@ test)
     ;;
 kernels)
     # shellcheck disable=SC2086
-    MOTE_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast $FW
+    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast $FW
     ;;
 esac

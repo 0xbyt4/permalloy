@@ -10,12 +10,12 @@ const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 var lenient_set: ?f32 = null;
 var repeat_run_set: ?usize = null;
 
-/// MOTE_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
+/// OPENMX_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
 /// held to all of q whatever `lenient` says; 0: none is. The `fast` profile's is `model.speed_profile.repeat_run`.
 fn repeatRun() usize {
     if (fast()) return speed_repeat_run;
     if (repeat_run_set) |v| return v;
-    const v: usize = if (knob("MOTE_LENIENT_REPEAT")) |t| std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0 else 0;
+    const v: usize = if (knob("OPENMX_LENIENT_REPEAT")) |t| std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0 else 0;
     repeat_run_set = v;
     return v;
 }
@@ -30,12 +30,12 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
-/// MOTE_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the `fast` profile's
+/// OPENMX_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the `fast` profile's
 /// is `model.speed_profile.lenient`.
 fn lenient() f32 {
     if (fast()) return speed_lenient;
     if (lenient_set) |v| return v;
-    const v: f32 = if (knob("MOTE_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
+    const v: f32 = if (knob("OPENMX_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
     lenient_set = v;
     return v;
 }

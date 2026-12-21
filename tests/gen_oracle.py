@@ -3,7 +3,7 @@
     python -I tests/gen_oracle.py <Qwen4-35B-A3B release dir> <mlx-serve qwen4_chat_template.json> <out.json>
 
 Needs `tiktoken`. The release dir supplies tiktoken.model, tokenizer_config.json and encoding_qwen4.py (the
-reference `Qwen4ChatEncoder`); the mlx-serve fixture supplies conversation shapes. `mote selftest` replays the
+reference `Qwen4ChatEncoder`); the mlx-serve fixture supplies conversation shapes. `openmx selftest` replays the
 result with no Python.
 """
 

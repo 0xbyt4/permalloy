@@ -28,7 +28,7 @@ symlinks, except for `KERNELS_LINK`.
 
 | Parameter | Value |
 |---|---|
-| `BINARY` | the binary, for example `out/mote` |
+| `BINARY` | the binary, for example `out/openmx` |
 | `KERNELS` | the real path of the `kernels` folder beside the binary |
 | `KERNELS_LINK` | `<the binary's folder>/kernels`. `./build.sh` makes this path a symlink to the repository's `kernels` folder. The engine opens its kernels through it. If it is a real folder, give the same path as `KERNELS`. |
 | `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`) and the n-gram table (`ngram/`) |
@@ -39,7 +39,7 @@ symlinks, except for `KERNELS_LINK`.
 3. Run the server:
 
 ```sh
-BIN=$(realpath out/mote)
+BIN=$(realpath out/openmx)
 MODELS=$(realpath models/qwen4)
 CACHE=$(getconf DARWIN_USER_CACHE_DIR)
 sandbox-exec -f sandbox/server.sb \

@@ -11,8 +11,8 @@ const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const root = @import("root");
 
-/// The bench build (src/bench.zig; tests too): the MOTE_* knobs that measure or change how mote runs are read, and
-/// MOTE_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
+/// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
+/// OPENMX_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
 pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
 
 /// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
@@ -31,7 +31,7 @@ pub const Profile = enum {
 pub const default_profile: Profile = .fast;
 
 /// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
-/// MOTE_* knobs alone decide how it runs; `--profile fast` there fixes the knobs `speed_profile` sets.
+/// OPENMX_* knobs alone decide how it runs; `--profile fast` there fixes the knobs `speed_profile` sets.
 pub var profile: Profile = if (bench) .exact else default_profile;
 
 /// Whether the `fast` profile runs.
@@ -40,8 +40,8 @@ pub fn fast() bool {
 }
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
-/// MOTE_REPACK=out=q4_1 MOTE_LENIENT=0.5 MOTE_TILE=attn_qkv_gate,attn_q.,output.weight MOTE_TILE_MIN=3
-/// MOTE_ROWS=5 MOTE_CHAIN=0.65.
+/// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
+/// OPENMX_ROWS=5 OPENMX_CHAIN=0.65.
 pub const speed_profile = struct {
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
@@ -66,7 +66,7 @@ pub const speed_profile = struct {
     /// (`Model.seen_far`). With 2, the bar of the shortlist without the conversation's ids, 8-14% of the head's
     /// passes in three long tool-calling conversations and 30-52% in short new ones ran over every id, at 3 to 4
     /// times the time of a pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses
-    /// 1-3% of the head's drafts there and under 0.5% in the long conversations (MOTE_TIMING shortlists).
+    /// 1-3% of the head's drafts there and under 0.5% in the long conversations (OPENMX_TIMING shortlists).
     pub const seen_far: usize = 8;
     /// The most rows of a wide copy round (`Model.wide`): 0, none. A write_file call that saves a file again ran at
     /// 506-520 tokens a second with 64 against 197 without, 352 with 32 and 556-581 with 104; replayed turns of a
@@ -75,10 +75,10 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
-/// A MOTE_* knob of the bench build; null in the product build.
+/// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
-    return std.c.getenv(name);
+    return os.setting(name);
 }
 
 const Buf = metal.Buffer;
@@ -171,7 +171,7 @@ const early_steps = 32;
 /// image's grid from there.
 pub const Pos = [3]u32;
 
-/// MOTE_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
+/// OPENMX_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
 /// and per reply token (`Run.next`). Printed and reset after each request.
 pub const Clock = struct {
     on: bool = false,
@@ -237,7 +237,7 @@ pub const Clock = struct {
 };
 pub var clock: Clock = .{};
 
-/// MOTE_TIMING: wide copy rounds of a readout width. `rows`: every row the forwards ran (the tokens re-run ahead of
+/// OPENMX_TIMING: wide copy rounds of a readout width. `rows`: every row the forwards ran (the tokens re-run ahead of
 /// the round's own included), `out`: rows read out (the token and its drafts), `stood`: drafts that came, `breaks`:
 /// rounds where a draft did not come, `lost`: the rows behind such a draft, read out for nothing, and `again`: the
 /// drafts that came before it, which the next forward runs again from the saved state.
@@ -263,7 +263,7 @@ pub const WideStats = struct {
     }
 };
 
-/// The QoS class a thread asks for with MOTE_QOS=ui (sys/qos.h), once per thread.
+/// The QoS class a thread asks for with OPENMX_QOS=ui (sys/qos.h), once per thread.
 const qos_user_interactive: c_uint = 0x21;
 threadlocal var qos_set = false;
 extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
@@ -272,7 +272,7 @@ extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, 
 /// The first special token's id (<|endoftext|>): the specials and the padding rows after it are few.
 const special_from = 248044;
 /// The MTP head's shortlist by default: ids below this, which hold nearly every draft that comes in English prose,
-/// code and tool calls (MOTE_TIMING shortlists: in one measured run, 2 of 430 drafts that came fell outside), plus
+/// code and tool calls (OPENMX_TIMING shortlists: in one measured run, 2 of 430 drafts that came fell outside), plus
 /// the specials.
 const draft_below_default = 98304;
 /// A conversation whose last `short_window` tokens hold more than `short_far` ids between the shortlist and the
@@ -285,7 +285,7 @@ const short_far = 2;
 /// The places `State.far_new` keeps: one more than the most `Model.seen_far` is worth setting to.
 const far_news = 17;
 
-/// MOTE_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
+/// OPENMX_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
 /// specials, and with `seen` every token of the conversation so far.
 pub const Shortlist = struct { below: u32, seen: bool };
 pub const shortlists = [_]Shortlist{ .{ .below = 32768, .seen = false }, .{ .below = 65536, .seen = false }, .{ .below = 98304, .seen = false }, .{ .below = 16384, .seen = true }, .{ .below = 32768, .seen = true }, .{ .below = 65536, .seen = true } };
@@ -845,19 +845,19 @@ pub const Model = struct {
     ker: kernels.Kernels,
     /// The mapped shards as buffers, in windows: Metal caps a buffer's length, and a shard may be longer.
     windows: []Window,
-    /// MOTE_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
+    /// OPENMX_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
     repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
-    /// MOTE_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
-    /// MOTE_PICK_NORM the rest weigh 1 in all again.
+    /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
+    /// OPENMX_PICK_NORM the rest weigh 1 in all again.
     pick_min: usize = 0,
     pick_norm: bool = false,
-    /// MOTE_TILE, MOTE_TILE_MIN (bench): the leaves whose matvec runs as `dense_tile`, and from how many rows
+    /// OPENMX_TILE, OPENMX_TILE_MIN (bench): the leaves whose matvec runs as `dense_tile`, and from how many rows
     /// (`tiles`).
     tile: ?[]const u8 = null,
     tile_min: usize = 1,
-    /// MOTE_TILE_TM: the rows a tile's multiply takes (8).
+    /// OPENMX_TILE_TM: the rows a tile's multiply takes (8).
     tile_tm: usize = tile_rows,
-    /// MOTE_TILE_LO: a tile's rows twice, the halfs and what they left out.
+    /// OPENMX_TILE_LO: a tile's rows twice, the halfs and what they left out.
     tile_lo: bool = false,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
@@ -883,86 +883,86 @@ pub const Model = struct {
     slots: usize,
     /// Where `stageNgrams` keeps the table rows it reads.
     ngram_rows: []u64,
-    /// MOTE_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
+    /// OPENMX_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
     /// buffer of its own, and the forwards counted.
     profile: ?[Program.count]std.StringArrayHashMapUnmanaged(Timing) = null,
     /// Drafts copied from the text where it repeats (`--no-copy`: none; with `--no-mtp`, no drafting at all).
     copy_drafts: bool = true,
     forwards: [Program.count]usize = @splat(0),
     /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
-    /// projection is most of a draft's time. MOTE_DRAFT_SHORT=<n> sets it, 0 turns it off.
+    /// projection is most of a draft's time. OPENMX_DRAFT_SHORT=<n> sets it, 0 turns it off.
     draft_below: usize = 0,
     /// The shortlist also holds the ids at or above `draft_below` that the conversation has (`State.far`), up to
     /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
-    /// so `draft_below` can be lower for the same drafts. MOTE_DRAFT_SEEN=<n> sets it.
+    /// so `draft_below` can be lower for the same drafts. OPENMX_DRAFT_SEEN=<n> sets it.
     draft_seen: usize = 0,
     /// With `draft_seen`: the head drafts over every id once more than this many ids were new to the conversation
-    /// in its last `short_window` tokens (`far_news` or more: never). MOTE_SEEN_FAR=<n> sets it.
+    /// in its last `short_window` tokens (`far_news` or more: never). OPENMX_SEEN_FAR=<n> sets it.
     seen_far: usize = short_far,
-    /// MOTE_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
+    /// OPENMX_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
     qos: bool = false,
-    /// MOTE_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
+    /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
     /// How a decode step chooses its draft count (`Policy`). The product build always runs `.fixed`; the bench
-    /// build's MOTE_POLICY=stepwise or =old selects the others. MOTE_DRAFTLOG: a line per verified draft of the head
+    /// build's OPENMX_POLICY=stepwise or =old selects the others. OPENMX_DRAFTLOG: a line per verified draft of the head
     /// (its place, its chance under the head, the head's best chance, whether it came), for the calibration of those
     /// chances.
     policy: Policy = .fixed,
     /// `.fixed`: the rows of a decode forward, its token and its drafts (`--draft-rows`): 2, one draft a step.
     draft_rows: usize = default_draft_rows,
-    /// MOTE_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
+    /// OPENMX_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
-    /// MOTE_COPY (bench) or the `fast` profile: a forward whose rows are set (MOTE_ROWS, the profile's `rows`)
+    /// OPENMX_COPY (bench) or the `fast` profile: a forward whose rows are set (OPENMX_ROWS, the profile's `rows`)
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
-    /// MOTE_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
+    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
     copy_window: usize = 8192,
-    /// MOTE_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
-    /// chances for them, is under this (0: off). With MOTE_ROWS as the most rows.
+    /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
+    /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
     chain: f32 = 0,
     draft_log: bool = false,
-    /// Bench evidence dumps, to stderr. MOTE_TWIN: before each 2-row decode forward, the same token and draft run as
+    /// Bench evidence dumps, to stderr. OPENMX_TWIN: before each 2-row decode forward, the same token and draft run as
     /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
-    /// MOTE_PQLOG: a line per verified draft with p(draft), q(draft), sum min(p, q) and whether it stood
-    /// (`api.Run.next`). MOTE_SHORTCHECK: each shortlist draft pass is run again over the full head, and the
+    /// OPENMX_PQLOG: a line per verified draft with p(draft), q(draft), sum min(p, q) and whether it stood
+    /// (`api.Run.next`). OPENMX_SHORTCHECK: each shortlist draft pass is run again over the full head, and the
     /// shortlist's logits and candidates are compared with the full head's at the shortlist's ids (`shortCheck`).
     twin: bool = false,
     pq_log: bool = false,
     short_check: bool = false,
-    /// MOTE_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
+    /// OPENMX_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
     cand_log: bool = false,
-    /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): MOTE_SPEC=0 keeps greedy drafts that
+    /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): OPENMX_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
-    /// MOTE_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
+    /// OPENMX_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
     reference_steps: ?[]const Step = null,
-    /// MOTE_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
+    /// OPENMX_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
     /// and the head's drafts (empty: the slot's own plan).
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     force_at: usize = 0,
-    /// MOTE_SKIP (benchmarks only, the output is then wrong): comma-separated step-name prefixes a decode forward
+    /// OPENMX_SKIP (benchmarks only, the output is then wrong): comma-separated step-name prefixes a decode forward
     /// leaves out, so that a family's share of a forward is the time it saves.
     skip: ?[]const u8 = null,
-    /// MOTE_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
+    /// OPENMX_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
     /// share_counts[m * 64 + distinct].
     share: ?Buf = null,
-    /// MOTE_BANK_ONCE (bench): a bank of the row family reads an expert once for all the tokens of the forward that
+    /// OPENMX_BANK_ONCE (bench): a bank of the row family reads an expert once for all the tokens of the forward that
     /// picked it (kernels/matvec_share.metal): the same outputs, fewer weights read. Off: measured slower on an M5
     /// Pro (a forward's GPU time, forced replays of three agent chats: 2 rows 14.54 -> 14.79 ms, 5 rows 24.35 ->
     /// 25.50 ms). An instance that takes several tokens loads their activations from memory for every weight row,
     /// where a pick alone keeps its row in registers, and every instance pays for finding who shares its expert.
     bank_once: bool = false,
-    /// MOTE_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
+    /// OPENMX_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
     /// drafts copied from the text where it repeats (0: no wide rounds). Such a round runs on the chunk family's
     /// kernels (`Program.wide`), each of its last rows read out to logits (`forwardWide`); `state.Slot.next` decides
     /// when. Only where there are matrix units: the output head over the rows is `dense_tile`.
     wide: usize = 0,
-    /// MOTE_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
+    /// OPENMX_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
     /// tile. A row's logits are the same whatever the tile (tests/quants.zig).
     wide_tm: usize = 64,
-    /// MOTE_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
+    /// OPENMX_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
     /// state too, and each row's logits are compared with the wide round's (`state.Slot.wideTwin`).
     wide_twin: bool = false,
     /// A wide readout's control block: its `n` is the rows read out. And where `Program.wide`'s readout starts.
@@ -985,8 +985,8 @@ pub const Model = struct {
         }
         var hp = try Hparams.read(&file);
         hp.mtp = hp.mtp and mtp;
-        // MOTE_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
-        if (knob("MOTE_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
+        // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
+        if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
@@ -1012,17 +1012,17 @@ pub const Model = struct {
             .cores = dev.cores(),
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
-            .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
-            .skip = if (knob("MOTE_SKIP")) |v| std.mem.span(v) else null,
-            .share = if (knob("MOTE_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
+            .profile = if (os.setting("OPENMX_PROFILE") != null) @splat(.empty) else null,
+            .skip = if (knob("OPENMX_SKIP")) |v| std.mem.span(v) else null,
+            .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
             md.draft_below = draft_below_default;
-            if (knob("MOTE_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
-            if (knob("MOTE_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-            if (knob("MOTE_SEEN_FAR")) |v| md.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
+            if (knob("OPENMX_DRAFT_SHORT")) |v| md.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch draft_below_default;
+            if (knob("OPENMX_DRAFT_SEEN")) |v| md.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (knob("OPENMX_SEEN_FAR")) |v| md.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
             if (fast()) {
                 md.draft_below = speed_profile.draft_below;
                 md.draft_seen = speed_profile.draft_seen;
@@ -1031,20 +1031,20 @@ pub const Model = struct {
             if (md.draft_below >= special_from) md.draft_below = 0;
             if (md.draft_below == 0) md.draft_seen = 0;
         }
-        md.qos = if (knob("MOTE_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
-        md.spin = knob("MOTE_SPIN") != null;
-        if (knob("MOTE_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("MOTE_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-        md.copy_rows = knob("MOTE_COPY") != null;
-        md.bank_once = knob("MOTE_BANK_ONCE") != null;
-        if (knob("MOTE_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
-        if (knob("MOTE_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
-        md.draft_log = knob("MOTE_DRAFTLOG") != null;
-        md.twin = knob("MOTE_TWIN") != null;
-        md.pq_log = knob("MOTE_PQLOG") != null;
-        md.short_check = knob("MOTE_SHORTCHECK") != null;
-        md.cand_log = knob("MOTE_CANDLOG") != null;
-        if (knob("MOTE_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
+        md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
+        md.spin = knob("OPENMX_SPIN") != null;
+        if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("OPENMX_CHAIN")) |v| md.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        md.copy_rows = knob("OPENMX_COPY") != null;
+        md.bank_once = knob("OPENMX_BANK_ONCE") != null;
+        if (knob("OPENMX_COPY_WINDOW")) |v| md.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.copy_window;
+        if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
+        md.draft_log = knob("OPENMX_DRAFTLOG") != null;
+        md.twin = knob("OPENMX_TWIN") != null;
+        md.pq_log = knob("OPENMX_PQLOG") != null;
+        md.short_check = knob("OPENMX_SHORTCHECK") != null;
+        md.cand_log = knob("OPENMX_CANDLOG") != null;
+        if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         if (fast()) {
             md.chain = speed_profile.chain;
             md.copy_rows = speed_profile.copy_rows;
@@ -1054,9 +1054,9 @@ pub const Model = struct {
             md.tile = speed_profile.tile;
             md.tile_min = speed_profile.tile_min;
         }
-        if (knob("MOTE_WIDE")) |v| md.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("MOTE_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
-        md.wide_twin = knob("MOTE_WIDE_TWIN") != null;
+        if (knob("OPENMX_WIDE")) |v| md.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
+        md.wide_twin = knob("OPENMX_WIDE_TWIN") != null;
         if (fast()) md.wide = speed_profile.wide;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
@@ -1066,26 +1066,26 @@ pub const Model = struct {
             md.wide = 0;
         }
         if (md.wide != 0) md.logit_rows = @max(max_rows, (md.wide + md.wide_tm - 1) / md.wide_tm * md.wide_tm);
-        if (knob("MOTE_ROWS")) |v| {
+        if (knob("OPENMX_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (it.next()) |r| : (md.force_count += 1) {
                 if (md.force_count == md.force_rows.len) break;
                 md.force_rows[md.force_count] = std.fmt.parseInt(u8, r, 10) catch 1;
             }
         }
-        clock.on = std.c.getenv("MOTE_TIMING") != null;
+        clock.on = os.setting("OPENMX_TIMING") != null;
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
-        if (knob("MOTE_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        md.pick_norm = knob("MOTE_PICK_NORM") != null;
-        if (knob("MOTE_TILE")) |v| md.tile = std.mem.span(v);
-        if (knob("MOTE_TILE_MIN")) |v| md.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
-        if (knob("MOTE_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
-        md.tile_lo = knob("MOTE_TILE_LO") != null;
+        if (knob("OPENMX_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        md.pick_norm = knob("OPENMX_PICK_NORM") != null;
+        if (knob("OPENMX_TILE")) |v| md.tile = std.mem.span(v);
+        if (knob("OPENMX_TILE_MIN")) |v| md.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
+        md.tile_lo = knob("OPENMX_TILE_LO") != null;
         try md.wrapShards();
         if (fast()) try md.repackWeights(speed_profile.repack);
-        if (knob("MOTE_REPACK")) |v| try md.repackWeights(std.mem.span(v));
+        if (knob("OPENMX_REPACK")) |v| try md.repackWeights(std.mem.span(v));
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
@@ -1317,8 +1317,8 @@ pub const Model = struct {
         };
     }
 
-    /// MOTE_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
-    /// MOTE_TILE_MIN rows (1) up.
+    /// OPENMX_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
+    /// OPENMX_TILE_MIN rows (1) up.
     fn tiles(md: *const Model, leaf: []const u8, m: usize) bool {
         const list = md.tile orelse return false;
         if (!md.nax or m < md.tile_min or m << @intFromBool(md.tile_lo) > md.tile_tm) return false;
@@ -1362,7 +1362,7 @@ pub const Model = struct {
         steps: std.ArrayList(Step) = .empty,
         /// CUDA: what `xq` holds as the last step left it, to be used again by a matvec of the same activations.
         quant: ?Quantized = null,
-        /// MOTE_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
+        /// OPENMX_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
         halved: ?usize = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
@@ -1428,7 +1428,7 @@ pub const Model = struct {
             const hp = b.md.hp;
             if (b.m > max_rows and !o.picks) return b.gemm(wt, x, o, out);
             if (b.md.tiles(wt.leaf, b.m) and !o.list and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
-                // MOTE_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
+                // OPENMX_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
                 // as halfs are made once for the tiles that follow one another on the same rows.
                 const s = &b.md.scratch;
                 const same = if (b.halved) |h| h == x.key() + wt.k else false;
@@ -1951,7 +1951,7 @@ pub const Model = struct {
         return .{ .name = name, .value = @intCast(value) };
     }
 
-    /// MOTE_PROFILE: prints where the GPU time of the forwards since the last report went, slowest kernel first.
+    /// OPENMX_PROFILE: prints where the GPU time of the forwards since the last report went, slowest kernel first.
     pub fn report(md: *Model) void {
         const tables = &(md.profile orelse return);
         for (tables, &md.forwards, 0..) |*table, *count, i| {
@@ -1976,7 +1976,7 @@ pub const Model = struct {
         }
     }
 
-    /// MOTE_TIMING: the request's time by part, then reset.
+    /// OPENMX_TIMING: the request's time by part, then reset.
     pub fn timingReport(md: *Model) void {
         if (!clock.on) return;
         const t = &clock;
@@ -2249,7 +2249,7 @@ pub const Model = struct {
         return n;
     }
 
-    /// MOTE_SHORTCHECK (bench): the shortlist pass just run for `token` against the full head's pass on the same
+    /// OPENMX_SHORTCHECK (bench): the shortlist pass just run for `token` against the full head's pass on the same
     /// state. Prints `shortcheck <ahead> <candidates same: 0/1> <shortlist ids whose logit differs> <max |diff|>`:
     /// the shortlist's logits must be the full head's logits at the shortlist's ids, and `cands` (the shortlist's best)
     /// the full head's best among those ids, best first, the lower id on a tie.
@@ -2433,7 +2433,7 @@ pub const Model = struct {
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
         var first: ?metal.Commands = null;
-        // MOTE_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
+        // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
         for (steps, 0..) |step, i| {
             if (which == .wide and clock.on and md.profile == null and i == md.wide_readout_at) {
@@ -2484,8 +2484,8 @@ pub const Model = struct {
         cmds.commit();
         const t_commit = os.nowNs();
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
-        // machine (MOTE_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
-        // wait sleeps unless MOTE_SPIN: polling saves it 0.03 ms of 15.
+        // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
+        // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
         if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
             if (trunk) |f| try f.spin();
@@ -2542,7 +2542,7 @@ pub const Model = struct {
         md.forwards[@intFromEnum(which)] += 1;
     }
 
-    /// MOTE_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read
+    /// OPENMX_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read
     /// once, memory bound, as a decode forward is), five times, its GPU time each and the median, and this thread's
     /// QoS class. A slow period (clocks, heat, another GPU client) shows here, apart from any change to the code.
     fn reference(md: *Model) !void {
@@ -2579,14 +2579,14 @@ pub const Model = struct {
         return metal.hostSeconds() * 1000;
     }
 
-    /// MOTE_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
+    /// OPENMX_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
     pub fn forcedRows(md: *Model) usize {
         if (md.force_count == 0) return 0;
         defer md.force_at += 1;
         return md.force_rows[md.force_at % md.force_count];
     }
 
-    /// Whether MOTE_SKIP's list `skip` has a prefix of step `name`.
+    /// Whether OPENMX_SKIP's list `skip` has a prefix of step `name`.
     fn skipped(skip: []const u8, name: []const u8) bool {
         var it = std.mem.tokenizeScalar(u8, skip, ',');
         while (it.next()) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
@@ -2661,7 +2661,7 @@ pub const Model = struct {
             }.work;
             // In parallel even for a decode step's 16 rows: a row is a random page of a table far larger than the
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
-            // in a few microseconds (MOTE_TIMING: 1.15 ms a decode step one row after another).
+            // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
             os.parallelFor(ids.len * hp.ple_heads, &ctx, row);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.

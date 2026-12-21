@@ -3,11 +3,11 @@
 ;
 ; Start (all paths are real paths, without symlinks; see docs/SANDBOX.md):
 ;   sandbox-exec -f sandbox/server.sb \
-;     -D BINARY=<the mote binary> -D KERNELS=<its kernels folder, as a real path> \
+;     -D BINARY=<the openmx binary> -D KERNELS=<its kernels folder, as a real path> \
 ;     -D KERNELS_LINK=<the binary's folder>/kernels \
 ;     -D MODEL_DIR=<a folder that holds the model, the vision tower and the n-gram table> \
 ;     -D USER_CACHE="$(getconf DARWIN_USER_CACHE_DIR)" \
-;     <the mote binary> <model.gguf> --port 8080 ...
+;     <the openmx binary> <model.gguf> --port 8080 ...
 (deny default)
 
 ; The base rules of a macOS process: dyld, the system libraries and frameworks (read and map), /dev/null, /dev/random,

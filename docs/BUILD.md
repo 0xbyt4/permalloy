@@ -26,8 +26,8 @@ ZIG=/path/to/zig-0.17.1/zig ./build.sh
 
 | Command | What it does | Output |
 |---|---|---|
-| `./build.sh` | Product build (`src/main.zig`). It runs the `fast` profile unless `--profile exact` is given. | `out/mote` |
-| `./build.sh bench` | Bench build, which reads the `MOTE_*` settings from the environment (`src/bench.zig`) | `out/mote-bench` |
+| `./build.sh` | Product build (`src/main.zig`). It runs the `fast` profile unless `--profile exact` is given. | `out/openmx` |
+| `./build.sh bench` | Bench build, which reads the `OPENMX_*` settings from the environment (`src/bench.zig`) | `out/openmx-bench` |
 | `./build.sh test` | Unit tests (see [TESTING.md](TESTING.md)). No model and no GPU. | none |
 | `./build.sh kernels` | Kernel tests (`tests/quants.zig`). They run on the GPU with synthetic weights. No model. | none |
 | `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |

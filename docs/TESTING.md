@@ -38,22 +38,22 @@ The weights come from `tests/fixtures/*.bin`.
 No model file is read.
 
 One case reads rows from a real model file.
-It is skipped unless `MOTE_TEST_GGUF` names the first file of a model:
+It is skipped unless `OPENMX_TEST_GGUF` names the first file of a model:
 
 ```sh
-MOTE_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
+OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
 ```
 
 ### Settings that change the unit tests
 
-The test binaries read the `MOTE_*` environment variables, as the bench build does.
-For example, `MOTE_LENIENT` changes the draft acceptance rule.
-Run the tests with no `MOTE_*` variable set.
+The test binaries read the `OPENMX_*` environment variables, as the bench build does.
+For example, `OPENMX_LENIENT` changes the draft acceptance rule.
+Run the tests with no `OPENMX_*` variable set.
 
 ## Tests that need the model
 
 These scripts take the path of the model's first file.
-Each one builds the product build first (`./build.sh`) and uses `out/mote`.
+Each one builds the product build first (`./build.sh`) and uses `out/openmx`.
 They start it with `--profile exact`, so that no lossy setting changes the results.
 
 | Script | What it checks | What it needs besides the model |
@@ -66,4 +66,4 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 It needs `tiktoken`. You need it only when the tokenizer or the chat template changes.
 
 The servers that these scripts start listen on 127.0.0.1 only.
-They write their logs to `/tmp/mote-*.log`.
+They write their logs to `/tmp/openmx-*.log`.

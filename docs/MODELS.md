@@ -53,19 +53,19 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 Start the engine with the path of part 1:
 
 ```
-mote <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
+out/openmx <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
 ```
 
 ### If you give no model path
 
 Without a `.gguf` path the engine searches these directories under your home directory, down to four levels:
-`.mote/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
+`.openmx/models`, `.mote/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
 It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
 
 If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
-Without a terminal it does not download and exits. A download goes to `~/.mote/models/` with `/usr/bin/curl`.
+Without a terminal it does not download and exits. A download goes to `~/.openmx/models/` with `/usr/bin/curl`.
 Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO packs, not the measured BF16 one.
-`mote models` lists the packs and the ones on your Mac.
+`out/openmx models` lists the packs and the ones on your Mac.
 
 ## Where to get the files
 
@@ -117,7 +117,7 @@ same command again (`--continue-at -`).
 5. Start the engine with the path of part 1:
 
    ```sh
-   mote ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
    ```
 
 The folder name `~/models/qwen4-gsq-rco` is an example. Any folder works, if the three files keep this layout.

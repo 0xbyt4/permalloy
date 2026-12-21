@@ -369,7 +369,7 @@ pub const Commands = struct {
         }
     }
 
-    /// MOTE_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
+    /// OPENMX_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
     pub fn spin(self: Commands) !void {
         while (msg(usize, self.cb, "status", .{}) < 4) std.atomic.spinLoopHint();
         if (msg(usize, self.cb, "status", .{}) != 4) return self.wait();

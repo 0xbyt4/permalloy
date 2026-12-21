@@ -1,7 +1,7 @@
-//! Mote: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
+//! openmx: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
 const std = @import("std");
-/// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how mote
-/// runs (MOTE_ROWS, MOTE_SKIP, MOTE_SHARE, MOTE_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
+/// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how openmx
+/// runs (OPENMX_ROWS, OPENMX_SKIP, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
 /// the bench build's root.
 pub const mote_bench = false;
 pub const gguf = @import("gguf.zig");
@@ -21,12 +21,12 @@ const models = @import("models.zig");
 const out = os.out;
 
 const usage =
-    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N]
+    \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
     \\         --no-agent: accepted for older scripts; it does nothing
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
-    \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or MOTE_NO_WARM set)
-    \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or MOTE_NO_COPY set)
+    \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
+    \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
     \\                       1: no drafting, as --no-mtp --no-copy
     \\         --profile: fast unless given: the fastest settings measured; three of them change the output distribution
@@ -37,13 +37,13 @@ const usage =
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
     \\         images need the model's vision tower: --mmproj, or an mmproj*.gguf beside the model or a directory up
     \\         --ple: optional override for a separate n-gram table (auto-resolved from ngram/Qwen4-35B-A3B-ngram-*.gguf)
-    \\       mote models                     the packs: which this Mac has, which it can hold; download one
-    \\       mote dump <model.gguf>          list metadata and tensors
-    \\       mote selftest <model.gguf> <oracle.json>   tokenizer and chat rendering against the reference ids
-    \\       mote weights <model.gguf>       serve dequantized rows on stdin/stdout (tests/vision.py)
-    \\       mote logits <model.gguf> <ids file> [rows]   top 5 log-probabilities after every token, `rows` a forward
-    \\       mote drafts <model.gguf> <ids file> [rows]   the MTP head's top 5 for the token after the next, after every forward
-    \\       mote tower <mmproj.gguf> <image> <out file> [width]   the vision tower's rows of an image: u32 grid height and width, then f32 rows
+    \\       openmx models                     the packs: which this Mac has, which it can hold; download one
+    \\       openmx dump <model.gguf>          list metadata and tensors
+    \\       openmx selftest <model.gguf> <oracle.json>   tokenizer and chat rendering against the reference ids
+    \\       openmx weights <model.gguf>       serve dequantized rows on stdin/stdout (tests/vision.py)
+    \\       openmx logits <model.gguf> <ids file> [rows]   top 5 log-probabilities after every token, `rows` a forward
+    \\       openmx drafts <model.gguf> <ids file> [rows]   the MTP head's top 5 for the token after the next, after every forward
+    \\       openmx tower <mmproj.gguf> <image> <out file> [width]   the vision tower's rows of an image: u32 grid height and width, then f32 rows
     \\
 ;
 
@@ -78,8 +78,8 @@ pub fn main(init: std.process.Init) !void {
     var mmproj: ?[]const u8 = null;
     var ple: ?[]const u8 = null;
     var slots: usize = state.max_slots;
-    var warm_table = std.c.getenv("MOTE_NO_WARM") == null;
-    var copy_drafts = std.c.getenv("MOTE_NO_COPY") == null;
+    var warm_table = os.setting("OPENMX_NO_WARM") == null;
+    var copy_drafts = os.setting("OPENMX_NO_COPY") == null;
     var draft_rows: usize = model.default_draft_rows;
     var profile: model.Profile = if (model.bench) .exact else model.default_profile;
     var i: usize = 0;
@@ -182,7 +182,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
             model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
     } else std.debug.print("profile exact\n", .{});
-    out("Mote: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
+    out("openmx: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         server.model_name, port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
     });
     gate.server.store(&server, .release);
