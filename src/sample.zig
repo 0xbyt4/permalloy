@@ -19,7 +19,11 @@ fn readKnobs() void {
     knobs_read = true;
     if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
-    if (knob("OPENMX_LENIENT_TV")) |t| lenient_tv_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch null;
+    if (knob("OPENMX_LENIENT_TV")) |t| {
+        // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
+        const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
+        lenient_tv_knob = if (v >= 0) v else null;
+    }
 }
 
 /// OPENMX_LENIENT_TV (bench): the most a lenient row's draw may differ from the row's own distribution, as a total
