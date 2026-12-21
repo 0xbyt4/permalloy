@@ -68,7 +68,8 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 | State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig:183, src/model.zig:203, src/model.zig:210, src/model.zig:1058 | Depends on the working set Metal reports | verified on M5 Pro only |
 | The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:39, src/models.zig:130, src/models.zig:223-234 | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
 
-The measured memory footprint is 24.4 GB with the 15.5 GB weight file (M5 Pro, 48 GB, macOS 27). The working
+The measured memory footprint is 24.4 GB with the 15.5 GB weight file (M5 Pro, 48 GB, macOS 27). The record
+does not give the context size, slot count or profile; this number will be measured again (see the README). The working
 set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 ## Known risks
