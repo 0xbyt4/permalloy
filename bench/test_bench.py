@@ -144,6 +144,18 @@ class BenchTest(unittest.TestCase):
             self.assertIn(" 3.00  apart", rows[("prose", "generate_tok_s")])
             self.assertIn(" 1.00  overlap", rows[("prose", "prompt_tok_s")])
             self.assertIn("in one result only: code", out)
+            self.assertNotIn("note:", out)
+            result["top_k"] = 20
+            with open(b, "w") as f:
+                json.dump(result, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("note:", out)
+            with open(b, "w") as f:
+                del result["top_k"]
+                result["top_p"] = 0.8
+                json.dump(result, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("note:", out)
             self.assertEqual(len(self.server.requests), sent)  # --compare sends no request
             code, _, err = run(["--compare", a, os.path.join(d, "missing.json")])
             self.assertEqual(code, 2)
@@ -160,6 +172,22 @@ class BenchTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 bench.parse_args(["--temperature", "warm"])
+
+    def test_top_p_and_top_k(self):
+        code, out, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose", "--top-p", "0.95", "--top-k", "20"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual((result["top_p"], result["top_k"]), (0.95, 20))
+        self.assertTrue(all(b["top_p"] == 0.95 and b["top_k"] == 20 for b in self.server.requests))
+        self.server.requests.clear()
+        code, out, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual((json.loads(out)["top_p"], json.loads(out)["top_k"]), (None, None))
+        self.assertTrue(all("top_p" not in b and "top_k" not in b for b in self.server.requests))
+        for bad in (["--top-p", "0"], ["--top-p", "1.5"], ["--top-k", "-1"], ["--top-k", "2.5"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(bad)
 
     def test_unknown_workload(self):
         code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
