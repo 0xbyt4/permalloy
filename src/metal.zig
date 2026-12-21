@@ -180,8 +180,7 @@ pub const Device = struct {
         return keep(b);
     }
 
-    /// A buffer the host reads and writes: on Metal every buffer is, and `publish` / `fetch` have nothing to move
-    /// (they do on CUDA, where the host's copy is apart from the GPU's).
+    /// A buffer the host reads and writes: on Metal every buffer is, and `publish` / `fetch` have nothing to move.
     pub fn hostBuffer(self: Device, len: usize) !Buffer {
         return self.buffer(len);
     }
