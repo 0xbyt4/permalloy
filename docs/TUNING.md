@@ -14,7 +14,9 @@ The repository makes two binaries (see [BUILD.md](BUILD.md)):
   It ignores all other `OPENMX_*` variables.
 - The **bench build** (`src/bench.zig`). It reads all variables on this page.
   It starts with the `exact` profile, so the variables alone decide how it runs.
-  With `--profile fast`, the values of the `fast` profile replace the variables that the profile sets.
+  With `--profile fast`, it starts from the values of the `fast` profile. A variable that is set replaces the
+  profile's value, so you can measure the profile with one setting changed. `OPENMX_ROWS` replaces the whole
+  list of row counts. `OPENMX_COPY` can only turn copied drafts on, so it has no effect with `--profile fast`.
 
 The kernel tests (`tests/quants.zig`) read the variables of the bench build too.
 
