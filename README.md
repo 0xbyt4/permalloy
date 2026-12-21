@@ -67,13 +67,14 @@ The model needs three files:
 | File | What it is | Where the engine keeps it |
 |---|---|---|
 | `...-00001-of-00002.gguf` | the weights, a community quant of about 3 bits a weight | GPU memory |
-| `ngram/...-ngram-BF16.gguf` | the second part of the model: the n-gram table | read from disk when needed |
+| `ngram/...-ngram-BF16.gguf` | the second part of the model: the n-gram table | on disk, mapped into memory; after the load, a background thread reads it once into the file cache (`--no-warm` skips this) |
 | `mmproj-...-BF16.gguf` | the vision tower, for images | GPU memory |
 
 The n-gram table is required. Without it, the model does not load.
-The engine looks for it in an `ngram/` folder beside the weights or one folder up.
-The engine also accepts a Q8_0 table (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`) and prefers it when both are
-present. We did not measure openmx with the Q8_0 table.
+The engine looks for it beside the weights and one folder up, in an `ngram/` folder or without one.
+The engine also accepts a Q8_0 table (`Qwen4-35B-A3B-ngram-Q8_0.gguf`) and prefers it when both are
+present. We did not measure openmx with the Q8_0 table. [docs/MODELS.md](docs/MODELS.md) gives the full
+lookup order.
 
 The vision tower is optional. Without it, the engine serves text only. Use `--no-vision` to skip it and
 give its memory to the context.
@@ -107,7 +108,7 @@ All other parts of the `fast` profile are exact. All numbers in [Measurements](#
 | `--port N` | the API port; 8080 unless given |
 | `--ctx N` | the context in tokens; as many as the memory holds unless given, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
-| `--ple <file>` | the n-gram table, when it is not in `ngram/` beside the weights or one folder up |
+| `--ple <file>` | the n-gram table, when the engine does not find it on its own |
 | `--no-vision` | do not load the vision tower: text only |
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
@@ -134,8 +135,8 @@ We measured openmx on one machine only:
 |---|---|
 | Thinking text | 119 to 123 tok/s |
 | Answers | 111 to 114 tok/s |
-| Agent chats with tool calls | 122 to 150 tok/s |
-| A tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
+| API chat requests with tool calls | 122 to 150 tok/s |
+| An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
 | Prompt read | about 2,000 tok/s |
 | Model load | 25 to 26 s |
 | Memory footprint | 24.4 GB |
