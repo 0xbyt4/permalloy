@@ -2051,7 +2051,6 @@ pub const Model = struct {
         return @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(@max(n, 1)));
     }
 
-    /// Builds the forwards now rather than in the first request.
     /// OPENMX_TIMING: one line a phase of the load, its wall time since `at` (then moved to now).
     pub fn loadPhase(comptime what: []const u8, at: *u64) void {
         if (os.setting("OPENMX_TIMING") == null) return;
@@ -2059,6 +2058,7 @@ pub const Model = struct {
         at.* = os.nowNs();
     }
 
+    /// Builds the forwards now rather than in the first request.
     pub fn warm(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
