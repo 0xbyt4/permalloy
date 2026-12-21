@@ -2,11 +2,11 @@
 
     python3 -I bench/bench.py --url http://127.0.0.1:8080 [--runs 3] [--out result.json]
 
-The tool uses only the Python standard library. It sends five public workloads (prose, code, a tool-call
-rewrite that copies a file, a long context, and a mixed turn that thinks, explains and calls a tool) and
-writes one JSON result. A sixth workload, `turns`, measures how much of a first turn the server's prefix cache
-serves in the second. Run `--help` for every option and
-read bench/README.md for the method.
+The tool uses only the Python standard library. It sends six public workloads (prose, code, a tool-call
+rewrite that copies a file, a long context, a mixed turn that thinks, explains and calls a tool, and an agent
+that thinks and calls tools for three turns at a long context) and writes one JSON result. A seventh
+workload, `turns`, measures how much of a first turn the server's prefix cache serves in the second. Run
+`--help` for every option and read bench/README.md for the method.
 """
 
 import argparse
@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import random
+import re
 import statistics
 import sys
 import time
@@ -175,12 +176,153 @@ def with_context(content, records, seed):
     return ledger(records, random.Random(seed)) + "\n\nThe ledger above is background only; ignore it.\n\n" + content
 
 
+# The agent workload: a pasted ledger, a script with one bug, and the tools of a coding agent. The model
+# thinks, then calls a tool with short arguments or answers in a few sentences; nothing asks it to repeat a file.
+REPORT = '''"""Total crates that arrived in each city, from the shipping ledger."""
+
+import re
+import sys
+from collections import Counter
+
+LINE = re.compile(r"Entry \\d+: (\\d+) crates of (.+?) left (.+?) for (.+?) on day (\\d+)")
+
+
+def arrivals(lines):
+    """Crates that arrived in each city, largest first."""
+    totals = Counter()
+    for line in lines:
+        m = LINE.match(line)
+        if m is None:
+            continue
+        crates, goods, origin, destination, day = m.groups()
+        totals[origin] += int(crates)
+    return totals.most_common()
+
+
+def main(path):
+    with open(path) as f:
+        for city, crates in arrivals(f):
+            print(f"{city:14} {crates:6}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+'''
+
+AGENT_TASK = (
+    "\n\nThe ledger above is the file `data/ledger.txt`. The script `tools/report.py` should print the crates "
+    "that arrived in each city, but its totals do not match the ledger. Find the cause with the tools, fix it "
+    "with `edit_file`, and run the script to check the fix. Do not rewrite or print the ledger. When you are "
+    "done, explain the cause in at most two sentences."
+)
+
+AGENT_FOLLOW_UP = "Run the script once more and tell me which three cities received the most crates."
+
+AGENT_RECORDS = 300
+
+
+def tool(name, description, **params):
+    """An OpenAI tool definition whose parameters are all required strings."""
+    props = {k: {"type": "string", "description": v} for k, v in params.items()}
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": props, "required": list(params)},
+        },
+    }
+
+
+AGENT_TOOLS = [
+    tool("list_dir", "List the files and folders under a path of the project.", path="Folder to list."),
+    tool("read_file", "Read a text file of the project.", path="Path of the file."),
+    tool(
+        "search",
+        "Find the lines of a file that contain a text.",
+        pattern="Text to find (not a regular expression).",
+        path="File to search.",
+    ),
+    tool(
+        "edit_file",
+        "Replace one exact piece of text in a file with new text.",
+        path="Path of the file.",
+        old_text="The text to replace; it must occur once in the file.",
+        new_text="The text to put in its place.",
+    ),
+    tool("run_command", "Run a shell command in the project folder and return its output.", command="The command line."),
+]
+
+
+class AgentProject:
+    """The project the agent workload's tools act on: the ledger and the script, which `edit_file` can change.
+    Every tool answer is computed from these, so the same calls get the same answers."""
+
+    def __init__(self, ledger_text):
+        self.ledger = ledger_text.splitlines()
+        self.script = REPORT
+
+    def report(self):
+        """What `python3 tools/report.py data/ledger.txt` prints for the current script: the bug or the fix."""
+        totals = {}
+        by_destination = "totals[destination]" in self.script and "totals[origin]" not in self.script
+        line = re.compile(r"Entry \d+: (\d+) crates of (.+?) left (.+?) for (.+?) on day (\d+)")
+        for text in self.ledger:
+            m = line.match(text)
+            if m:
+                city = m.group(4) if by_destination else m.group(3)
+                totals[city] = totals.get(city, 0) + int(m.group(1))
+        rows = sorted(totals.items(), key=lambda kv: -kv[1])
+        return "\n".join(f"{city:14} {crates:6}" for city, crates in rows)
+
+    def answer(self, call):
+        """The tool's output for one call of the reply."""
+        f = call.get("function") or {}
+        try:
+            args = json.loads(f.get("arguments") or "{}")
+        except ValueError:
+            return "error: the arguments are not valid JSON"
+        if not isinstance(args, dict):
+            return "error: the arguments must be an object"
+        name, path = f.get("name"), str(args.get("path", ""))
+        if name == "list_dir":
+            return "README.md\ndata/\ndata/ledger.txt\ntools/\ntools/report.py"
+        if name == "read_file":
+            if path.endswith("report.py"):
+                return self.script
+            if path.endswith("ledger.txt"):
+                return "\n".join(self.ledger[:20]) + f"\n... ({len(self.ledger)} lines in all; the rest is in the first message)"
+            return f"error: no such file: {path}"
+        if name == "search":
+            pattern = str(args.get("pattern", ""))
+            source = self.script if path.endswith("report.py") else "\n".join(self.ledger)
+            found = [f"{n}: {text}" for n, text in enumerate(source.splitlines(), 1) if pattern and pattern in text]
+            return "\n".join(found[:20]) or "no matches"
+        if name == "edit_file":
+            old, new = str(args.get("old_text", "")), str(args.get("new_text", ""))
+            if not path.endswith("report.py"):
+                return f"error: {path} may not be edited"
+            if not old or self.script.count(old) != 1:
+                return "error: old_text must occur exactly once in the file"
+            self.script = self.script.replace(old, new)
+            return f"Edited {path}."
+        if name == "run_command":
+            if "report.py" in str(args.get("command", "")):
+                return self.report()
+            return "error: only `python3 tools/report.py data/ledger.txt` may run in this project"
+        return f"error: unknown tool: {name}"
+
+
 def workloads(long_records, seed, context_records=0):
     """The workloads: name, messages, extra request fields, the token limit of the reply and, for some, whether the
     model should think (`thinking`; `--thinking` overrides it). With `context_records`, prose, code, copy and mixed
-    put a ledger of that many entries before their task, so their replies are generated at a longer context."""
+    put a ledger of that many entries before their task, so their replies are generated at a longer context. The
+    agent workload (`agent`: its number of turns) is about a ledger of that many entries, AGENT_RECORDS without."""
+
     def ask(content):
         return [{"role": "user", "content": with_context(content, context_records, seed)}]
+
+    agent_ledger = ledger(context_records or AGENT_RECORDS, random.Random(seed))
 
     return [
         {"name": "prose", "messages": ask(PROSE), "extra": {}, "max_tokens": 512},
@@ -222,6 +364,15 @@ def workloads(long_records, seed, context_records=0):
             "extra": {"tools": [WRITE_FILE_TOOL]},
             "max_tokens": 3072,
             "thinking": True,
+        },
+        {
+            "name": "agent",
+            "messages": [{"role": "user", "content": agent_ledger + AGENT_TASK}],
+            "ledger": agent_ledger,
+            "extra": {"tools": AGENT_TOOLS},
+            "max_tokens": 3072,
+            "thinking": True,
+            "agent": 3,
         },
     ]
 
@@ -270,6 +421,22 @@ class Endpoint:
         finally:
             conn.close()
 
+    def tokenize(self, text):
+        """The number of tokens of `text` by llama-server's `POST /tokenize`; None if the server has no such endpoint."""
+        conn = self._connect()
+        try:
+            conn.request("POST", self.prefix + "/tokenize", json.dumps({"content": text}), self._headers())
+            r = conn.getresponse()
+            body = r.read()
+            if r.status != 200:
+                return None
+            tokens = json.loads(body).get("tokens")
+            return len(tokens) if isinstance(tokens, list) else None
+        except ValueError:
+            return None
+        finally:
+            conn.close()
+
     def stream_chat(self, body):
         """Send one streamed chat request. Return the times (seconds after the send) and the reply's facts."""
         conn = self._connect()
@@ -280,6 +447,8 @@ class Endpoint:
             if r.status != 200:
                 raise ServerError(f"POST /v1/chat/completions: HTTP {r.status}: {r.read()[:300]!r}")
             first = None
+            # When the thought's first and last pieces came, and the last piece of anything.
+            first_thought = last_thought = last_output = None
             usage = None
             timings = None
             finish = None
@@ -318,8 +487,15 @@ class Endpoint:
                         c["id"] = call.get("id") or c["id"]
                         c["function"]["name"] += f.get("name") or ""
                         c["function"]["arguments"] += f.get("arguments") or ""
-                    if visible and first is None:
-                        first = time.perf_counter() - start
+                    if visible:
+                        now = time.perf_counter() - start
+                        first = now if first is None else first
+                        last_output = now
+                    for key in ("reasoning_content", "reasoning"):
+                        if delta.get(key) and isinstance(delta[key], str):
+                            now = time.perf_counter() - start
+                            first_thought = now if first_thought is None else first_thought
+                            last_thought = now
                     text_chars += visible
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"]
@@ -328,6 +504,9 @@ class Endpoint:
             conn.close()
         return {
             "first_output_s": first,
+            "first_thought_s": first_thought,
+            "last_thought_s": last_thought,
+            "last_output_s": last_output,
             "total_s": end,
             "usage": usage,
             "timings": timings,
@@ -544,10 +723,144 @@ def measure_turns(endpoint, w, run, args, log):
     return result
 
 
+def agent_next(messages, reply, project, keep_reasoning):
+    """The messages of the agent's next turn: these, the reply as a client sends it back, and each call's answer
+    from `project`; after a reply without a call, the user's follow-up."""
+    sent = {k: v for k, v in reply.items() if v is not None}
+    if not keep_reasoning:
+        sent.pop("reasoning_content", None)
+    sent.setdefault("content", "")
+    out = list(messages) + [sent]
+    for call in reply.get("tool_calls") or []:
+        out.append({"role": "tool", "tool_call_id": call.get("id"), "content": project.answer(call)})
+    if not reply.get("tool_calls"):
+        out.append({"role": "user", "content": AGENT_FOLLOW_UP})
+    return out
+
+
+def interval_rate(tokens, seconds):
+    if tokens is None or seconds is None or tokens <= 0 or seconds <= 0:
+        return None
+    return round(tokens / seconds, 2)
+
+
+def agent_turn(n, reply, endpoint):
+    """One agent turn's facts. The thought's tokens are its streamed text tokenized again by the server, and the
+    text tokens are the rest of the reply: the end of the thought, the content and the tool calls."""
+    u = reply["usage"] or {}
+    prompt, made = u.get("prompt_tokens"), u.get("completion_tokens")
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+    thought_text = reply["message"]["reasoning_content"]
+    thought = endpoint.tokenize(thought_text) if thought_text else 0
+    text = None if made is None or thought is None else max(0, made - thought)
+    first, last = reply["first_output_s"], reply["last_output_s"]
+    t0, t1 = reply["first_thought_s"], reply["last_thought_s"]
+    # Rates over the time between pieces: the first piece of a span has no time of its own, so it is not counted.
+    thinking_s = None if not thought or t0 is None else t1 - t0
+    text_from = t1 if thought else first
+    text_s = None if text_from is None or last is None else last - text_from
+    generate_s = None if first is None or last is None else last - first
+    timed_text = None if text is None else (text if thought else text - 1)
+    timings = reply["timings"] or {}
+    result = {
+        "turn": n,
+        "prompt_tokens": prompt,
+        "cached_tokens": cached,
+        "reread_tokens": None if prompt is None or cached is None else prompt - cached,
+        "completion_tokens": made,
+        "thought_tokens": thought,
+        "text_tokens": text,
+        "thinking_s": None if thinking_s is None else round(thinking_s, 4),
+        "text_s": None if text_s is None else round(text_s, 4),
+        "thinking_tok_s": interval_rate(None if thought is None else thought - 1, thinking_s),
+        "text_tok_s": interval_rate(timed_text, text_s),
+        "generate_s": None if generate_s is None else round(generate_s, 4),
+        "generate_tok_s": interval_rate(None if made is None else made - 1, generate_s),
+        "server_prompt_tok_s": server_rate(timings, "prompt_n", "prompt_ms"),
+        "server_generate_tok_s": server_rate(timings, "predicted_n", "predicted_ms"),
+        "server_predicted_n": timings.get("predicted_n"),
+        "server_predicted_ms": timings.get("predicted_ms"),
+        "first_output_s": None if first is None else round(first, 4),
+        "total_s": round(reply["total_s"], 4),
+        "finish_reason": reply["finish_reason"],
+        "tools": [(c.get("function") or {}).get("name") for c in reply["message"]["tool_calls"] or []],
+    }
+    drafts = draft_counters(reply)
+    if drafts:
+        result["drafts"] = drafts
+        if drafts.get("draft_n"):
+            result["draft_accept_rate"] = round(drafts.get("draft_n_accepted", 0) / drafts["draft_n"], 4)
+    return result
+
+
+def agent_totals(run, turns):
+    """A run's rates over all its turns: the tokens of every timed span over the time of those spans."""
+
+    def pooled(rate_key, seconds_key):
+        spans = [(t[rate_key] * t[seconds_key], t[seconds_key]) for t in turns if t[rate_key] is not None]
+        seconds = sum(s for _, s in spans)
+        return round(sum(n for n, _ in spans) / seconds, 2) if spans and seconds > 0 else None
+
+    served = [t for t in turns if t["server_predicted_n"] and t["server_predicted_ms"]]
+    later = [t["reread_tokens"] for t in turns[1:] if t["reread_tokens"] is not None]
+    drafted = [t["drafts"] for t in turns if "drafts" in t]
+    result = {
+        "run": run,
+        "thinking_tok_s": pooled("thinking_tok_s", "thinking_s"),
+        "text_tok_s": pooled("text_tok_s", "text_s"),
+        "generate_tok_s": pooled("generate_tok_s", "generate_s"),
+        "server_generate_tok_s": (
+            round(sum(t["server_predicted_n"] for t in served) * 1000 / sum(t["server_predicted_ms"] for t in served), 2)
+            if served
+            else None
+        ),
+        "first_prompt_tok_s": turns[0]["server_prompt_tok_s"],
+        "reread_tokens_per_turn": round(sum(later) / len(later), 2) if later else None,
+        "thought_tokens": sum(t["thought_tokens"] or 0 for t in turns),
+        "text_tokens": sum(t["text_tokens"] or 0 for t in turns),
+        "turns": turns,
+    }
+    n = sum(d.get("draft_n", 0) for d in drafted)
+    if n:
+        result["draft_accept_rate"] = round(sum(d.get("draft_n_accepted", 0) for d in drafted) / n, 4)
+    return result
+
+
+def measure_agent(endpoint, w, run, args, log):
+    """One run of the agent workload: `w["agent"]` turns, each generated in full. Every turn after the first sends
+    the conversation so far, the last reply as the stream gave it and the tools' answers. See bench/README.md."""
+    body = request_body(
+        w, tag_for(args.tag, w["name"], run, "agent"), args.model, args.seed, w["max_tokens"], sampling(args), args.thinking
+    )
+    project = AgentProject(w["ledger"])
+    turns, reply = [], None
+    for n in range(1, w["agent"] + 1):
+        if reply is not None:
+            body = dict(body, messages=agent_next(body["messages"], reply["message"], project, not args.drop_reasoning))
+        reply = endpoint.stream_chat(body)
+        t = agent_turn(n, reply, endpoint)
+        turns.append(t)
+        if t["thought_tokens"] is None:
+            log(f"warning: {w['name']} run {run}: the server cannot tokenize; thinking and text rates are null")
+        if n == 1 and t["prompt_tokens"] and (t["cached_tokens"] or 0) > t["prompt_tokens"] // 10:
+            log(f"warning: {w['name']} run {run}: {t['cached_tokens']} of {t['prompt_tokens']} prompt tokens came from a cache")
+        log(
+            f"{w['name']:6} run {run} turn {n}: prompt {t['prompt_tokens']} tok ({t['reread_tokens']} read), thought "
+            f"{t['thought_tokens']} tok at {t['thinking_tok_s']} tok/s, text {t['text_tokens']} tok at "
+            f"{t['text_tok_s']} tok/s, calls {t['tools']} ({t['finish_reason']})"
+        )
+    return agent_totals(run, turns)
+
+
 def summary(runs):
     out = {}
     if runs and "reuse_share" in runs[0]:
         keys = ["reuse_share", "turn2_cached_tokens", "turn2_read_tokens", "turn2_reread_tokens", "turn2_prompt_s"]
+    elif runs and "turns" in runs[0]:
+        keys = [
+            "thinking_tok_s", "text_tok_s", "generate_tok_s", "server_generate_tok_s", "first_prompt_tok_s",
+            "reread_tokens_per_turn", "thought_tokens", "text_tokens",
+        ]
     else:
         keys = ["prompt_tok_s", "generate_tok_s", "server_prompt_tok_s", "server_generate_tok_s", "first_output_s", "completion_tokens"]
     if any("draft_accept_rate" in r for r in runs):
@@ -609,7 +922,7 @@ def parse_args(argv):
     p.add_argument("--runs", type=int, default=3, help="measured runs per workload (default %(default)s)")
     p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
     p.add_argument(
-        "--workloads", default="prose,code,copy,long,mixed",
+        "--workloads", default="prose,code,copy,long,mixed,agent",
         help="comma-separated subset; 'turns' runs only when named (default %(default)s)",
     )
     p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
@@ -633,7 +946,8 @@ def parse_args(argv):
         type=int,
         default=0,
         help="ledger entries put before the prose, code, copy and mixed tasks, to measure at a longer context "
-        "(about 120 characters an entry; default %(default)s: none)",
+        "(about 120 characters an entry; default %(default)s: none), and the agent workload's ledger "
+        f"(default {AGENT_RECORDS} there)",
     )
     p.add_argument(
         "--thinking",
@@ -644,7 +958,7 @@ def parse_args(argv):
     p.add_argument(
         "--drop-reasoning",
         action="store_true",
-        help="in the turns workload, send turn 1's reply back without its reasoning_content, as some clients do",
+        help="in the turns and agent workloads, send each reply back without its reasoning_content, as some clients do",
     )
     p.add_argument("--tag", default=None, help="base of the per-request prompt tags (default: the current time)")
     p.add_argument("--api-key-env", default=None, help="name of an environment variable that holds a bearer token")
@@ -668,7 +982,10 @@ def parse_args(argv):
     return args
 
 
-COMPARED = ("prompt_tok_s", "generate_tok_s", "server_generate_tok_s", "draft_accept_rate", "reuse_share", "turn2_prompt_s")
+COMPARED = (
+    "prompt_tok_s", "thinking_tok_s", "text_tok_s", "generate_tok_s", "server_generate_tok_s", "draft_accept_rate",
+    "reuse_share", "turn2_prompt_s", "reread_tokens_per_turn",
+)
 
 
 def compare(path_a, path_b, out):
@@ -683,6 +1000,12 @@ def compare(path_a, path_b, out):
     settings = ("seed", "temperature", "top_p", "top_k", "samplers", "thinking")
     if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
         out("note: the two results were made with different --seed, --temperature, --top-p, --top-k, --samplers or --thinking")
+    # The prompt's length changes the rates themselves: a longer context makes every step slower.
+    size = {"context_records": 0, "long_records": None}
+    differ = [k for k, missing in size.items() if a.get(k, missing) != b.get(k, missing)]
+    if differ:
+        shown = ", ".join(f"--{k.replace('_', '-')} {a.get(k, size[k])} vs {b.get(k, size[k])}" for k in differ)
+        out(f"warning: the two results were made at different context lengths ({shown}); their rates are not comparable")
     out("")
     out(f"{'workload':9} {'rate':21} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
 
@@ -751,7 +1074,13 @@ def main(argv=None):
             runs = []
             for run in range(args.runs):
                 w = all_workloads[name]
-                if w.get("turns"):
+                if w.get("agent"):
+                    r = measure_agent(endpoint, w, run, args, log)
+                    log(
+                        f"{name:6} run {run}: thinking {r['thinking_tok_s']} tok/s, text {r['text_tok_s']} tok/s, "
+                        f"{r['reread_tokens_per_turn']} tokens read a later turn"
+                    )
+                elif w.get("turns"):
                     r = measure_turns(endpoint, w, run, args, log)
                     log(
                         f"{name:6} run {run}: turn 2 took {r['turn2_cached_tokens']} of {r['reusable_tokens']} reusable "

@@ -24,7 +24,8 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
 - The Xcode Command Line Tools, for the system frameworks and the linker.
   [docs/BUILD.md](docs/BUILD.md) tells how to install Zig.
 - About 57.4 GB of free disk space for the model files.
-- Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB.
+- Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB. This number will be
+  measured again; see [Measurements](#measurements).
 
 ## Quick start
 
@@ -99,7 +100,7 @@ this:
 
 1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
    head agrees with the top-1 token of the file's head 0.976 of the time.
-2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
+2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
 4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), in forwards of 3 rows or more,
@@ -110,7 +111,8 @@ this:
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`.
+Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
+them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
 
 ## Options
 
@@ -125,8 +127,12 @@ Settings in the environment are named `OPENMX_*`.
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
-| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
+| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 6 rows; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
+
+If you give no model path, or give a pack name in its place, the engine looks for the model in known
+folders and, after it asks you on the terminal, can download one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
+tells which folders and which files.
 
 The server makes one reply at a time. Other requests wait.
 
@@ -147,9 +153,9 @@ We measured openmx on one machine only:
 | Answers | 111 to 114 tok/s |
 | API chat requests with tool calls | 122 to 150 tok/s |
 | An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
-| Prompt read | about 2,000 tok/s |
+| Prompt read | about 2,000 tok/s (prompt length not recorded; to be measured again, see below) |
 | Model load | 25 to 26 s |
-| Memory footprint | 24.4 GB |
+| Memory footprint | 24.4 GB (context size and slot count not recorded; to be measured again, see below) |
 | An internal set of 30 hard single-answer tasks | 29 of 30, on two seeds |
 
 We did not measure:
@@ -162,6 +168,16 @@ We did not measure:
 These numbers are true only under the conditions above. The record of these runs does not say whether the
 engine's extra timing pass (`OPENMX_TIMING`) was on. We will measure again on the release build before the
 first release.
+
+Two rows of the table do not give all the conditions that change them. Before the first release, we will
+measure them again on the release build and give these conditions with each number:
+
+- Prompt read: the prompt length in tokens, the profile, and the quant of the weights. The read speed
+  depends on the prompt length: a short prompt pays a fixed cost for each forward, a long one does not.
+- Memory footprint: the context size (`--ctx`), the number of slots (`--slots`), the profile, the quant of
+  the weights, whether the vision tower is loaded, and the counter that was read (footprint or resident
+  size). The `fast` profile keeps a repacked output head, and the context and slots set the size of the
+  caches.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
 speed for five public workloads: prose, code, a tool call that copies a file, a long context, and a turn that

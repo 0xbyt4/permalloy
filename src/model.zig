@@ -75,6 +75,14 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
+/// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
+pub const exact_profile = struct {
+    /// The most rows of a forward whose drafts are copied from the text (`Model.copy_max`). A copied draft needs no
+    /// pass of the head, and every draft is verified, so the output stays the same. Measured on an M5 Pro: replies
+    /// that copy text came faster, byte for byte the same at temperature 0; others did not change.
+    pub const copy_max: usize = 6;
+};
+
 /// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
 pub const RowsAdapt = enum { off, always, greedy };
 
@@ -102,9 +110,11 @@ pub const Tuning = struct {
     tile_min: usize = 1,
     wide: usize = 0,
     repack: ?[]const u8 = null,
+    copy_max: usize = 0,
 
     pub fn resolve() Tuning {
         var t: Tuning = .{};
+        if (!fast()) t.copy_max = exact_profile.copy_max;
         if (fast()) {
             t.draft_below = speed_profile.draft_below;
             t.draft_seen = speed_profile.draft_seen;
@@ -139,6 +149,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
 };
@@ -230,6 +241,8 @@ pub const Pos = [3]u32;
 /// OPENMX_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
 /// and per reply token (`Run.next`). Printed and reset after each request.
 pub const Clock = struct {
+    /// The kinds of forward the counters are kept by (`kind`).
+    const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
     on: bool = false,
     forwards: [4]u64 = @splat(0),
     rows: [4]u64 = @splat(0),
@@ -324,6 +337,64 @@ pub const WideStats = struct {
 /// The QoS class a thread asks for with OPENMX_QOS=ui (sys/qos.h), once per thread.
 const qos_user_interactive: c_uint = 0x21;
 threadlocal var qos_set = false;
+/// OPENMX_STALLS: the system's page-ins, swap-ins and decompressions (host_statistics64, HOST_VM_INFO64) and this
+/// process's major faults (getrusage), to tell a stall that waited on memory from one that waited on the GPU.
+const Paging = struct {
+    pageins: u64 = 0,
+    swapins: u64 = 0,
+    decompressions: u64 = 0,
+    majflt: u64 = 0,
+
+    /// mach/vm_statistics.h `vm_statistics64`, in its order.
+    const VmStats = extern struct {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    };
+    const host_vm_info64: c_int = 4;
+    extern "c" fn mach_host_self() c_uint;
+    extern "c" fn host_statistics64(host: c_uint, flavor: c_int, info: *VmStats, count: *c_uint) c_int;
+
+    fn now() Paging {
+        var out = Paging{};
+        var vm: VmStats = undefined;
+        var count: c_uint = @sizeOf(VmStats) / @sizeOf(c_int);
+        if (host_statistics64(mach_host_self(), host_vm_info64, &vm, &count) == 0) {
+            out.pageins = vm.pageins;
+            out.swapins = vm.swapins;
+            out.decompressions = vm.decompressions;
+        }
+        const ru = std.posix.getrusage(std.posix.rusage.SELF);
+        out.majflt = @intCast(ru.majflt);
+        return out;
+    }
+
+    fn since(a: Paging, b: Paging) Paging {
+        return .{ .pageins = a.pageins -| b.pageins, .swapins = a.swapins -| b.swapins, .decompressions = a.decompressions -| b.decompressions, .majflt = a.majflt -| b.majflt };
+    }
+};
+
 extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
 extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, relative: *c_int) c_int;
 
@@ -612,6 +683,25 @@ pub const State = struct {
     /// The recurrent state in `slot`.
     pub fn recurrent(self: *const State, md: *const Model, slot: usize) Recurrent {
         return .{ .gdn = self.gdn, .hist = self.hist, .gdn_at = slot * md.hp.gdnState(), .hist_at = slot * md.hp.histBytes() };
+    }
+
+    /// The first `n` tokens of `from` as this state's: their ids, their places and their per-token histories (keys,
+    /// values, indexer keys and the pooled keys of the whole blocks among them), copied on the GPU. The recurrent state
+    /// is the caller's to set (`restore` from a mark after `n` tokens).
+    pub fn copyPrefix(self: *State, gpa: std.mem.Allocator, md: *const Model, from: *const State, n: usize) !void {
+        const hp = md.hp;
+        self.ids.clearRetainingCapacity();
+        try self.ids.appendSlice(gpa, from.ids.items[0..n]);
+        self.where.clearRetainingCapacity();
+        try self.where.appendSlice(gpa, from.where.items[0..@min(n, from.where.items.len)]);
+        if (n > 0) {
+            md.dev.copy(self.kv_k, 0, from.kv_k, 0, n * hp.kvStride() * 2);
+            md.dev.copy(self.kv_v, 0, from.kv_v, 0, n * hp.kvStride() * 2);
+            md.dev.copy(self.idx_k, 0, from.idx_k, 0, n * hp.idxStride() * 2);
+        }
+        if (n / hp.compress > 0) md.dev.copy(self.idx_b, 0, from.idx_b, 0, n / hp.compress * hp.idxStride() * 2);
+        // Other tokens than this state's own: `seen` reads the conversation again.
+        self.far_upto = std.math.maxInt(usize);
     }
 
     /// Back to `pos` tokens, where the recurrent state was `from` (null: none, no tokens).
@@ -917,6 +1007,9 @@ pub const Model = struct {
     /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
     /// of a forward is what the leaf costs inside the forward (`twice`).
     twice: ?[]const u8 = null,
+    /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
+    /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
+    attn_splits: usize = 0,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -961,6 +1054,10 @@ pub const Model = struct {
     qos: bool = false,
     /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     spin: bool = false,
+    /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
+    /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
+    /// it waited (0: off).
+    stall_ms: u64 = 0,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
@@ -995,8 +1092,9 @@ pub const Model = struct {
     /// (`state.Slot.next`). Off: every such forward takes the set rows. OPENMX_ROWS_ADAPT=greedy: only while the
     /// drafts are not drawn (temperature 0, or OPENMX_SPEC=0); any other value: always.
     rows_adapt: RowsAdapt = .off,
-    /// OPENMX_COPY_MAX (bench): with no set rows, the most rows of a forward whose drafts are copied from the text
-    /// (0: `draft_rows`, as the head's drafts). A copied draft needs no pass of the head, and every draft is verified.
+    /// With no set rows (the `exact` profile: `exact_profile.copy_max`; OPENMX_COPY_MAX in the bench build), the most
+    /// rows of a forward whose drafts are copied from the text (0: `draft_rows`, as the head's drafts). A copied draft
+    /// needs no pass of the head, and every draft is verified.
     copy_max: usize = 0,
     /// OPENMX_COPY_RESUME (bench): the copy goes on from its source past a token the text changed, put in or left
     /// out (`state.Slot.resumeCopy`).
@@ -1033,6 +1131,9 @@ pub const Model = struct {
     /// OPENMX_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
     /// tile. A row's logits are the same whatever the tile (tests/quants.zig).
     wide_tm: usize = 64,
+    /// OPENMX_MOE_SMALL_TILE (bench): the rows of an expert's tile in a short chunk or a wide round, where an expert
+    /// gets few of the rows: 8, 16, 32 or 64. 0: as `program` picks it (64 with matrix units, else 8).
+    moe_small_tile: usize = 0,
     /// OPENMX_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
     /// state too, and each row's logits are compared with the wide round's (`state.Slot.wideTwin`).
     wide_twin: bool = false,
@@ -1098,11 +1199,11 @@ pub const Model = struct {
         }
         md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("OPENMX_SPIN") != null;
+        if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
         if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
-        if (knob("OPENMX_COPY_MAX")) |v| md.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         md.copy_resume = knob("OPENMX_COPY_RESUME") != null;
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
@@ -1114,12 +1215,20 @@ pub const Model = struct {
         md.chain = tuning.chain;
         md.copy_rows = tuning.copy_rows;
         md.copy_window = tuning.copy_window;
+        md.copy_max = tuning.copy_max;
         md.force_rows = tuning.force_rows;
         md.force_count = tuning.force_count;
         md.tile = tuning.tile;
         md.tile_min = tuning.tile_min;
         md.wide = tuning.wide;
         if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
+        if (knob("OPENMX_MOE_SMALL_TILE")) |v| {
+            const want = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            md.moe_small_tile = switch (want) {
+                8, 16, 32, 64 => want,
+                else => 0,
+            };
+        }
         md.wide_twin = knob("OPENMX_WIDE_TWIN") != null;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
@@ -1137,6 +1246,7 @@ pub const Model = struct {
         md.pick_norm = knob("OPENMX_PICK_NORM") != null;
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
+        if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         try md.wrapShards();
         if (tuning.repack) |spec| try md.repackWeights(spec);
@@ -1786,7 +1896,7 @@ pub const Model = struct {
             // A KV head's keys are read once for all its query heads, a simdgroup of a threadgroup each; `splits`
             // threadgroups a (KV head, row) share its keys, and a combine merges their partial softmaxes.
             const by_cores = std.math.floorPowerOfTwo(usize, @max(md.cores / hp.kv, 1));
-            const splits = std.math.clamp(by_cores, 2, attn_splits_max);
+            const splits = std.math.clamp(if (md.attn_splits != 0) md.attn_splits else by_cores, 2, attn_splits_max);
             const part = [_]Macro{mac("SPLITS", splits)};
             try b.kernel("attn_decode", &(macros ++ part), .{ hp.kv, 0, splits }, .{ 32, hp.heads / hp.kv, 1 }, &.{
                 fx(0, s.q), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.attn_part), fx(4, b.ctl), fx(5, s.sel),
@@ -2027,7 +2137,7 @@ pub const Model = struct {
         const t = &clock;
         // The bench build's check of the GPU's speed (a slow period shows apart from code changes).
         if (bench) md.reference() catch {};
-        const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
+        const names = Clock.names;
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
             if (n == 0) continue;
@@ -2182,7 +2292,7 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
-        const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
@@ -2604,6 +2714,7 @@ pub const Model = struct {
         const commit_last = metal.hostSeconds();
         cmds.commit();
         const t_commit = os.nowNs();
+        const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
         // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
         // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
@@ -2654,6 +2765,12 @@ pub const Model = struct {
             clock.wake_ns[k] += ns(woke - last.gpu_end);
             const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
             if (extra > 1_000_000) clock.slow[k] += 1;
+            if (md.stall_ms != 0 and extra >= md.stall_ms * 1_000_000) {
+                const d = Paging.now().since(paged);
+                std.debug.print("stall {s}: {d} rows, waited {d:.1} ms past its {d:.3} ms of GPU (sched {d:.1}, driver {d:.1}); while waiting: system page-ins {d}, swap-ins {d}, decompressions {d}; this process's major faults {d}\n", .{
+                    Clock.names[k], n, @as(f64, @floatFromInt(extra)) / 1e6, gpu * 1e3, (head.gpu_start - (if (first != null) commit_first else commit_last)) * 1e3, (head.gpu_start - head.kernel_start) * 1e3, d.pageins, d.swapins, d.decompressions, d.majflt,
+                });
+            }
             clock.worst_ns[k] = @max(clock.worst_ns[k], extra);
             if (k == 0 and n <= slots) {
                 clock.by_rows[n - 1] += 1;
@@ -2895,7 +3012,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE" };
+    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX" };
     for (names) |n| _ = c.unsetenv(n);
     defer for (names) |n| {
         _ = c.unsetenv(n);
@@ -2911,6 +3028,8 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(speed_profile.chain, plain.chain);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
+    // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
+    try std.testing.expectEqual(@as(usize, 0), plain.copy_max);
 
     _ = c.setenv("OPENMX_ROWS", "2,3", 1);
     _ = c.setenv("OPENMX_TILE", "ffn_down", 1);
@@ -2936,6 +3055,9 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(@as(usize, 0), exact.force_count);
     try std.testing.expect(exact.repack == null);
     try std.testing.expect(exact.draft_below == null);
+    try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
+    _ = c.setenv("OPENMX_COPY_MAX", "0", 1);
+    try std.testing.expectEqual(@as(usize, 0), Tuning.resolve().copy_max);
 }
 
 test "OPENMX_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {
@@ -2951,4 +3073,17 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "the paging counters read the system's vm statistics in their layout" {
+    const a = Paging.now();
+    var vm: Paging.VmStats = undefined;
+    var count: c_uint = @sizeOf(Paging.VmStats) / @sizeOf(c_int);
+    try std.testing.expectEqual(@as(c_int, 0), Paging.host_statistics64(Paging.mach_host_self(), Paging.host_vm_info64, &vm, &count));
+    // The kernel fills the whole struct (HOST_VM_INFO64_COUNT), and its page counts fit in physical memory.
+    try std.testing.expectEqual(@as(c_uint, @sizeOf(Paging.VmStats) / @sizeOf(c_int)), count);
+    const pages = @as(u64, vm.free_count) + vm.active_count + vm.inactive_count + vm.wire_count;
+    try std.testing.expect(pages > 0 and pages * std.heap.pageSize() <= try std.process.totalSystemMemory());
+    const b = Paging.now();
+    try std.testing.expect(b.pageins >= a.pageins and b.majflt >= a.majflt);
 }

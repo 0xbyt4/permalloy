@@ -47,7 +47,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["model"], "fake-model")
-        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed"})
+        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed", "agent"})
         code, out, err = run(["--url", self.url, "--runs", "2", "--workloads", "turns", "--tag", "t"])
         self.assertEqual(code, 0, err)
         # The fake server sends the reply back word for word, so turn 2 reads all of turn 1 from its cache.
@@ -56,7 +56,7 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(r["turn2_reread_tokens"], 0)
             self.assertEqual(r["turn1_tool_calls"], 1)
         for name, w in result["workloads"].items():
-            if name == "turns":
+            if name == "agent":
                 continue
             for r in w["runs"]:
                 self.assertLessEqual(r["cached_tokens"], 2, name)  # the role and "Request" before the tag
@@ -183,6 +183,27 @@ class BenchTest(unittest.TestCase):
                 json.dump(result, f)
             code, out, err = run(["--compare", a, b])
             self.assertIn("note:", out)
+            self.assertNotIn("warning:", out)
+            # A longer context makes the rates themselves different: a warning, naming both values.
+            del result["top_p"]
+            result["context_records"] = 1500
+            with open(b, "w") as f:
+                json.dump(result, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("warning: the two results were made at different context lengths (--context-records 0 vs 1500)", out)
+            # A result from before --context-records (no such field) counts as 0.
+            del result["context_records"]
+            result["long_records"] = 300
+            with open(b, "w") as f:
+                json.dump(result, f)
+            with open(a) as f:
+                older = json.load(f)
+            del older["context_records"]
+            with open(a, "w") as f:
+                json.dump(older, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("(--long-records 400 vs 300)", out)
+            self.assertNotIn("--context-records", out)
             self.assertEqual(len(self.server.requests), sent)  # --compare sends no request
             code, _, err = run(["--compare", a, os.path.join(d, "missing.json")])
             self.assertEqual(code, 2)
@@ -220,6 +241,137 @@ class BenchTest(unittest.TestCase):
         code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
         self.assertEqual(code, 2)
         self.assertIn("poetry", err)
+
+
+class AgentTest(unittest.TestCase):
+    def setUp(self):
+        self.server = fake.serve(prompt_tok_s=20000.0, generate_tok_s=200.0, reply_tokens=20, reasoning_tokens=30, timings=True)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_three_turns_with_the_tools_answers(self):
+        code, out, err = run(["--url", self.url, "--runs", "2", "--workloads", "agent", "--warmup", "0", "--tag", "a"])
+        self.assertEqual(code, 0, err)
+        chats = [b for b in self.server.requests if "messages" in b]
+        self.assertEqual(len(chats), 6)
+        first, second, third = chats[:3]
+        self.assertEqual(first["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual([t["function"]["name"] for t in first["tools"]], ["list_dir", "read_file", "search", "edit_file", "run_command"])
+        task = first["messages"][1]["content"]
+        self.assertIn(f"Entry {bench.AGENT_RECORDS}:", task)
+        self.assertNotIn(f"Entry {bench.AGENT_RECORDS + 1}:", task)
+        self.assertTrue(task.endswith(bench.AGENT_TASK))
+        # Each turn sends the last one's messages, its reply with the thought, and the tool's answer to the call.
+        self.assertEqual(second["messages"][:-2], first["messages"])
+        self.assertEqual(third["messages"][:-2], second["messages"])
+        sent, answer = third["messages"][-2:]
+        self.assertEqual(sent["reasoning_content"].split(), [f"r{i}" for i in range(30)])
+        self.assertEqual(sent["tool_calls"][0]["function"]["name"], "list_dir")
+        self.assertEqual(answer, {"role": "tool", "tool_call_id": "call_0", "content": "README.md\ndata/\ndata/ledger.txt\ntools/\ntools/report.py"})
+        # Every turn is generated in full, under one tag: the later turns' prompts come from the cache.
+        self.assertTrue(all(b["max_tokens"] == 3072 for b in chats))
+        self.assertEqual(len({b["messages"][0]["content"] for b in chats}), 2)
+        result = json.loads(out)["workloads"]["agent"]
+        r = result["runs"][0]
+        turns = r["turns"]
+        self.assertEqual([t["turn"] for t in turns], [1, 2, 3])
+        for t in turns:
+            self.assertEqual((t["completion_tokens"], t["thought_tokens"], t["text_tokens"]), (50, 30, 20))
+            self.assertEqual(t["tools"], ["list_dir"])
+            self.assertEqual(t["finish_reason"], "tool_calls")
+            # Sleep overshoot and HTTP only make the fake server look slower than its nominal 200 tok/s.
+            for key in ("thinking_tok_s", "text_tok_s", "generate_tok_s", "server_generate_tok_s"):
+                self.assertLess(t[key], 200 * 1.05, key)
+                self.assertGreater(t[key], 200 * 0.6, key)
+        self.assertLessEqual(turns[0]["cached_tokens"], 2)
+        # A later turn reads only the tool's answer and the template's tokens around it, never the reply again.
+        for t in turns[1:]:
+            self.assertGreater(t["cached_tokens"], turns[0]["prompt_tokens"])
+            self.assertLess(t["reread_tokens"], 20)
+        self.assertEqual(r["reread_tokens_per_turn"], (turns[1]["reread_tokens"] + turns[2]["reread_tokens"]) / 2)
+        self.assertEqual((r["thought_tokens"], r["text_tokens"]), (90, 60))
+        self.assertGreater(r["first_prompt_tok_s"], 20000 * 0.5)
+        for key in ("thinking_tok_s", "text_tok_s", "generate_tok_s", "server_generate_tok_s", "reread_tokens_per_turn"):
+            self.assertIsNotNone(result["summary"][key]["median"], key)
+        self.assertIn("agent  run 1 turn 3:", err)
+
+    def test_context_records_set_the_ledger(self):
+        code, _, err = run(["--url", self.url, "--runs", "1", "--workloads", "agent", "--warmup", "0", "--context-records", "40"])
+        self.assertEqual(code, 0, err)
+        task = self.server.requests[0]["messages"][1]["content"]
+        self.assertIn("Entry 40:", task)
+        self.assertNotIn("Entry 41:", task)
+
+    def test_no_tokenize_gives_null_split_rates(self):
+        server = fake.serve(generate_tok_s=200.0, reply_tokens=10, reasoning_tokens=10, no_tokenize=True)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", "agent", "--warmup", "0", "--context-records", "20"])
+            self.assertEqual(code, 0, err)
+            r = json.loads(out)["workloads"]["agent"]["runs"][0]
+            self.assertIsNone(r["thinking_tok_s"])
+            self.assertIsNone(r["text_tok_s"])
+            self.assertIsNotNone(r["generate_tok_s"])
+            self.assertIn("cannot tokenize", err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_reply_without_a_call_gets_the_follow_up(self):
+        reply = {"role": "assistant", "content": "The cause is the origin column.", "reasoning_content": "think", "tool_calls": None}
+        out = bench.agent_next([{"role": "user", "content": "task"}], reply, None, True)
+        self.assertEqual(out[1], {"role": "assistant", "content": "The cause is the origin column.", "reasoning_content": "think"})
+        self.assertEqual(out[2], {"role": "user", "content": bench.AGENT_FOLLOW_UP})
+        self.assertNotIn("reasoning_content", bench.agent_next([], reply, None, False)[0])
+
+
+class AgentProjectTest(unittest.TestCase):
+    """The tools' answers are what the project would give: the script really has the bug, and the fix fixes it."""
+
+    def setUp(self):
+        import random
+
+        self.text = bench.ledger(60, random.Random(3))
+        self.project = bench.AgentProject(self.text)
+
+    def call(self, name, **args):
+        return self.project.answer({"function": {"name": name, "arguments": json.dumps(args)}})
+
+    def script_output(self):
+        scope = {"__name__": "report"}
+        exec(self.project.script, scope)
+        return "\n".join(f"{city:14} {crates:6}" for city, crates in scope["arrivals"](self.text.splitlines()))
+
+    def test_run_edit_and_run_again(self):
+        before = self.call("run_command", command="python3 tools/report.py data/ledger.txt")
+        self.assertEqual(before, self.script_output())
+        self.assertEqual(self.call("read_file", path="tools/report.py"), bench.REPORT)
+        self.assertEqual(self.call("edit_file", path="tools/report.py", old_text="totals[origin]", new_text="totals[destination]"), "Edited tools/report.py.")
+        after = self.call("run_command", command="python3 tools/report.py data/ledger.txt")
+        self.assertEqual(after, self.script_output())
+        self.assertNotEqual(after, before)
+        # The fixed totals are the crates each city received.
+        received = {}
+        for line in self.text.splitlines()[1:]:
+            crates, rest = line.split(": ", 1)[1].split(" crates of ", 1)
+            city = rest.split(" for ", 1)[1].split(" on day ", 1)[0]
+            received[city] = received.get(city, 0) + int(crates)
+        self.assertEqual({row[:14].strip(): int(row[14:]) for row in after.splitlines()}, received)
+
+    def test_other_tools_and_errors(self):
+        self.assertIn("tools/report.py", self.call("list_dir", path="."))
+        self.assertTrue(self.call("read_file", path="data/ledger.txt").endswith("(61 lines in all; the rest is in the first message)"))
+        self.assertEqual(self.call("read_file", path="nope.py"), "error: no such file: nope.py")
+        self.assertEqual(self.call("search", pattern="totals[origin]", path="tools/report.py"), "18:         totals[origin] += int(crates)")
+        self.assertEqual(self.call("search", pattern="zzz", path="tools/report.py"), "no matches")
+        self.assertIn("exactly once", self.call("edit_file", path="tools/report.py", old_text="totals", new_text="x"))
+        self.assertIn("may not be edited", self.call("edit_file", path="data/ledger.txt", old_text="a", new_text="b"))
+        self.assertIn("only `python3", self.call("run_command", command="ls"))
+        self.assertEqual(self.call("delete", path="x"), "error: unknown tool: delete")
+        self.assertIn("not valid JSON", self.project.answer({"function": {"name": "list_dir", "arguments": "{"}}))
 
 
 class EdgeTest(unittest.TestCase):

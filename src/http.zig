@@ -407,7 +407,7 @@ test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a
 }
 
 /// A connected loopback pair: the server's end as a `Conn`, the client's fd, and the port (for the Host header).
-fn testPair() !struct { conn: Conn, client: c.fd_t, port: u16 } {
+pub fn testPair() !struct { conn: Conn, client: c.fd_t, port: u16 } {
     const server = try listen(0);
     defer _ = c.close(server);
     var addr: c.sockaddr.in = undefined;
@@ -421,7 +421,7 @@ fn testPair() !struct { conn: Conn, client: c.fd_t, port: u16 } {
 }
 
 /// Sends a POST of `body` (`declared` bytes in its Content-Length) to `path` from `client`, with a valid Host.
-fn testPost(client: c.fd_t, port: u16, path: []const u8, declared: usize, body: []const u8) !void {
+pub fn testPost(client: c.fd_t, port: u16, path: []const u8, declared: usize, body: []const u8) !void {
     var head: [256]u8 = undefined;
     const text = try std.fmt.bufPrint(&head, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ path, port, declared });
     _ = c.send(client, text.ptr, text.len, 0);

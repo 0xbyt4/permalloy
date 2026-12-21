@@ -27,8 +27,8 @@ const usage =
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
-    \\                       1: no drafting, as --no-mtp --no-copy; the fast profile sets its own rows, so there only 1
-    \\                       has an effect
+    \\                       under exact, drafts copied from the text may fill up to 6 rows; 1: no drafting, as --no-mtp
+    \\                       --no-copy; the fast profile sets its own rows, so there only 1 has an effect
     \\         --profile: fast unless given: the fastest settings measured; four of them change the output distribution
     \\                    a little (the output head requantized to q4_1 at load, half activations on dense tiles on M5,
     \\                    lenient draft acceptance, wide copy rounds); exact: none of the fast settings, the model's own
@@ -169,6 +169,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .top_k = @intCast(f.getInt("general.sampling.top_k") orelse 0),
         .top_p = @floatCast(f.getFloat("general.sampling.top_p") orelse 1.0),
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
+        .marks = .{ try tok.special("<think>"), try tok.special("</think>"), try tok.special("<tool_call>"), try tok.special("</tool_call>") },
     };
     server.cache.count = opts.slots;
     try server.cache.warm(opts.slots);
