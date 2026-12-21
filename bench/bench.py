@@ -1,0 +1,432 @@
+"""Measure prompt read speed and generation speed of a running OpenAI-compatible chat server.
+
+    python3 -I bench/bench.py --url http://127.0.0.1:8080 [--runs 3] [--out result.json]
+
+The tool uses only the Python standard library. It sends four public workloads (prose, code, a tool-call
+rewrite that copies a file, a long context) and writes one JSON result. Run `--help` for every option and
+read bench/README.md for the method.
+"""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import platform
+import random
+import statistics
+import sys
+import time
+import urllib.parse
+
+VERSION = 1
+
+# ---------------------------------------------------------------------------------------------------------------
+# Workloads. Every prompt is written for this tool and may be published with it.
+
+PROSE = (
+    "Write a short story of about 400 words. A woman keeps a lighthouse on a small island and repairs "
+    "clocks for the people on the mainland. One winter night a clock arrives that runs backwards. "
+    "Tell the story in the past tense, with dialogue, and end it with the clock running forwards again."
+)
+
+CODE = (
+    "Write a Python module that implements a least-recently-used cache as a class `LRUCache` with the "
+    "methods `get(key)`, `put(key, value)` and `__len__`. The capacity is set in the constructor. Use "
+    "`collections.OrderedDict`. Add type hints and docstrings. After the class, write unit tests with the "
+    "`unittest` module that cover eviction order, updates of existing keys and a capacity of one."
+)
+
+# The file the copy workload asks the model to write back. Answering it means repeating most of this text,
+# which is the case that copy drafting (repeating spans of the prompt) speeds up.
+INVENTORY = '''"""A small in-memory inventory for a shop."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    price_cents: int
+    quantity: int = 0
+
+
+@dataclass
+class Inventory:
+    items: dict[str, Item] = field(default_factory=dict)
+
+    def add_item(self, item: Item) -> None:
+        if item.sku in self.items:
+            raise ValueError(f"duplicate sku: {item.sku}")
+        self.items[item.sku] = item
+
+    def remove_item(self, sku: str) -> Item:
+        try:
+            return self.items.pop(sku)
+        except KeyError:
+            raise KeyError(f"unknown sku: {sku}") from None
+
+    def restock(self, sku: str, count: int) -> int:
+        if count <= 0:
+            raise ValueError("count must be positive")
+        item = self.items[sku]
+        item.quantity += count
+        return item.quantity
+
+    def sell(self, sku: str, count: int) -> int:
+        item = self.items[sku]
+        if count > item.quantity:
+            raise ValueError(f"only {item.quantity} of {sku} left")
+        item.quantity -= count
+        return item.price_cents * count
+
+    def total_value_cents(self) -> int:
+        return sum(item.price_cents * item.quantity for item in self.items.values())
+
+    def low_stock(self, threshold: int = 5) -> list[Item]:
+        return sorted(
+            (item for item in self.items.values() if item.quantity < threshold),
+            key=lambda item: item.quantity,
+        )
+'''
+
+COPY = (
+    "Here is the file `shop/inventory.py`:\n\n```python\n" + INVENTORY + "```\n\n"
+    "Rename the method `total_value_cents` to `stock_value_cents`. Do not change anything else. "
+    "Write the complete new file with the `write_file` tool."
+)
+
+WRITE_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "write_file",
+        "description": "Write text to a file, replacing its contents.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path of the file to write."},
+                "content": {"type": "string", "description": "The complete new contents of the file."},
+            },
+            "required": ["path", "content"],
+        },
+    },
+}
+
+CITIES = ["Avalon", "Brightwater", "Cobalt Bay", "Dunmore", "Eastfield", "Fairhaven", "Glenrock", "Harbor Point"]
+GOODS = ["copper wire", "glass jars", "wool blankets", "lamp oil", "rope", "nails", "flour", "candles", "paper"]
+
+
+def long_document(records, seed):
+    """A shipping ledger of `records` invented entries, the same for the same seed, and one question about it."""
+    rng = random.Random(seed)
+    lines = ["Shipping ledger of the Northern Freight Company (an invented company)."]
+    for n in range(1, records + 1):
+        lines.append(
+            f"Entry {n}: {rng.randint(2, 90)} crates of {rng.choice(GOODS)} left {rng.choice(CITIES)} for "
+            f"{rng.choice(CITIES)} on day {rng.randint(1, 365)}, carried by wagon {rng.randint(100, 999)}."
+        )
+    target = rng.randint(1, records)
+    question = f"\n\nIn the ledger above, which goods does entry {target} list, and how many crates? Answer in one sentence."
+    return "\n".join(lines) + question
+
+
+def workloads(long_records, seed):
+    """The four workloads: name, messages, extra request fields and the token limit of the reply."""
+    return [
+        {"name": "prose", "messages": [{"role": "user", "content": PROSE}], "extra": {}, "max_tokens": 512},
+        {"name": "code", "messages": [{"role": "user", "content": CODE}], "extra": {}, "max_tokens": 768},
+        {
+            "name": "copy",
+            "messages": [{"role": "user", "content": COPY}],
+            "extra": {"tools": [WRITE_FILE_TOOL]},
+            "max_tokens": 1536,
+        },
+        {
+            "name": "long",
+            "messages": [{"role": "user", "content": long_document(long_records, seed)}],
+            "extra": {},
+            "max_tokens": 128,
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# One streamed request.
+
+
+class ServerError(Exception):
+    pass
+
+
+class Endpoint:
+    def __init__(self, url, api_key=None, timeout=1800):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"not an http(s) URL: {url}")
+        self.https = parts.scheme == "https"
+        self.host = parts.hostname
+        self.port = parts.port or (443 if self.https else 80)
+        base = parts.path.rstrip("/")
+        # Accept both http://host:port and http://host:port/v1.
+        self.prefix = base[: -len("/v1")] if base.endswith("/v1") else base
+        self.api_key = api_key
+        self.timeout = timeout
+
+    def _connect(self):
+        cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
+        return cls(self.host, self.port, timeout=self.timeout)
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def models(self):
+        conn = self._connect()
+        try:
+            conn.request("GET", self.prefix + "/v1/models", headers=self._headers())
+            r = conn.getresponse()
+            body = r.read()
+            if r.status != 200:
+                raise ServerError(f"GET /v1/models: HTTP {r.status}: {body[:200]!r}")
+            return [m.get("id") for m in json.loads(body).get("data", [])]
+        finally:
+            conn.close()
+
+    def stream_chat(self, body):
+        """Send one streamed chat request. Return the times (seconds after the send) and the reply's facts."""
+        conn = self._connect()
+        try:
+            start = time.perf_counter()
+            conn.request("POST", self.prefix + "/v1/chat/completions", json.dumps(body), self._headers())
+            r = conn.getresponse()
+            if r.status != 200:
+                raise ServerError(f"POST /v1/chat/completions: HTTP {r.status}: {r.read()[:300]!r}")
+            first = None
+            usage = None
+            finish = None
+            text_chars = 0
+            tool_calls = 0
+            for raw in r:
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                chunk = json.loads(data)
+                if "error" in chunk:
+                    raise ServerError(f"error in the stream: {chunk['error']}")
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    visible = 0
+                    for key in ("content", "reasoning_content", "reasoning"):
+                        if isinstance(delta.get(key), str):
+                            visible += len(delta[key])
+                    for call in delta.get("tool_calls") or []:
+                        tool_calls += 1 if call.get("id") else 0
+                        visible += len((call.get("function") or {}).get("arguments") or "")
+                    if visible and first is None:
+                        first = time.perf_counter() - start
+                    text_chars += visible
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+            end = time.perf_counter() - start
+        finally:
+            conn.close()
+        return {
+            "first_output_s": first,
+            "total_s": end,
+            "usage": usage,
+            "finish_reason": finish,
+            "output_chars": text_chars,
+            "tool_calls": tool_calls,
+        }
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The measurement.
+
+
+def tag_for(base, workload, run, phase):
+    """A short tag put in front of every prompt, different for each request, so no prefix cache can serve it."""
+    return hashlib.sha256(f"{base}/{workload}/{run}/{phase}".encode()).hexdigest()[:16]
+
+
+def request_body(w, tag, model, seed, max_tokens, temperature, thinking):
+    messages = [{"role": "system", "content": f"Request {tag}. You are a helpful assistant."}] + w["messages"]
+    body = {
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "seed": seed,
+    }
+    if model:
+        body["model"] = model
+    if thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": thinking}
+    body.update(w["extra"])
+    return body
+
+
+def measure(endpoint, w, run, args, log):
+    """One run of one workload: a prompt-only request, then the full request. See bench/README.md."""
+    probe = endpoint.stream_chat(
+        request_body(w, tag_for(args.tag, w["name"], run, "probe"), args.model, args.seed, 1, args.temperature, args.thinking)
+    )
+    full = endpoint.stream_chat(
+        request_body(w, tag_for(args.tag, w["name"], run, "full"), args.model, args.seed, w["max_tokens"], args.temperature, args.thinking)
+    )
+    pu = probe["usage"] or {}
+    fu = full["usage"] or {}
+    prompt_tokens = pu.get("prompt_tokens")
+    cached = ((pu.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
+    completion = fu.get("completion_tokens")
+    result = {
+        "run": run,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached,
+        "prompt_s": round(probe["total_s"], 4),
+        "prompt_tok_s": None,
+        "completion_tokens": completion,
+        "total_s": round(full["total_s"], 4),
+        "first_output_s": None if full["first_output_s"] is None else round(full["first_output_s"], 4),
+        "generate_s": None,
+        "generate_tok_s": None,
+        "finish_reason": full["finish_reason"],
+        "tool_calls": full["tool_calls"],
+        "output_chars": full["output_chars"],
+    }
+    if prompt_tokens is not None and probe["total_s"] > 0:
+        result["prompt_tok_s"] = round((prompt_tokens - cached) / probe["total_s"], 2)
+    # The probe paid for the prompt and its own reply token(s); the rest of the full request is generation.
+    generate_s = full["total_s"] - probe["total_s"]
+    generated = None if completion is None else completion - (pu.get("completion_tokens") or 0)
+    if generated and generated > 0 and generate_s > 0:
+        result["generate_s"] = round(generate_s, 4)
+        result["generate_tok_s"] = round(generated / generate_s, 2)
+    if not full["usage"] or not probe["usage"]:
+        log(f"warning: {w['name']} run {run}: the server sent no usage; token rates are null")
+    # A prefix cache may still serve the few template tokens before the tag; more than that means a stale result.
+    if prompt_tokens and cached > prompt_tokens // 10:
+        log(f"warning: {w['name']} run {run}: {cached} of {prompt_tokens} prompt tokens came from a cache")
+    return result
+
+
+def summary(runs):
+    out = {}
+    for key in ("prompt_tok_s", "generate_tok_s", "first_output_s", "completion_tokens"):
+        values = [r[key] for r in runs if r[key] is not None]
+        out[key] = {
+            "median": round(statistics.median(values), 2) if values else None,
+            "min": min(values) if values else None,
+            "max": max(values) if values else None,
+        }
+    return out
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(description="Measure an OpenAI-compatible chat server's prompt and generation speed.")
+    p.add_argument("--url", default="http://127.0.0.1:8080", help="server base URL (default %(default)s)")
+    p.add_argument("--model", default=None, help="model name to send (default: the first one /v1/models lists)")
+    p.add_argument("--runs", type=int, default=3, help="measured runs per workload (default %(default)s)")
+    p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
+    p.add_argument("--workloads", default="prose,code,copy,long", help="comma-separated subset (default %(default)s)")
+    p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
+    p.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (default %(default)s)")
+    p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
+    p.add_argument(
+        "--thinking",
+        choices=["on", "off", "server"],
+        default="server",
+        help="send chat_template_kwargs.enable_thinking, or leave the server's default (default %(default)s)",
+    )
+    p.add_argument("--tag", default=None, help="base of the per-request prompt tags (default: the current time)")
+    p.add_argument("--api-key-env", default=None, help="name of an environment variable that holds a bearer token")
+    p.add_argument("--timeout", type=float, default=1800, help="seconds to wait for one request (default %(default)s)")
+    p.add_argument("--out", default=None, help="write the JSON result here instead of standard output")
+    args = p.parse_args(argv)
+    args.thinking = {"on": True, "off": False, "server": None}[args.thinking]
+    if args.runs < 1:
+        p.error("--runs must be at least 1")
+    if args.tag is None:
+        args.tag = str(time.time_ns())
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    def log(text):
+        print(text, file=sys.stderr, flush=True)
+
+    api_key = None
+    if args.api_key_env:
+        api_key = os.environ.get(args.api_key_env)
+        if not api_key:
+            log(f"error: the environment variable {args.api_key_env} is empty")
+            return 2
+    endpoint = Endpoint(args.url, api_key, args.timeout)
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        if args.model is None:
+            listed = endpoint.models()
+            args.model = listed[0] if listed else None
+        chosen = args.workloads.split(",")
+        all_workloads = {w["name"]: w for w in workloads(args.long_records, args.seed)}
+        unknown = [n for n in chosen if n not in all_workloads]
+        if unknown:
+            log(f"error: unknown workloads: {', '.join(unknown)} (known: {', '.join(all_workloads)})")
+            return 2
+        warm = {"name": "warmup", "messages": [{"role": "user", "content": "Say hello."}], "extra": {}, "max_tokens": 8}
+        for i in range(args.warmup):
+            endpoint.stream_chat(
+                request_body(warm, tag_for(args.tag, "warmup", i, "full"), args.model, args.seed, 8, args.temperature, args.thinking)
+            )
+        results = {}
+        for name in chosen:
+            runs = []
+            for run in range(args.runs):
+                r = measure(endpoint, all_workloads[name], run, args, log)
+                log(
+                    f"{name:6} run {run}: prompt {r['prompt_tokens']} tok at {r['prompt_tok_s']} tok/s, "
+                    f"reply {r['completion_tokens']} tok at {r['generate_tok_s']} tok/s ({r['finish_reason']})"
+                )
+                runs.append(r)
+            results[name] = {"runs": runs, "summary": summary(runs)}
+    except (OSError, ServerError, ValueError) as e:
+        log(f"error: {e}")
+        return 1
+
+    result = {
+        "tool": "openmx-bench",
+        "version": VERSION,
+        "url": args.url,
+        "model": args.model,
+        "seed": args.seed,
+        "temperature": args.temperature,
+        "thinking": args.thinking,
+        "tag": args.tag,
+        "runs": args.runs,
+        "long_records": args.long_records,
+        "client": {"python": platform.python_version(), "machine": platform.machine(), "system": platform.system()},
+        "started": started,
+        "workloads": results,
+    }
+    text = json.dumps(result, indent=2)
+    if args.out:
+        with open(args.out, "w") as f:
+            f.write(text + "\n")
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

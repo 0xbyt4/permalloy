@@ -316,9 +316,9 @@ pub const Dry = struct {
         }
         const text = ids[start..];
         const n = text.len;
-        if (n < d.allowed + 1) return 0;
+        if (n < d.allowed +| 1) return 0;
         const last = text[n - 1];
-        const most = d.allowed + far;
+        const most = d.allowed +| far;
         var count: usize = 0;
         var j = n - 1;
         while (j > 0) {
@@ -631,6 +631,9 @@ test "the DRY rule penalises the token that goes on with a long repeat of the th
     try std.testing.expectEqual(@as(usize, 2), all.hits(&ids, &out));
     // Off.
     try std.testing.expectEqual(@as(usize, 0), (Dry{}).hits(&ids, &out));
+    // An `allowed` as large as a usize holds is a repeat no text reaches, not an overflow.
+    const huge = Dry{ .multiplier = 1, .base = 2, .allowed = std.math.maxInt(usize) };
+    try std.testing.expectEqual(@as(usize, 0), huge.hits(&ids, &out));
 }
 
 test "speculative sampling at temperature 0 takes the draft exactly when it is the best" {
