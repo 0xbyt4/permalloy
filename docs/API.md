@@ -71,6 +71,10 @@ After the load, errors have the OpenAI shape:
 - `code` is `null`, except for a prompt that is too long for the context:
   `context_length_exceeded` on `/v1/chat/completions` and `exceed_context_size_error` on `/completion`.
 - A `500` carries the internal error name as `message` (for example `OutOfMemory`).
+- A request refused by the [connection rules](#connection-rules) gets one of these messages:
+  `403` "the Host header must be 127.0.0.1, localhost or [::1] with this server's port",
+  `403` "requests from web pages are only taken from a loopback origin",
+  `415` "a POST body must be sent as Content-Type: application/json".
 - If the error happens after a stream has started, the server sends the same JSON object as one SSE event
   (`data: {...}`). The HTTP status is then already `200`.
 
