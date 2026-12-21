@@ -1132,8 +1132,11 @@ pub const Model = struct {
         try md.wrapShards();
         if (tuning.repack) |spec| try md.repackWeights(spec);
         try md.loadParams();
-        if (ctx == null) md.fitCtx(fit);
-        md.fitChunkRows(fit);
+        // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
+        var fitted = fit;
+        if (md.dense_half) fitted.extra += md.denseHalfBound();
+        if (ctx == null) md.fitCtx(fitted);
+        md.fitChunkRows(fitted);
         md.fit = fit;
         try md.allocScratch();
         if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
@@ -2056,7 +2059,8 @@ pub const Model = struct {
         var bytes: usize = 0;
         for (md.dense_halfs.values()) |h| bytes += h.wt.k * h.wt.rows * 2;
         const mb = bytes >> 20;
-        // The conversations' states are made after `warm`: their room stays theirs.
+        // The conversations' states are made after `warm`: their room stays theirs. `md.fit` is without the
+        // reserve `load` made for these halfs (`denseHalfBound`), so that reserve counts as free here.
         const room = md.free(md.fit) -| md.fit.conversations * State.bytes(md);
         if (bytes > room) {
             std.debug.print("dense halfs: {d} weights, {d} MB, do not fit ({d} MB free): off\n", .{ md.dense_halfs.count(), mb, room >> 20 });
@@ -2085,6 +2089,19 @@ pub const Model = struct {
         try md.buildAll();
         md.halfs_mode = .off;
         std.debug.print("dense halfs: {d} weights, {d} MB, decoded once\n", .{ md.dense_halfs.count(), mb });
+    }
+
+    /// What the kept halfs can take at most: every dense weight of a block (not an expert bank, not a conv kernel) as
+    /// halfs. The forwards decode a subset of these, so the load reserves this much and `keepDenseHalfs` checks
+    /// the real sum.
+    fn denseHalfBound(md: *const Model) usize {
+        var bytes: usize = 0;
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or !std.mem.startsWith(u8, name, "blk.") or isParam(name, t)) continue;
+            if (std.mem.indexOf(u8, name, "_exps") != null) continue;
+            bytes += @as(usize, @intCast(t.elems())) * 2;
+        }
+        return bytes;
     }
 
     /// The kept halfs of `wt` for a chunk or wide forward's matrix units (OPENMX_DENSE_HALF), else null: the
