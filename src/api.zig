@@ -178,6 +178,9 @@ pub const Server = struct {
     top_p: f32,
     /// The tokens that end a reply.
     eos: [2]u32,
+    /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`: where a reply's thought, text and tool calls start
+    /// and end, for OPENMX_TIMING's draft counts by phase (`Run.phaseOf`). None: no such tokens.
+    marks: [4]u32 = @splat(std.math.maxInt(u32)),
     lock: os.Mutex = .{},
     requests: u64 = 0,
 
@@ -576,6 +579,10 @@ pub const Run = struct {
     /// those, the ones whose token was the draft: `timings.draft_repeat_n` and `draft_repeat_n_accepted`.
     repeats: usize = 0,
     repeats_came: usize = 0,
+    /// OPENMX_TIMING: the verified draft rows and those that came, by the phase of the reply the token was in: the
+    /// thought, the text, a tool call (`Phase`). The phase the next token is in, once the prompt was read for it.
+    by_phase: [3][2]usize = @splat(@splat(0)),
+    phase: ?Phase = null,
     /// The reply's tokens so far; the last of them is run when the one after it is asked for.
     made: usize = 0,
     last: ?u32 = null,
@@ -649,6 +656,15 @@ pub const Run = struct {
             if (md.cand_log) r.candLog();
         }
         const token = r.cands[r.pick].id;
+        if (tm.on) {
+            // The first time, the prompt says: one that ends in an open thought starts the reply in it.
+            const phase = r.phase orelse phaseOf(r.slot.st.ids.items, r.server.marks) orelse .text;
+            if (r.slot.row < r.slot.drafted) {
+                r.by_phase[@backingInt(phase)][0] += 1;
+                r.by_phase[@backingInt(phase)][1] += @intFromBool(token == r.slot.drafts[r.slot.row]);
+            }
+            r.phase = phaseOf(&.{token}, r.server.marks) orelse phase;
+        }
         if (r.slot.row < r.slot.drafted) {
             r.verified += 1;
             r.accepted += @intFromBool(token == r.slot.drafts[r.slot.row]);
@@ -722,10 +738,40 @@ pub const Run = struct {
         std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
             r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
         });
+        if (model.clock.on) {
+            const b = r.by_phase;
+            std.debug.print("timing drafts by phase: thought {d} of {d}, text {d} of {d}, tool call {d} of {d}\n", .{ b[0][1], b[0][0], b[1][1], b[1][0], b[2][1], b[2][0] });
+        }
         r.server.md.report();
         r.server.md.timingReport();
     }
 };
+
+/// The phase of a reply (`Run.by_phase`).
+pub const Phase = enum(u2) { thought, text, call };
+
+/// The phase after `ids` by the last of `marks` (`Server.marks`: `<think>`, `</think>`, `<tool_call>`,
+/// `</tool_call>`) among them; null: none of them.
+fn phaseOf(ids: []const u32, marks: [4]u32) ?Phase {
+    var i = ids.len;
+    while (i > 0) {
+        i -= 1;
+        const t = ids[i];
+        if (t == marks[0]) return .thought;
+        if (t == marks[1] or t == marks[3]) return .text;
+        if (t == marks[2]) return .call;
+    }
+    return null;
+}
+
+test "a reply's phase is the last thought or tool-call mark's" {
+    const marks = [4]u32{ 10, 11, 12, 13 };
+    try std.testing.expectEqual(@as(?Phase, null), phaseOf(&.{ 1, 2, 3 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .thought), phaseOf(&.{ 1, 10, 3 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .text), phaseOf(&.{ 10, 3, 11, 4 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .call), phaseOf(&.{ 10, 11, 12, 5, 6 }, marks));
+    try std.testing.expectEqual(@as(?Phase, .text), phaseOf(&.{ 12, 5, 13 }, marks));
+}
 
 /// A logit `/completion` adds to (false in a request: never sampled).
 pub const Bias = sample.Bias;
@@ -1439,4 +1485,67 @@ test "samplers: none is null, penalties count only first, an unknown stage is re
     const on = penaltyOf(try std.json.parseFromSliceLeaky(Value, a, "{\"presence_penalty\":1.5,\"repeat_last_n\":-1}", .{}), true, 4096);
     try std.testing.expectEqual(@as(usize, 4096), on.last_n);
     try std.testing.expectEqual(@as(f32, 1.5), on.presence);
+}
+
+test "requests the server refuses get their status and message, before any model work" {
+    const c = std.c;
+    // Only the refusals below run: none reaches the tokenizer or a forward, and /completion reads the vocabulary
+    // size alone.
+    var md: model.Model = undefined;
+    md.hp.vocab = 1000;
+    var server: Server = undefined;
+    server.md = &md;
+    server.tower = null;
+    const Case = struct { method: []const u8 = "POST", path: []const u8, body: []const u8 = "", status: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = "no such endpoint" },
+        .{ .method = "GET", .path = "/v1/chat/completions", .status = "405", .message = "use POST" },
+        .{ .method = "GET", .path = "/completion", .status = "405", .message = "use POST" },
+        .{ .method = "GET", .path = "/tokenize", .status = "405", .message = "use POST" },
+        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON" },
+        .{ .path = "/v1/chat/completions", .body = "[]", .status = "400", .message = "request body must be a JSON object" },
+        .{ .path = "/v1/chat/completions", .body = "{}", .status = "400", .message = "`messages` is required" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":{}}", .status = "400", .message = "`messages` must be an array" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"n\":2}", .status = "400", .message = "`n` must be 1" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"response_format\":{\"type\":\"json_object\"}}", .status = "400", .message = "`response_format` is not supported" },
+        .{ .path = "/completion", .body = "{\"n_predict\":1}", .status = "400", .message = "`prompt` is required" },
+        .{ .path = "/completion", .body = "{\"prompt\":[]}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
+        .{ .path = "/completion", .body = "{\"prompt\":\"text\"}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1,1000]}", .status = "400", .message = "`prompt[1]` is not a token id below 1000" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"grammar\":\"root ::= x\"}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"json_schema\":{}}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"stop\":[\"x\"]}", .status = "400", .message = "`stop` words are not supported" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"n_probs\":3}", .status = "400", .message = "`n_probs` is not supported" },
+        .{ .path = "/tokenize", .body = "{\"content\":7}", .status = "400", .message = "`content` must be a string" },
+    };
+    for (cases) |case| {
+        var p = try http.testPair();
+        defer _ = c.close(p.client);
+        var head: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&head, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{
+            case.method, case.path, p.port, case.body.len, case.body,
+        });
+        _ = c.send(p.client, text.ptr, text.len, 0);
+        server.handle(&p.conn);
+        p.conn.release();
+        _ = c.close(p.conn.fd);
+        var reply: [2048]u8 = undefined;
+        var got: usize = 0;
+        while (got < reply.len) {
+            const n = c.recv(p.client, reply[got..].ptr, reply.len - got, 0);
+            if (n <= 0) break;
+            got += @intCast(n);
+        }
+        const all = reply[0..got];
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ case.method, case.path, all });
+        try std.testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 "));
+        try std.testing.expectEqualStrings(case.status, all[9..12]);
+        const body = all[(std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const parsed = try std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{});
+        const err = field(parsed, "error").?;
+        try std.testing.expectEqualStrings(case.message, string(field(err, "message")).?);
+        try std.testing.expectEqualStrings("invalid_request_error", string(field(err, "type")).?);
+    }
 }

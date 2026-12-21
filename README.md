@@ -99,7 +99,7 @@ this:
 
 1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
    head agrees with the top-1 token of the file's head 0.976 of the time.
-2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
+2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
 4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), in forwards of 3 rows or more,
@@ -110,7 +110,8 @@ this:
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`.
+Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
+them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
 
 ## Options
 
@@ -127,6 +128,10 @@ Settings in the environment are named `OPENMX_*`.
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
 | `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
+
+If you give no model path, or give a pack name in its place, the engine looks for the model in known
+folders and, after it asks you on the terminal, can download one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
+tells which folders and which files.
 
 The server makes one reply at a time. Other requests wait.
 

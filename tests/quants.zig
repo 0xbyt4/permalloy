@@ -109,6 +109,35 @@ test "GPU dequant equals the CPU reference for every type" {
     }
 }
 
+test "halfs decoded once into their own buffer equal a forward's decode into the shared scratch, bit for bit: every type, a weight at an offset" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    inline for (all_types) |ty| {
+        const n = 4096;
+        const bytes = n / ty.blockElems() * ty.blockBytes();
+        // The weight sits past another tensor in its shard, as the model's do.
+        const off = 2 * ty.blockBytes() * 64;
+        const w = try g.dev.buffer(off + bytes);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, n);
+        defer gpa.free(ref);
+        try makeWeight(ty, prng.random(), n, 1, w.bytes()[off..], ref);
+        // The scratch is the widest weight's size and holds the last weight decoded into it.
+        const scratch = try g.dev.buffer(4 * n * 2);
+        defer scratch.deinit();
+        for (scratch.as(u16)) |*v| v.* = 0x7bff;
+        const own = try g.dev.buffer(n * 2);
+        defer own.deinit();
+        const l = try g.ks.dequantHalf(ty, n);
+        try g.run(l, &.{ w, scratch }, &.{ off, 0 });
+        try g.run(l, &.{ w, own }, &.{ off, 0 });
+        try std.testing.expectEqualSlices(u16, scratch.as(u16)[0..n], own.as(u16)[0..n]);
+    }
+}
+
 /// out = x w^T on the GPU against a CPU dot product over `ref`, to 1e-5 of the sum of magnitudes.
 fn checkMatvec(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: metal.Buffer, w_off: usize, ref: []const f32, rng: std.Random) !void {
     const x = try g.dev.buffer(m * k * 4);
@@ -261,6 +290,8 @@ test "the expert gather equals a CPU dot product: every type, ragged runs, each 
     try expertGather(kernels.MOE_TILE_ROWS);
     try expertGather(kernels.MOE_SIMD_TILE_ROWS);
     try expertGather(kernels.MOE_SMALL_TILE_ROWS);
+    // OPENMX_MOE_SMALL_TILE's other value.
+    try expertGather(16);
 }
 
 fn expertGather(comptime tr: usize) !void {
@@ -443,6 +474,59 @@ test "a bank that reads an expert once for the tokens that picked it leaves the 
                         return error.TestUnexpectedResult;
                     }
                 };
+            }
+        }
+    }
+}
+
+test "a bank's weight rows a simdgroup leave its outputs, bit for bit: every type, 1-8 tokens, the weighted down and the SwiGLU's pair" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(23);
+    const rng = prng.random();
+    const picks = 8;
+    const experts = 12;
+    // The down bank's shape (16 units a row: two rows a simdgroup's half) and the pair's (64 units), rows ragged.
+    const Case = struct { k: usize, n: usize, pair: bool };
+    const cases = [_]Case{ .{ .k = 512, .n = 133, .pair = false }, .{ .k = 2048, .n = 70, .pair = true } };
+    inline for (all_types) |ty| {
+        for (cases) |c| {
+            const bank = kernels.rowBytes(ty, c.k) * c.n * experts;
+            const banks = [2]metal.Buffer{ try g.dev.buffer(bank), try g.dev.buffer(bank) };
+            defer for (banks) |b| b.deinit();
+            const ref = try gpa.alloc(f32, experts * c.n * c.k);
+            defer gpa.free(ref);
+            for (banks) |b| try makeWeight(ty, rng, c.k, experts * c.n, b.bytes(), ref);
+            for ([_]usize{ 1, 2, 5, 8 }) |m| {
+                const rows = if (c.pair) m else m * picks;
+                const x = try g.dev.buffer(rows * c.k * 4);
+                defer x.deinit();
+                for (x.as(f32)[0 .. rows * c.k]) |*v| v.* = rng.float(f32) - 0.5;
+                const pick = try g.dev.buffer(m * picks * 8);
+                defer pick.deinit();
+                for (0..m * picks) |z| {
+                    pick.as(u32)[2 * z] = rng.uintLessThan(u32, experts);
+                    pick.as(f32)[2 * z + 1] = rng.float(f32) + 0.5;
+                }
+                const len = m * picks * c.n;
+                var first: ?[]u32 = null;
+                defer if (first) |f| gpa.free(f);
+                for ([_]usize{ 2, 4, 8 }) |rpt| {
+                    const o = try g.dev.buffer(len * 4);
+                    defer o.deinit();
+                    @memset(o.bytes(), 0xFF);
+                    const mat = kernels.Mat{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh, .rpt = rpt };
+                    try g.run(try g.ks.matvec(mat), &.{ banks[0], x, o, banks[1], pick }, &.{ 0, 0, 0, 0, 0 });
+                    const got = o.as(u32)[0..len];
+                    if (first) |f| {
+                        for (f, got, 0..) |a, b, i| if (a != b) {
+                            std.debug.print("{s} k={d} n={d} m={d} rpt {d}: pick {d} out {d}: {d} against {d}\n", .{ @tagName(ty), c.k, c.n, m, rpt, i / c.n, i % c.n, @as(f32, @bitCast(b)), @as(f32, @bitCast(a)) });
+                            return error.TestUnexpectedResult;
+                        };
+                    } else first = try gpa.dupe(u32, got);
+                }
             }
         }
     }

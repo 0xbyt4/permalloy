@@ -183,6 +183,27 @@ class BenchTest(unittest.TestCase):
                 json.dump(result, f)
             code, out, err = run(["--compare", a, b])
             self.assertIn("note:", out)
+            self.assertNotIn("warning:", out)
+            # A longer context makes the rates themselves different: a warning, naming both values.
+            del result["top_p"]
+            result["context_records"] = 1500
+            with open(b, "w") as f:
+                json.dump(result, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("warning: the two results were made at different context lengths (--context-records 0 vs 1500)", out)
+            # A result from before --context-records (no such field) counts as 0.
+            del result["context_records"]
+            result["long_records"] = 300
+            with open(b, "w") as f:
+                json.dump(result, f)
+            with open(a) as f:
+                older = json.load(f)
+            del older["context_records"]
+            with open(a, "w") as f:
+                json.dump(older, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertIn("(--long-records 400 vs 300)", out)
+            self.assertNotIn("--context-records", out)
             self.assertEqual(len(self.server.requests), sent)  # --compare sends no request
             code, _, err = run(["--compare", a, os.path.join(d, "missing.json")])
             self.assertEqual(code, 2)
