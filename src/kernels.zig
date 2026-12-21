@@ -116,6 +116,9 @@ pub const Kernels = struct {
     /// "file|NAME=v|..." -> pipeline.
     pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
     lock: os.Mutex = .{},
+    /// Pipelines compiled and the time spent compiling them (summed over threads), for OPENMX_TIMING's load line.
+    compiled: usize = 0,
+    compile_ns: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
         // OPENMX_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
@@ -435,6 +438,7 @@ pub const Kernels = struct {
 
         const pool = metal.Pool.open();
         defer pool.close();
+        const t0 = os.nowNs();
         var diag: []const u8 = "";
         const lib = self.dev.library(src, macros, &diag) catch |e| {
             std.debug.print("kernel {s}: {s}\n", .{ key, diag });
@@ -445,6 +449,8 @@ pub const Kernels = struct {
 
         self.lock.lock();
         defer self.lock.unlock();
+        self.compiled += 1;
+        self.compile_ns += os.nowNs() - t0;
         const gop = try self.pipelines.getOrPut(self.gpa, key);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.gpa.dupe(u8, key);
