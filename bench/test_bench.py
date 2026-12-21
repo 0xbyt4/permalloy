@@ -47,7 +47,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["model"], "fake-model")
-        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long"})
+        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long", "mixed"})
         for name, w in result["workloads"].items():
             for r in w["runs"]:
                 self.assertEqual(r["cached_tokens"], 0, name)
@@ -73,6 +73,11 @@ class BenchTest(unittest.TestCase):
         copy_run = result["workloads"]["copy"]["runs"][0]
         self.assertEqual(copy_run["tool_calls"], 1)
         self.assertEqual(copy_run["finish_reason"], "tool_calls")
+        mixed_run = result["workloads"]["mixed"]["runs"][0]
+        self.assertEqual(mixed_run["tool_calls"], 1)
+        # The fake server reports no draft counters, so the result has none.
+        self.assertNotIn("drafts", mixed_run)
+        self.assertNotIn("draft_accept_rate", result["workloads"]["mixed"]["summary"])
 
     def test_requests_are_fixed_and_uncached(self):
         code, _, err = run(["--url", self.url, "--runs", "2", "--workloads", "prose", "--warmup", "0", "--tag", "x"])
@@ -108,6 +113,42 @@ class BenchTest(unittest.TestCase):
             with open(path) as f:
                 self.assertEqual(json.load(f)["workloads"]["code"]["summary"]["completion_tokens"]["median"], 40)
 
+    def test_mixed_thinks_unless_told_otherwise(self):
+        run(["--url", self.url, "--runs", "1", "--workloads", "mixed,prose", "--warmup", "0"])
+        mixed, prose = self.server.requests[0], self.server.requests[2]
+        self.assertEqual(mixed["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(mixed["tools"][0]["function"]["name"], "write_file")
+        self.assertNotIn("chat_template_kwargs", prose)
+        self.server.requests.clear()
+        run(["--url", self.url, "--runs", "1", "--workloads", "mixed", "--warmup", "0", "--thinking", "off"])
+        self.assertEqual(self.server.requests[0]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_compare(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            code, _, err = run(["--url", self.url, "--runs", "2", "--workloads", "prose,code", "--out", a])
+            self.assertEqual(code, 0, err)
+            sent = len(self.server.requests)
+            # B is A with prose generating three times as fast and no code workload.
+            with open(a) as f:
+                result = json.load(f)
+            del result["workloads"]["code"]
+            for r in result["workloads"]["prose"]["runs"]:
+                r["generate_tok_s"] *= 3
+            result["workloads"]["prose"]["summary"] = bench.summary(result["workloads"]["prose"]["runs"])
+            with open(b, "w") as f:
+                json.dump(result, f)
+            code, out, err = run(["--compare", a, b])
+            self.assertEqual(code, 0, err)
+            rows = {tuple(line.split()[:2]): line for line in out.splitlines() if line.startswith("prose")}
+            self.assertIn(" 3.00  apart", rows[("prose", "generate_tok_s")])
+            self.assertIn(" 1.00  overlap", rows[("prose", "prompt_tok_s")])
+            self.assertIn("in one result only: code", out)
+            self.assertEqual(len(self.server.requests), sent)  # --compare sends no request
+            code, _, err = run(["--compare", a, os.path.join(d, "missing.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("cannot compare", err)
+
     def test_unknown_workload(self):
         code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
         self.assertEqual(code, 2)
@@ -115,6 +156,20 @@ class BenchTest(unittest.TestCase):
 
 
 class EdgeTest(unittest.TestCase):
+    def test_draft_counters_are_recorded(self):
+        server = fake.serve(reply_tokens=10, drafts=True)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, out, err = run(["--url", url, "--runs", "2", "--workloads", "copy", "--model", "m"])
+            self.assertEqual(code, 0, err)
+            w = json.loads(out)["workloads"]["copy"]
+            self.assertEqual(w["runs"][0]["drafts"], {"draft_n": 10, "draft_n_accepted": 5})
+            self.assertEqual(w["runs"][0]["draft_accept_rate"], 0.5)
+            self.assertEqual(w["summary"]["draft_accept_rate"]["median"], 0.5)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_no_usage_gives_null_rates(self):
         server = fake.serve(reply_tokens=5, no_usage=True)
         try:

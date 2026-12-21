@@ -5,7 +5,7 @@
 It counts one token per word, sleeps as long as a server with the given speeds would take, and streams
 made-up words. With `tools` in the request it answers with one `write_file` call, sent whole at the end
 as openmx sends tool calls. A request whose messages it has seen before is reported as fully cached and
-costs no prompt time.
+costs no prompt time. With `drafts` it adds llama-server's `timings` draft counters to the last chunk.
 """
 
 import argparse
@@ -85,7 +85,11 @@ class Handler(BaseHTTPRequestHandler):
             call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": "write_file", "arguments": args}}
             chunk({"tool_calls": [call]})
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
-        chunk({}, finish)
+        last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
+        if cfg.get("drafts"):
+            # As llama-server reports drafts: half of them accepted.
+            last["timings"] = {"predicted_n": made, "draft_n": made, "draft_n_accepted": made // 2}
+        self._event(last)
         if include_usage and not cfg.get("no_usage"):
             usage = {
                 "prompt_tokens": prompt,
@@ -97,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
         self._event("[DONE]")
 
 
-def serve(port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False):
+def serve(port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
@@ -107,6 +111,7 @@ def serve(port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, ke
         "reply_tokens": reply_tokens,
         "key": key,
         "no_usage": no_usage,
+        "drafts": drafts,
     }
     server.lock = threading.Lock()
     server.seen = set()

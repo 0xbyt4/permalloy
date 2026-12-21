@@ -15,7 +15,7 @@ other engines on the same prompts. It needs only Python 3 and its standard libra
 
 3. Read the progress lines on standard error. Read the full result in `result.json`.
 
-The tool sends 2 requests per run, 3 runs per workload and 1 warm-up request: 25 requests with the
+The tool sends 2 requests per run, 3 runs per workload and 1 warm-up request: 31 requests with the
 defaults. It runs one request at a time.
 
 Useful options (run `--help` for all of them):
@@ -25,7 +25,7 @@ Useful options (run `--help` for all of them):
 | `--url` | `http://127.0.0.1:8080` | Server base URL. A URL that ends in `/v1` also works. |
 | `--model` | first entry of `/v1/models` | Model name to send. |
 | `--runs` | 3 | Measured runs per workload. |
-| `--workloads` | `prose,code,copy,long` | Comma-separated subset. |
+| `--workloads` | `prose,code,copy,long,mixed` | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
@@ -33,6 +33,7 @@ Useful options (run `--help` for all of them):
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
+| `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
 ## Workloads
 
@@ -44,6 +45,7 @@ All prompts are written for this tool and are in `bench.py`.
 | `code` | A Python class with unit tests | 768 tokens | Code generation. |
 | `copy` | A 50-line file and a one-word rename, with a `write_file` tool | 1536 tokens | A tool call that repeats most of the prompt. Engines that draft from the prompt are fastest here. |
 | `long` | A generated ledger and one question about it | 128 tokens | Prompt read speed on a long context. The reply is short, so the tool usually reports no generation speed for it (see Method). |
+| `mixed` | A 19-line file with one bug: find it, explain it, write the fixed file with a `write_file` tool | 3072 tokens | One agent-like turn: thinking, a short explanation and a tool call that repeats most of the file. The tool asks the model to think (`enable_thinking: true`) unless `--thinking` says otherwise. |
 
 The ledger of the `long` workload comes from a seeded random generator, so the same `--seed` and
 `--long-records` give the same text.
@@ -78,7 +80,8 @@ Limits of the method:
   prompt read speed look lower than it is. Use the `long` workload for prompt read speed.
 - Generation speed includes the time to stream the reply. On a local server this is small.
 - Thinking tokens count as reply tokens. The server decides whether the model thinks unless you set
-  `--thinking`.
+  `--thinking` or the workload asks for it (`mixed`).
+- The thought of the `mixed` workload has no fixed length, so its reply length varies more than the others'.
 - A reply can end before its limit. Compare runs only when `completion_tokens` are close.
 
 ## Result
@@ -111,7 +114,9 @@ reply length. The summary rounds every value to two decimals.
           "generate_note": "<string or null>",
           "finish_reason": "stop",
           "tool_calls": 0,
-          "output_chars": "<int>"
+          "output_chars": "<int>",
+          "drafts": {"draft_n": "<int>", "draft_n_accepted": "<int>"},
+          "draft_accept_rate": "<float>"
         }
       ],
       "summary": {
@@ -125,8 +130,26 @@ reply length. The summary rounds every value to two decimals.
 }
 ```
 
+`drafts` and `draft_accept_rate` appear only when the server reports draft counters for the reply:
+`draft_n`, `draft_n_accepted`, `draft_repeat_n` or `draft_repeat_n_accepted`, in `usage` or in a
+llama-server-style `timings` object of the stream. `draft_accept_rate` is `draft_n_accepted / draft_n`, and the
+summary then has its median and range too. openmx reports these counters on `POST /completion` only, not
+on the chat endpoint that this tool uses, so a result from openmx has no draft fields.
+
 `first_output_s` is the time to the first streamed text. openmx sends a tool call whole when it is
 complete, so for the `copy` workload this time is close to the total time.
+
+## Compare two results
+
+```sh
+python3 -I bench/bench.py --compare before.json after.json
+```
+
+For each workload in both files, the command prints the median and the range (minimum to maximum) of
+`prompt_tok_s`, `generate_tok_s` and, when present, `draft_accept_rate`, then B / A of the medians. The last
+column says `overlap` when the two ranges overlap: the difference is then within the run-to-run spread, and
+more runs are needed before you call it a gain or a loss. `apart` means the ranges do not overlap. The command
+prints a note when the two results used a different `--seed`, `--temperature` or `--thinking`.
 
 When you publish a result, also state the machine, its memory, the operating system, the model file and
 the server's options. A number without these conditions cannot be compared.

@@ -2,8 +2,9 @@
 
     python3 -I bench/bench.py --url http://127.0.0.1:8080 [--runs 3] [--out result.json]
 
-The tool uses only the Python standard library. It sends four public workloads (prose, code, a tool-call
-rewrite that copies a file, a long context) and writes one JSON result. Run `--help` for every option and
+The tool uses only the Python standard library. It sends five public workloads (prose, code, a tool-call
+rewrite that copies a file, a long context, and a mixed turn that thinks, explains and calls a tool) and
+writes one JSON result. Run `--help` for every option and
 read bench/README.md for the method.
 """
 
@@ -113,6 +114,35 @@ WRITE_FILE_TOOL = {
     },
 }
 
+# The file the mixed workload asks the model to fix: one bug (the window drops its last element).
+STATS = '''"""Moving averages for a sensor log."""
+
+
+def moving_average(values: list[float], window: int) -> list[float]:
+    """The mean of each run of `window` consecutive values, in order."""
+    if window <= 0:
+        raise ValueError("window must be positive")
+    if window > len(values):
+        return []
+    averages = []
+    for start in range(len(values) - window):
+        chunk = values[start : start + window]
+        averages.append(sum(chunk) / window)
+    return averages
+
+
+def peaks(values: list[float]) -> list[int]:
+    """Indexes of the values that are larger than both neighbours."""
+    return [i for i in range(1, len(values) - 1) if values[i - 1] < values[i] > values[i + 1]]
+'''
+
+MIXED = (
+    "The file `sensors/stats.py` is below. A test fails: `moving_average([1, 2, 3], 1)` returns `[1.0, 2.0]` "
+    "instead of `[1.0, 2.0, 3.0]`.\n\n```python\n" + STATS + "```\n\n"
+    "Find the cause. Explain it in at most three sentences. Then write the complete fixed file with the "
+    "`write_file` tool. Change nothing else."
+)
+
 CITIES = ["Avalon", "Brightwater", "Cobalt Bay", "Dunmore", "Eastfield", "Fairhaven", "Glenrock", "Harbor Point"]
 GOODS = ["copper wire", "glass jars", "wool blankets", "lamp oil", "rope", "nails", "flour", "candles", "paper"]
 
@@ -132,7 +162,8 @@ def long_document(records, seed):
 
 
 def workloads(long_records, seed):
-    """The four workloads: name, messages, extra request fields and the token limit of the reply."""
+    """The workloads: name, messages, extra request fields, the token limit of the reply and, for some, whether the
+    model should think (`thinking`; `--thinking` overrides it)."""
     return [
         {"name": "prose", "messages": [{"role": "user", "content": PROSE}], "extra": {}, "max_tokens": 512},
         {"name": "code", "messages": [{"role": "user", "content": CODE}], "extra": {}, "max_tokens": 768},
@@ -147,6 +178,13 @@ def workloads(long_records, seed):
             "messages": [{"role": "user", "content": long_document(long_records, seed)}],
             "extra": {},
             "max_tokens": 128,
+        },
+        {
+            "name": "mixed",
+            "messages": [{"role": "user", "content": MIXED}],
+            "extra": {"tools": [WRITE_FILE_TOOL]},
+            "max_tokens": 3072,
+            "thinking": True,
         },
     ]
 
@@ -206,6 +244,7 @@ class Endpoint:
                 raise ServerError(f"POST /v1/chat/completions: HTTP {r.status}: {r.read()[:300]!r}")
             first = None
             usage = None
+            timings = None
             finish = None
             text_chars = 0
             tool_calls = 0
@@ -221,6 +260,9 @@ class Endpoint:
                     raise ServerError(f"error in the stream: {chunk['error']}")
                 if chunk.get("usage"):
                     usage = chunk["usage"]
+                # llama.cpp-style servers add a `timings` object; openmx sends one on /completion only.
+                if isinstance(chunk.get("timings"), dict):
+                    timings = chunk["timings"]
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
                     visible = 0
@@ -242,6 +284,7 @@ class Endpoint:
             "first_output_s": first,
             "total_s": end,
             "usage": usage,
+            "timings": timings,
             "finish_reason": finish,
             "output_chars": text_chars,
             "tool_calls": tool_calls,
@@ -269,10 +312,25 @@ def request_body(w, tag, model, seed, max_tokens, temperature, thinking):
     }
     if model:
         body["model"] = model
+    if thinking is None:
+        thinking = w.get("thinking")
     if thinking is not None:
         body["chat_template_kwargs"] = {"enable_thinking": thinking}
     body.update(w["extra"])
     return body
+
+
+DRAFT_KEYS = ("draft_n", "draft_n_accepted", "draft_repeat_n", "draft_repeat_n_accepted")
+
+
+def draft_counters(reply):
+    """The draft counters a server reports for one reply, from `usage` or `timings`; empty if it reports none."""
+    found = {}
+    for source in (reply["timings"] or {}, reply["usage"] or {}):
+        for key in DRAFT_KEYS:
+            if isinstance(source.get(key), (int, float)) and key not in found:
+                found[key] = source[key]
+    return found
 
 
 def measure(endpoint, w, run, args, log):
@@ -317,6 +375,11 @@ def measure(endpoint, w, run, args, log):
             result["generate_tok_s"] = round(generated / generate_s, 2)
         else:
             result["generate_note"] = "short reply: generation took less time than the prompt; rate not reported"
+    drafts = draft_counters(full)
+    if drafts:
+        result["drafts"] = drafts
+        if drafts.get("draft_n"):
+            result["draft_accept_rate"] = round(drafts.get("draft_n_accepted", 0) / drafts["draft_n"], 4)
     if not full["usage"] or not probe["usage"]:
         log(f"warning: {w['name']} run {run}: the server sent no usage; token rates are null")
     # A prefix cache may still serve the few template tokens before the tag; more than that means a stale result.
@@ -327,8 +390,11 @@ def measure(endpoint, w, run, args, log):
 
 def summary(runs):
     out = {}
-    for key in ("prompt_tok_s", "generate_tok_s", "first_output_s", "completion_tokens"):
-        values = [r[key] for r in runs if r[key] is not None]
+    keys = ["prompt_tok_s", "generate_tok_s", "first_output_s", "completion_tokens"]
+    if any("draft_accept_rate" in r for r in runs):
+        keys.append("draft_accept_rate")
+    for key in keys:
+        values = [r[key] for r in runs if r.get(key) is not None]
         out[key] = {
             "median": round(statistics.median(values), 2) if values else None,
             "min": round(min(values), 2) if values else None,
@@ -343,7 +409,7 @@ def parse_args(argv):
     p.add_argument("--model", default=None, help="model name to send (default: the first one /v1/models lists)")
     p.add_argument("--runs", type=int, default=3, help="measured runs per workload (default %(default)s)")
     p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
-    p.add_argument("--workloads", default="prose,code,copy,long", help="comma-separated subset (default %(default)s)")
+    p.add_argument("--workloads", default="prose,code,copy,long,mixed", help="comma-separated subset (default %(default)s)")
     p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
     p.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (default %(default)s)")
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
@@ -357,6 +423,13 @@ def parse_args(argv):
     p.add_argument("--api-key-env", default=None, help="name of an environment variable that holds a bearer token")
     p.add_argument("--timeout", type=float, default=1800, help="seconds to wait for one request (default %(default)s)")
     p.add_argument("--out", default=None, help="write the JSON result here instead of standard output")
+    p.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("A.json", "B.json"),
+        default=None,
+        help="print two results side by side and exit; sends no request",
+    )
     args = p.parse_args(argv)
     args.thinking = {"on": True, "off": False, "server": None}[args.thinking]
     if args.runs < 1:
@@ -366,11 +439,59 @@ def parse_args(argv):
     return args
 
 
+COMPARED = ("prompt_tok_s", "generate_tok_s", "draft_accept_rate")
+
+
+def compare(path_a, path_b, out):
+    """Prints, for each workload in both results, the median and range of each rate in A and B, and B / A."""
+    results = []
+    for path in (path_a, path_b):
+        with open(path) as f:
+            results.append(json.load(f))
+    a, b = results
+    for name, r, path in (("A", a, path_a), ("B", b, path_b)):
+        out(f"{name}: {path}: model {r.get('model')}, {r.get('runs')} runs, started {r.get('started')}, tag {r.get('tag')}")
+    if (a.get("seed"), a.get("temperature"), a.get("thinking")) != (b.get("seed"), b.get("temperature"), b.get("thinking")):
+        out("note: the two results were made with different --seed, --temperature or --thinking")
+    out("")
+    out(f"{'workload':9} {'rate':18} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
+
+    def cell(s):
+        if not s or s.get("median") is None:
+            return "-"
+        return f"{s['median']:g} [{s['min']:g}-{s['max']:g}]"
+
+    shared = [w for w in a.get("workloads", {}) if w in b.get("workloads", {})]
+    for w in shared:
+        sa, sb = a["workloads"][w]["summary"], b["workloads"][w]["summary"]
+        for key in COMPARED:
+            x, y = sa.get(key), sb.get(key)
+            if not x and not y:
+                continue
+            ratio, ranges = "-", ""
+            if x and y and x.get("median") and y.get("median") is not None:
+                ratio = f"{y['median'] / x['median']:.2f}"
+                # Overlapping ranges: the difference is within the run-to-run spread.
+                ranges = "overlap" if x["min"] <= y["max"] and y["min"] <= x["max"] else "apart"
+            out(f"{w:9} {key:18} {cell(x):>24} {cell(y):>24} {ratio:>6}  {ranges}")
+    only = sorted(set(a.get("workloads", {})) ^ set(b.get("workloads", {})))
+    if only:
+        out(f"\nin one result only: {', '.join(only)}")
+    return 0
+
+
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
     def log(text):
         print(text, file=sys.stderr, flush=True)
+
+    if args.compare:
+        try:
+            return compare(args.compare[0], args.compare[1], print)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"error: cannot compare: {e}")
+            return 2
 
     api_key = None
     if args.api_key_env:
