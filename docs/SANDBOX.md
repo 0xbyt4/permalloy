@@ -15,7 +15,6 @@ Without a profile, these are the defaults:
 
 - The engine runs the API server only. It has no mode that runs commands or writes files.
 - The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
-- `--no-agent` is still accepted, so older scripts work. It has no effect.
 
 These defaults do not stop the programs on this Mac. Any local process can call the API. A web page in a browser
 on this Mac can also send requests to 127.0.0.1. The "Connection rules" section of [API.md](API.md) says which

@@ -16,7 +16,7 @@ inline void deq_q8_0(const device uint8_t *b, uint, thread O &o) {
     }
 }
 
-// A block of a word-aligned row of an even number of them (Mote's, for the tile kernels), the odd ones 2 bytes
+// A block of a word-aligned row of an even number of them (as the tile kernels lay them out), the odd ones 2 bytes
 // past a word: whole words only. A load of 4 bytes across two words, what the block's own layout asks for, costs
 // twice.
 template <typename O>

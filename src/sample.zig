@@ -51,7 +51,7 @@ pub const max_cands = 64;
 pub const Stage = enum { top_k, top_p, min_p, temperature };
 
 /// openmx's own order: top-k, then the temperature, then top-p over what top-k kept.
-pub const mote_order = [_]Stage{ .top_k, .temperature, .top_p };
+pub const default_order = [_]Stage{ .top_k, .temperature, .top_p };
 
 pub const Sampler = struct {
     temperature: f32,
@@ -61,7 +61,7 @@ pub const Sampler = struct {
     /// 0: off.
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
-    order: []const Stage = &mote_order,
+    order: []const Stage = &default_order,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
     bias: []const Bias = &.{},

@@ -13,7 +13,7 @@ const root = @import("root");
 
 /// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
 /// OPENMX_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
-pub const bench = if (@hasDecl(root, "mote_bench")) root.mote_bench else true;
+pub const bench = if (@hasDecl(root, "bench_build")) root.bench_build else true;
 
 /// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
 /// `fast`: `speed_profile` applied at load, which is lossy.
@@ -75,10 +75,10 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
 };
 
-/// An OPENMX_* knob of the bench build (or its older MOTE_* name, `os.setting`); null in the product build.
 /// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
 pub const RowsAdapt = enum { off, always, greedy };
 
+/// An OPENMX_* knob of the bench build (`os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     return os.setting(name);

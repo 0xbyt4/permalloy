@@ -2,5 +2,5 @@
 //! the product build is `zig build-exe src/main.zig`, from the same commit.
 const main_zig = @import("main.zig");
 
-pub const mote_bench = true;
+pub const bench_build = true;
 pub const main = main_zig.main;

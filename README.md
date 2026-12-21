@@ -4,9 +4,9 @@ openmx is an inference engine for one model, Qwen4-35B-A3B, on Apple Silicon Mac
 It serves an OpenAI-compatible chat completions API on your own machine.
 
 openmx is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License).
-openmx adds speed work on top of mote: a `fast` profile, wide copy rounds, and speculative sampling of
+openmx adds speed work to it: a `fast` profile, wide copy rounds, and speculative sampling of
 drafts above temperature 0. It also adds fixes in the API and in image handling.
-[NOTICE](NOTICE) lists mote and the other work that openmx uses.
+[NOTICE](NOTICE) lists it and the other work that openmx uses.
 
 - Zig and Metal on the system frameworks only. There is no Python, MLX or llama.cpp at run time.
 - The engine reads GGUF files directly. The Metal kernels decode the quantized blocks.
@@ -110,8 +110,7 @@ this:
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`. The upstream names (`MOTE_*`) still work; an `OPENMX_*`
-value wins when both are set.
+Settings in the environment are named `OPENMX_*`.
 
 ## Options
 
@@ -170,9 +169,6 @@ thinks, explains and calls a tool. The table
 above was not made with this tool: it came from earlier runs with other prompts. Thus a result of
 `bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
 run `bench/bench.py` on each with the same options.
-
-mote's own README reports measurements on other Macs and other quants. Those are mote's numbers, not
-ours. See the [mote repository](https://github.com/ddalcu/mote).
 
 ## Tests
 
