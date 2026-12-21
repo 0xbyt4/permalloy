@@ -149,6 +149,18 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("cannot compare", err)
 
+    def test_server_temperature_sends_none(self):
+        code, out, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose", "--temperature", "server"])
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(json.loads(out)["temperature"])
+        self.assertTrue(all("temperature" not in b for b in self.server.requests))
+        self.server.requests.clear()
+        run(["--url", self.url, "--runs", "1", "--workloads", "prose", "--warmup", "0", "--temperature", "0.6"])
+        self.assertTrue(all(b["temperature"] == 0.6 for b in self.server.requests))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                bench.parse_args(["--temperature", "warm"])
+
     def test_unknown_workload(self):
         code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
         self.assertEqual(code, 2)

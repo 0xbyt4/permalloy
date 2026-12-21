@@ -27,7 +27,7 @@ Useful options (run `--help` for all of them):
 | `--runs` | 3 | Measured runs per workload. |
 | `--workloads` | `prose,code,copy,long,mixed` | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
-| `--temperature` | 0 | Sampling temperature. |
+| `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
 | `--long-records` | 400 | Ledger entries in the long workload. More entries make a longer prompt. |
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
@@ -82,6 +82,10 @@ Limits of the method:
 - Thinking tokens count as reply tokens. The server decides whether the model thinks unless you set
   `--thinking` or the workload asks for it (`mixed`).
 - The thought of the `mixed` workload has no fixed length, so its reply length varies more than the others'.
+- The temperature changes how some engines draft. At temperature 0, sampling is greedy, and a draft
+  mechanism that weighs the draft head's probabilities may not act at all. In openmx, the `fast` profile's
+  chain cut is such a mechanism. Thus a result at temperature 0 does not show the speed at the temperature
+  that clients send. Measure at both when you compare profiles or engines.
 - A reply can end before its limit. Compare runs only when `completion_tokens` are close.
 
 ## Result
