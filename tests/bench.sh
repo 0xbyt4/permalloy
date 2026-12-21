@@ -23,8 +23,8 @@ port=8795
 ./build.sh
 for engine in ${engines:- openmx mlx-serve}; do
     case $engine in
-    openmx) ./out/openmx "$model" --profile exact --no-agent --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    openmx-plain) ./out/openmx "$model" --profile exact --no-agent --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    openmx) ./out/openmx "$model" --profile exact --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    openmx-plain) ./out/openmx "$model" --profile exact --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
     mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
     mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
     mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
