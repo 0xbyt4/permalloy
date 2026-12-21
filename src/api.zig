@@ -195,6 +195,9 @@ pub const Server = struct {
             error.ConnectionClosed => {},
             error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
             error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
+            error.ForbiddenHost => fail(conn, a, 403, null, "the Host header must be 127.0.0.1, localhost or [::1] with this server's port"),
+            error.ForbiddenOrigin => fail(conn, a, 403, null, "requests from web pages are only taken from a loopback origin"),
+            error.UnsupportedMediaType => fail(conn, a, 415, null, "a POST body must be sent as Content-Type: application/json"),
             else => fail(conn, a, 400, null, "malformed request"),
         };
         const get = std.mem.eql(u8, req.method, "GET");
@@ -978,6 +981,10 @@ fn testBody(a: std.mem.Allocator, n: usize) ![]u8 {
 fn testPictures(a: std.mem.Allocator, body: []const u8, tower: bool, ids: []const u32) !Pictures {
     const sight: ?Sight = if (tower) .{ .image_pad = 7, .least_rows = 64, .ctx = 4096 } else null;
     return picturesOf(a, try std.json.parseFromSliceLeaky(Value, a, body, .{}), sight, ids);
+}
+
+test {
+    _ = http;
 }
 
 test "/completion takes no pictures without `multimodal_data`, null or an empty list, a pad id staying a token" {
