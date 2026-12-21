@@ -157,14 +157,22 @@ A `POST` without `Content-Type: application/json` gives `415` (see [Connection r
 | `n` | Must be `1` (or absent). Any other value gives `400`. |
 | `response_format` | Only `{"type":"text"}` is accepted. Any other `type` gives `400` (no JSON mode, no JSON schema). |
 | `id_slot` | See [Conversation slots](#conversation-slots). Not an OpenAI field; llama-server uses this name. |
+| `samplers` | Not an OpenAI field. When it is set, the request gets the sampler rules of [`/completion`](#post-completion). See below. |
 
-The sampler applies its steps in this order: top-k, then temperature, then top-p.
+Without `samplers`, the sampler applies its steps in this order: top-k, then temperature, then top-p.
+`top_p` then takes its share of the mass of the candidates that are left, not of the whole vocabulary.
 The sampler sees only the 64 likeliest tokens of each step. So `top_k` values above 64 act as 64.
+
+With `samplers`, the request uses the rules of `/completion`. The order of the steps is the order of the
+names. `top_p` takes its share of the whole vocabulary's mass, as in llama.cpp. `min_p`, `repeat_last_n`,
+`repeat_penalty`, `frequency_penalty` and `presence_penalty` then have an effect, as on `/completion`. The
+penalties apply only when `penalties` is the first name. An unknown name gives `400`. Use this to sample as a
+llama-server client does, for example `"samplers": ["top_p", "top_k", "temperature"]`.
 
 ### Request fields that the server ignores
 
-The server ignores every field that the table above does not list. Examples: `model`, `frequency_penalty`,
-`presence_penalty`, `logit_bias`, `min_p`, `user`, `metadata`, `store`, `service_tier`.
+The server ignores every field that the table above does not list. Examples: `model`, `logit_bias`, `user`,
+`metadata`, `store`, `service_tier`. Without `samplers` it also ignores `min_p` and the penalty fields.
 A `null` value counts as absent for every top-level field.
 
 ### Messages
