@@ -235,6 +235,11 @@ pub const Device = struct {
         return lib;
     }
 
+    /// Whether Metal compiles on as many CPU threads as the machine allows (macOS 13.3 on), not on its few by default.
+    pub fn compileWide(self: Device, on: bool) void {
+        msg(void, self.dev, "setShouldMaximizeConcurrentCompilation:", .{on});
+    }
+
     pub fn pipeline(self: Device, lib: Id, function: []const u8) !Pipeline {
         const func = msg(Id, lib, "newFunctionWithName:", .{nsString(function)}) orelse return error.KernelFunctionMissing;
         defer release(func);
