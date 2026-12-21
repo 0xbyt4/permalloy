@@ -261,19 +261,15 @@ pub const File = struct {
                 const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, rel }, 0);
                 if (os.statSize(full) != null) return full;
             }
-            const ngram_dir = try std.fmt.allocPrintSentinel(a, "{s}/ngram", .{dir}, 0);
-            if (std.c.opendir(ngram_dir)) |d| {
-                defer _ = std.c.closedir(d);
-                while (std.c.readdir(d)) |entry| {
-                    const name = std.mem.sliceTo(&entry.name, 0);
-                    if (std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null) {
-                        return try std.fmt.allocPrint(a, "{s}/ngram/{s}", .{ dir, name });
-                    }
-                }
-            }
+            const ngram_dir = try std.fmt.allocPrint(a, "{s}/ngram", .{dir});
+            if (try os.onlyFile(a, ngram_dir, isTable, "--ple")) |found| return found;
             dir = std.fs.path.dirname(dir) orelse return null;
         }
         return null;
+    }
+
+    fn isTable(name: []const u8) bool {
+        return std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null;
     }
 
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {
@@ -304,7 +300,10 @@ pub const File = struct {
         }
 
         const Pending = struct { name: []const u8, t: Tensor };
-        const pending = try a.alloc(Pending, std.math.cast(usize, n_tensors) orelse return error.Truncated);
+        // A tensor's entry takes at least its name's length, its dimension count, its type and its offset.
+        const least_entry = 8 + 4 + 4 + 8;
+        if (n_tensors > (bytes.len - r.pos) / least_entry) return error.Truncated;
+        const pending = try a.alloc(Pending, @intCast(n_tensors));
         for (pending) |*p| {
             p.name = try r.string();
             p.t = .{ .dims = @splat(1), .n_dims = try r.num(u32), .ty = undefined, .data = &.{}, .shard = shard };
@@ -312,23 +311,36 @@ pub const File = struct {
             for (p.t.dims[0..p.t.n_dims]) |*d| d.* = try r.num(u64);
             p.t.ty = @fromBackingInt(@intCast(try r.num(u32)));
             p.t.offset = try r.num(u64);
+            // `elems` and the loader's `elems / dims[0]` must hold for every tensor kept: no empty dimension, and a
+            // count that fits in 64 bits.
+            var count: u64 = 1;
+            for (p.t.dims[0..p.t.n_dims]) |d| {
+                if (d == 0) return error.BadTensor;
+                count = std.math.mul(u64, count, d) catch return error.BadTensor;
+            }
         }
 
-        const alignment: u64 = if (f.kv.get("general.alignment")) |v| @intCast(v.asInt() orelse 32) else 32;
-        if (alignment == 0) return error.BadTensor;
-        const data_start = (r.pos + alignment - 1) / alignment * alignment;
+        const alignment: u64 = if (f.kv.get("general.alignment")) |v| blk: {
+            const given = v.asInt() orelse break :blk 32;
+            if (given <= 0) return error.BadTensor;
+            break :blk @intCast(given);
+        } else 32;
+        const data_start = std.math.add(u64, r.pos, alignment - 1) catch return error.BadTensor;
+        const data_at = data_start / alignment * alignment;
 
         for (pending) |p| {
             var t = p.t;
-            t.offset = std.math.add(u64, data_start, t.offset) catch return error.BadTensor;
+            t.offset = std.math.add(u64, data_at, t.offset) catch return error.BadTensor;
             // A type we have no decoder for stays in the directory with no data, so the loader can name it.
             if (t.ty.supported()) {
                 if (t.dims[0] % t.ty.blockElems() != 0) return error.BadTensor;
-                const size = t.elems() / t.ty.blockElems() * t.ty.blockBytes();
+                const size = std.math.mul(u64, t.elems() / t.ty.blockElems(), t.ty.blockBytes()) catch return error.Truncated;
                 if (t.offset > bytes.len or size > bytes.len - t.offset) return error.Truncated;
                 t.data = bytes[@intCast(t.offset)..][0..@intCast(size)];
             }
-            try f.tensors.put(a, p.name, t);
+            const gop = try f.tensors.getOrPut(a, p.name);
+            if (gop.found_existing) return error.DuplicateKey;
+            gop.value_ptr.* = t;
         }
     }
 
@@ -368,3 +380,83 @@ pub const File = struct {
         return null;
     }
 };
+
+/// A GGUF made in memory for the tests: `kv` (key, i32 value) pairs, then f32 tensors by name, dims and data offset.
+const TestTensor = struct { name: []const u8, dims: []const u64, offset: u64 = 0 };
+
+fn testFile(kv: []const struct { []const u8, i32 }, tensors: []const TestTensor, n_tensors: ?u64, data: usize) ![]u8 {
+    const gpa = std.testing.allocator;
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    const W = struct {
+        fn int(list: *std.ArrayList(u8), comptime T: type, v: T) !void {
+            var x: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &x, v, .little);
+            try list.appendSlice(std.testing.allocator, &x);
+        }
+        fn str(list: *std.ArrayList(u8), s: []const u8) !void {
+            try int(list, u64, s.len);
+            try list.appendSlice(std.testing.allocator, s);
+        }
+    };
+    try b.appendSlice(gpa, "GGUF");
+    try W.int(&b, u32, 3);
+    try W.int(&b, u64, n_tensors orelse tensors.len);
+    try W.int(&b, u64, kv.len);
+    for (kv) |e| {
+        try W.str(&b, e[0]);
+        try W.int(&b, u32, @intFromEnum(ValueType.i32));
+        try W.int(&b, i32, e[1]);
+    }
+    for (tensors) |t| {
+        try W.str(&b, t.name);
+        try W.int(&b, u32, @intCast(t.dims.len));
+        for (t.dims) |d| try W.int(&b, u64, d);
+        try W.int(&b, u32, @intFromEnum(GgmlType.f32));
+        try W.int(&b, u64, t.offset);
+    }
+    while (b.items.len % 32 != 0) try b.append(gpa, 0);
+    try b.appendNTimes(gpa, 0, data);
+    return b.toOwnedSlice(gpa);
+}
+
+fn testParse(bytes: []const u8) Error!File {
+    var f = File{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    errdefer f.arena.deinit();
+    try f.parse(bytes, 0);
+    return f;
+}
+
+test "a well-formed tensor directory gives each tensor its bytes" {
+    const bytes = try testFile(&.{}, &.{ .{ .name = "a", .dims = &.{ 4, 2 } }, .{ .name = "b", .dims = &.{4}, .offset = 32 } }, null, 48);
+    defer std.testing.allocator.free(bytes);
+    var f = try testParse(bytes);
+    defer f.arena.deinit();
+    try std.testing.expectEqual(@as(usize, 32), f.tensors.get("a").?.data.len);
+    try std.testing.expectEqual(@as(usize, 16), f.tensors.get("b").?.data.len);
+    try std.testing.expectEqual(@as(u64, 8), f.tensors.get("a").?.elems());
+}
+
+test "dimensions whose product overflows, or an empty dimension, are refused" {
+    const wrap = try testFile(&.{}, &.{.{ .name = "w", .dims = &.{ 1 << 32, 1 << 32 } }}, null, 0);
+    defer std.testing.allocator.free(wrap);
+    try std.testing.expectError(error.BadTensor, testParse(wrap));
+    const empty = try testFile(&.{}, &.{.{ .name = "w", .dims = &.{ 0, 4 } }}, null, 0);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectError(error.BadTensor, testParse(empty));
+}
+
+test "data past the end, a bad alignment, a repeated name and an impossible tensor count are refused" {
+    const short = try testFile(&.{}, &.{.{ .name = "a", .dims = &.{8} }}, null, 16);
+    defer std.testing.allocator.free(short);
+    try std.testing.expectError(error.Truncated, testParse(short));
+    const negative = try testFile(&.{.{ "general.alignment", -1 }}, &.{.{ .name = "a", .dims = &.{1} }}, null, 32);
+    defer std.testing.allocator.free(negative);
+    try std.testing.expectError(error.BadTensor, testParse(negative));
+    const twice = try testFile(&.{}, &.{ .{ .name = "a", .dims = &.{1} }, .{ .name = "a", .dims = &.{1} } }, null, 32);
+    defer std.testing.allocator.free(twice);
+    try std.testing.expectError(error.DuplicateKey, testParse(twice));
+    const many = try testFile(&.{}, &.{}, 1 << 60, 0);
+    defer std.testing.allocator.free(many);
+    try std.testing.expectError(error.Truncated, testParse(many));
+}

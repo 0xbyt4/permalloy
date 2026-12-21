@@ -157,14 +157,22 @@ A `POST` without `Content-Type: application/json` gives `415` (see [Connection r
 | `n` | Must be `1` (or absent). Any other value gives `400`. |
 | `response_format` | Only `{"type":"text"}` is accepted. Any other `type` gives `400` (no JSON mode, no JSON schema). |
 | `id_slot` | See [Conversation slots](#conversation-slots). Not an OpenAI field; llama-server uses this name. |
+| `samplers` | Not an OpenAI field. When it is set, the request gets the sampler rules of [`/completion`](#post-completion). See below. |
 
-The sampler applies its steps in this order: top-k, then temperature, then top-p.
+Without `samplers`, the sampler applies its steps in this order: top-k, then temperature, then top-p.
+`top_p` then takes its share of the mass of the candidates that are left, not of the whole vocabulary.
 The sampler sees only the 64 likeliest tokens of each step. So `top_k` values above 64 act as 64.
+
+With `samplers`, the request uses the rules of `/completion`. The order of the steps is the order of the
+names. `top_p` takes its share of the whole vocabulary's mass, as in llama.cpp. `min_p`, `repeat_last_n`,
+`repeat_penalty`, `frequency_penalty` and `presence_penalty` then have an effect, as on `/completion`. The
+penalties apply only when `penalties` is the first name. An unknown name gives `400`. Use this to sample as a
+llama-server client does, for example `"samplers": ["top_p", "top_k", "temperature"]`.
 
 ### Request fields that the server ignores
 
-The server ignores every field that the table above does not list. Examples: `model`, `frequency_penalty`,
-`presence_penalty`, `logit_bias`, `min_p`, `user`, `metadata`, `store`, `service_tier`.
+The server ignores every field that the table above does not list. Examples: `model`, `logit_bias`, `user`,
+`metadata`, `store`, `service_tier`. Without `samplers` it also ignores `min_p` and the penalty fields.
 A `null` value counts as absent for every top-level field.
 
 ### Messages
@@ -241,9 +249,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
     "completion_tokens": 120,
     "total_tokens": 151,
     "prompt_tokens_details": {"cached_tokens": 0}
-  }
+  },
+  "timings": {"cache_n": 0, "prompt_n": 31, "prompt_ms": 20.000, "prompt_per_second": 1550.000,
+              "predicted_n": 121, "predicted_ms": 1100.000, "predicted_per_second": 110.000}
 }
 ```
+
+(The numbers in this example are made up to show the shape.)
 
 - `id` is `chatcmpl-` and a request counter in hexadecimal. The counter starts again at each server start.
 - `reasoning_content` is there only when the thought is not empty.
@@ -254,6 +266,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `draft_n`, `draft_n_accepted`, `draft_repeat_n` and `draft_repeat_n_accepted` are not OpenAI fields. They
   are in `usage` only when the reply checked at least one draft. They mean the same as in the `timings` of
   [`/completion`](#post-completion). `draft_n_accepted / draft_n` is the share of drafts that the model kept.
+- `timings` is not an OpenAI field. It is the `timings` object of [`/completion`](#post-completion), with the
+  same fields and the same clock: `predicted_ms` starts after the prompt has run, so it does not count the
+  prompt, the HTTP exchange or the client. `predicted_n` counts the token that ended the reply, so it can be
+  one more than `completion_tokens`.
 
 `finish_reason`:
 
@@ -283,7 +299,7 @@ The events come in this order:
 4. One chunk per tool call, with `"delta":{"tool_calls":[{...}]}`. Each tool call comes whole in one chunk,
    with `index`, `id`, `type`, `function.name` and the complete `function.arguments`. The server does not
    stream the arguments in parts.
-5. A last chunk with `"delta":{}` and `finish_reason` set.
+5. A last chunk with `"delta":{}` and `finish_reason` set. It also has `timings` (see above), after `choices`.
 6. With `include_usage`: a chunk with `"choices":[]` and `usage`.
 7. `data: [DONE]`.
 

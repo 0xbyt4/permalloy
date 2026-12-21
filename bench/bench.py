@@ -4,7 +4,8 @@
 
 The tool uses only the Python standard library. It sends five public workloads (prose, code, a tool-call
 rewrite that copies a file, a long context, and a mixed turn that thinks, explains and calls a tool) and
-writes one JSON result. Run `--help` for every option and
+writes one JSON result. A sixth workload, `turns`, measures how much of a first turn the server's prefix cache
+serves in the second. Run `--help` for every option and
 read bench/README.md for the method.
 """
 
@@ -180,6 +181,14 @@ def workloads(long_records, seed):
             "max_tokens": 128,
         },
         {
+            "name": "turns",
+            "messages": [{"role": "user", "content": MIXED}],
+            "extra": {"tools": [WRITE_FILE_TOOL]},
+            "max_tokens": 3072,
+            "thinking": True,
+            "turns": True,
+        },
+        {
             "name": "mixed",
             "messages": [{"role": "user", "content": MIXED}],
             "extra": {"tools": [WRITE_FILE_TOOL]},
@@ -248,6 +257,8 @@ class Endpoint:
             finish = None
             text_chars = 0
             tool_calls = 0
+            # The reply as a message a client would send back next turn.
+            reasoning, content, calls = [], [], {}
             for raw in r:
                 line = raw.strip()
                 if not line.startswith(b"data:"):
@@ -260,7 +271,7 @@ class Endpoint:
                     raise ServerError(f"error in the stream: {chunk['error']}")
                 if chunk.get("usage"):
                     usage = chunk["usage"]
-                # llama.cpp-style servers add a `timings` object; openmx sends one on /completion only.
+                # llama.cpp-style servers add a `timings` object; openmx sends one in the last chunk.
                 if isinstance(chunk.get("timings"), dict):
                     timings = chunk["timings"]
                 for choice in chunk.get("choices") or []:
@@ -269,9 +280,16 @@ class Endpoint:
                     for key in ("content", "reasoning_content", "reasoning"):
                         if isinstance(delta.get(key), str):
                             visible += len(delta[key])
+                            (content if key == "content" else reasoning).append(delta[key])
                     for call in delta.get("tool_calls") or []:
                         tool_calls += 1 if call.get("id") else 0
-                        visible += len((call.get("function") or {}).get("arguments") or "")
+                        f = call.get("function") or {}
+                        visible += len(f.get("arguments") or "")
+                        # Streamed calls come in pieces by index: the first names the call, the rest add arguments.
+                        c = calls.setdefault(call.get("index", 0), {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
+                        c["id"] = call.get("id") or c["id"]
+                        c["function"]["name"] += f.get("name") or ""
+                        c["function"]["arguments"] += f.get("arguments") or ""
                     if visible and first is None:
                         first = time.perf_counter() - start
                     text_chars += visible
@@ -288,6 +306,12 @@ class Endpoint:
             "finish_reason": finish,
             "output_chars": text_chars,
             "tool_calls": tool_calls,
+            "message": {
+                "role": "assistant",
+                "content": "".join(content) or None,
+                "reasoning_content": "".join(reasoning) or None,
+                "tool_calls": [calls[i] for i in sorted(calls)] or None,
+            },
         }
 
 
@@ -302,7 +326,7 @@ def tag_for(base, workload, run, phase):
 
 def sampling(args):
     """The sampling fields to send: each option that is not None. A field not sent leaves the server's default."""
-    fields = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k}
+    fields = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k, "samplers": args.samplers}
     return {k: v for k, v in fields.items() if v is not None}
 
 
@@ -339,6 +363,15 @@ def draft_counters(reply):
     return found
 
 
+def server_rate(timings, n_key, ms_key):
+    """A rate the server measured itself (tokens per second), from its `timings`; None if it sent none."""
+    t = timings or {}
+    n, ms = t.get(n_key), t.get(ms_key)
+    if isinstance(n, (int, float)) and isinstance(ms, (int, float)) and ms > 0 and n > 0:
+        return round(n * 1000 / ms, 2)
+    return None
+
+
 def measure(endpoint, w, run, args, log):
     """One run of one workload: a prompt-only request, then the full request. See bench/README.md."""
     probe = endpoint.stream_chat(
@@ -367,6 +400,9 @@ def measure(endpoint, w, run, args, log):
         "finish_reason": full["finish_reason"],
         "tool_calls": full["tool_calls"],
         "output_chars": full["output_chars"],
+        # The server's own clock: generation from its first token on, and the probe's prompt reading.
+        "server_generate_tok_s": server_rate(full["timings"], "predicted_n", "predicted_ms"),
+        "server_prompt_tok_s": server_rate(probe["timings"], "prompt_n", "prompt_ms"),
     }
     if prompt_tokens is not None and probe["total_s"] > 0:
         result["prompt_tok_s"] = round((prompt_tokens - cached) / probe["total_s"], 2)
@@ -394,9 +430,66 @@ def measure(endpoint, w, run, args, log):
     return result
 
 
+TOOL_RESULT = "The file was written. The test passes now."
+
+
+def next_turn(messages, reply, keep_reasoning):
+    """The messages of the next turn: these, the reply as a client sends it back, and the tool's answer to it."""
+    sent = {k: v for k, v in reply.items() if v is not None}
+    if not keep_reasoning:
+        sent.pop("reasoning_content", None)
+    sent.setdefault("content", "")
+    out = list(messages) + [sent]
+    for call in reply.get("tool_calls") or []:
+        out.append({"role": "tool", "tool_call_id": call.get("id"), "content": TOOL_RESULT})
+    if not reply.get("tool_calls"):
+        out.append({"role": "user", "content": "Thank you."})
+    return out
+
+
+def measure_turns(endpoint, w, run, args, log):
+    """One run of the two-turn workload: turn 1 in full, then turn 2's prompt (1 token asked). See bench/README.md."""
+    first_body = request_body(w, tag_for(args.tag, w["name"], run, "turn1"), args.model, args.seed, w["max_tokens"], sampling(args), args.thinking)
+    first = endpoint.stream_chat(first_body)
+    second_body = dict(first_body)
+    second_body["messages"] = next_turn(first_body["messages"], first["message"], not args.drop_reasoning)
+    second_body["max_tokens"] = 1
+    second = endpoint.stream_chat(second_body)
+    fu = first["usage"] or {}
+    su = second["usage"] or {}
+    p1, c1 = fu.get("prompt_tokens"), fu.get("completion_tokens")
+    p2 = su.get("prompt_tokens")
+    k2 = (su.get("prompt_tokens_details") or {}).get("cached_tokens")
+    result = {
+        "run": run,
+        "turn1_prompt_tokens": p1,
+        "turn1_completion_tokens": c1,
+        "turn1_finish_reason": first["finish_reason"],
+        "turn1_tool_calls": first["tool_calls"],
+        "turn2_prompt_tokens": p2,
+        "turn2_cached_tokens": k2,
+        "turn2_prompt_s": round(second["total_s"], 4),
+        "reusable_tokens": None,
+        "reuse_share": None,
+        "turn2_reread_tokens": None,
+    }
+    if None not in (p1, c1, k2):
+        # The ideal: all of turn 1 (its prompt and its reply) comes from the cache in turn 2.
+        reusable = p1 + c1
+        result["reusable_tokens"] = reusable
+        result["reuse_share"] = round(min(k2, reusable) / reusable, 4) if reusable else None
+        result["turn2_reread_tokens"] = max(0, reusable - k2)
+    else:
+        log(f"warning: {w['name']} run {run}: the server sent no usage or no cached_tokens; reuse is null")
+    return result
+
+
 def summary(runs):
     out = {}
-    keys = ["prompt_tok_s", "generate_tok_s", "first_output_s", "completion_tokens"]
+    if runs and "reuse_share" in runs[0]:
+        keys = ["reuse_share", "turn2_reread_tokens", "turn2_prompt_s"]
+    else:
+        keys = ["prompt_tok_s", "generate_tok_s", "server_prompt_tok_s", "server_generate_tok_s", "first_output_s", "completion_tokens"]
     if any("draft_accept_rate" in r for r in runs):
         keys.append("draft_accept_rate")
     for key in keys:
@@ -432,6 +525,13 @@ def top_p_arg(text):
     return value
 
 
+def samplers_arg(text):
+    names = [n.strip() for n in text.split(",")]
+    if not all(names):
+        raise argparse.ArgumentTypeError("samplers: give names separated by commas, e.g. top_p,top_k,temperature")
+    return names
+
+
 def top_k_arg(text):
     try:
         value = int(text)
@@ -448,7 +548,10 @@ def parse_args(argv):
     p.add_argument("--model", default=None, help="model name to send (default: the first one /v1/models lists)")
     p.add_argument("--runs", type=int, default=3, help="measured runs per workload (default %(default)s)")
     p.add_argument("--warmup", type=int, default=1, help="unmeasured short requests before the runs (default %(default)s)")
-    p.add_argument("--workloads", default="prose,code,copy,long,mixed", help="comma-separated subset (default %(default)s)")
+    p.add_argument(
+        "--workloads", default="prose,code,copy,long,mixed",
+        help="comma-separated subset; 'turns' runs only when named (default %(default)s)",
+    )
     p.add_argument("--seed", type=int, default=1, help="sampling seed sent with every request (default %(default)s)")
     p.add_argument(
         "--temperature",
@@ -458,12 +561,23 @@ def parse_args(argv):
     )
     p.add_argument("--top-p", type=top_p_arg, default=None, help="top_p to send (default: none, the server's own)")
     p.add_argument("--top-k", type=top_k_arg, default=None, help="top_k to send (default: none, the server's own)")
+    p.add_argument(
+        "--samplers",
+        type=samplers_arg,
+        default=None,
+        help="comma-separated llama-server sampler chain to send, e.g. top_p,top_k,temperature (default: none)",
+    )
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
     p.add_argument(
         "--thinking",
         choices=["on", "off", "server"],
         default="server",
         help="send chat_template_kwargs.enable_thinking, or leave the server's default (default %(default)s)",
+    )
+    p.add_argument(
+        "--drop-reasoning",
+        action="store_true",
+        help="in the turns workload, send turn 1's reply back without its reasoning_content, as some clients do",
     )
     p.add_argument("--tag", default=None, help="base of the per-request prompt tags (default: the current time)")
     p.add_argument("--api-key-env", default=None, help="name of an environment variable that holds a bearer token")
@@ -485,7 +599,7 @@ def parse_args(argv):
     return args
 
 
-COMPARED = ("prompt_tok_s", "generate_tok_s", "draft_accept_rate")
+COMPARED = ("prompt_tok_s", "generate_tok_s", "server_generate_tok_s", "draft_accept_rate", "reuse_share", "turn2_prompt_s")
 
 
 def compare(path_a, path_b, out):
@@ -497,11 +611,11 @@ def compare(path_a, path_b, out):
     a, b = results
     for name, r, path in (("A", a, path_a), ("B", b, path_b)):
         out(f"{name}: {path}: model {r.get('model')}, {r.get('runs')} runs, started {r.get('started')}, tag {r.get('tag')}")
-    settings = ("seed", "temperature", "top_p", "top_k", "thinking")
+    settings = ("seed", "temperature", "top_p", "top_k", "samplers", "thinking")
     if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
-        out("note: the two results were made with different --seed, --temperature, --top-p, --top-k or --thinking")
+        out("note: the two results were made with different --seed, --temperature, --top-p, --top-k, --samplers or --thinking")
     out("")
-    out(f"{'workload':9} {'rate':18} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
+    out(f"{'workload':9} {'rate':21} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
 
     def cell(s):
         if not s or s.get("median") is None:
@@ -513,14 +627,14 @@ def compare(path_a, path_b, out):
         sa, sb = a["workloads"][w]["summary"], b["workloads"][w]["summary"]
         for key in COMPARED:
             x, y = sa.get(key), sb.get(key)
-            if not x and not y:
+            if not (x or {}).get("median") and not (y or {}).get("median"):
                 continue
             ratio, ranges = "-", ""
             if x and y and x.get("median") and y.get("median") is not None:
                 ratio = f"{y['median'] / x['median']:.2f}"
                 # Overlapping ranges: the difference is within the run-to-run spread.
                 ranges = "overlap" if x["min"] <= y["max"] and y["min"] <= x["max"] else "apart"
-            out(f"{w:9} {key:18} {cell(x):>24} {cell(y):>24} {ratio:>6}  {ranges}")
+            out(f"{w:9} {key:21} {cell(x):>24} {cell(y):>24} {ratio:>6}  {ranges}")
     only = sorted(set(a.get("workloads", {})) ^ set(b.get("workloads", {})))
     if only:
         out(f"\nin one result only: {', '.join(only)}")
@@ -567,11 +681,19 @@ def main(argv=None):
         for name in chosen:
             runs = []
             for run in range(args.runs):
-                r = measure(endpoint, all_workloads[name], run, args, log)
-                log(
-                    f"{name:6} run {run}: prompt {r['prompt_tokens']} tok at {r['prompt_tok_s']} tok/s, "
-                    f"reply {r['completion_tokens']} tok at {r['generate_tok_s']} tok/s ({r['finish_reason']})"
-                )
+                w = all_workloads[name]
+                if w.get("turns"):
+                    r = measure_turns(endpoint, w, run, args, log)
+                    log(
+                        f"{name:6} run {run}: turn 2 read {r['turn2_cached_tokens']} of {r['reusable_tokens']} reusable "
+                        f"tokens from the cache (share {r['reuse_share']}), prompt time {r['turn2_prompt_s']} s"
+                    )
+                else:
+                    r = measure(endpoint, w, run, args, log)
+                    log(
+                        f"{name:6} run {run}: prompt {r['prompt_tokens']} tok at {r['prompt_tok_s']} tok/s, "
+                        f"reply {r['completion_tokens']} tok at {r['generate_tok_s']} tok/s ({r['finish_reason']})"
+                    )
                 runs.append(r)
             results[name] = {"runs": runs, "summary": summary(runs)}
     except (OSError, ServerError, ValueError) as e:
@@ -587,7 +709,9 @@ def main(argv=None):
         "temperature": args.temperature,
         "top_p": args.top_p,
         "top_k": args.top_k,
+        "samplers": args.samplers,
         "thinking": args.thinking,
+        "drop_reasoning": args.drop_reasoning,
         "tag": args.tag,
         "runs": args.runs,
         "long_records": args.long_records,

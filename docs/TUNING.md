@@ -14,7 +14,9 @@ The repository makes two binaries (see [BUILD.md](BUILD.md)):
   It ignores all other `OPENMX_*` variables.
 - The **bench build** (`src/bench.zig`). It reads all variables on this page.
   It starts with the `exact` profile, so the variables alone decide how it runs.
-  With `--profile fast`, the values of the `fast` profile replace the variables that the profile sets.
+  With `--profile fast`, it starts from the values of the `fast` profile. A variable that is set replaces the
+  profile's value, so you can measure the profile with one setting changed. `OPENMX_ROWS` replaces the whole
+  list of row counts. `OPENMX_COPY` can only turn copied drafts on, so it has no effect with `--profile fast`.
 
 The kernel tests (`tests/quants.zig`) read the variables of the bench build too.
 
@@ -72,12 +74,13 @@ The product build does not read these variables.
 |---|---|---|---|
 | `OPENMX_MAX_ROWS` | 0 | The most rows of a decode forward. 0: the number of slots. | exact |
 | `OPENMX_COPY_MAX` | 0 | With no set rows (the `exact` profile), the most rows of a decode forward whose drafts are copied from the text. The head's drafts keep `--draft-rows`. 0: `--draft-rows`. Not measured on a model yet. | exact |
-| `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. Not measured on a model yet. | exact |
+| `OPENMX_ROWS_ADAPT` | unset | When set, the rows that `OPENMX_ROWS` or the `fast` profile set are the most a decode forward takes. The engine fills only as many rows with the head's drafts as the measured draft rates and forward times pay for, and tries one row more every 16th step. Measured once on an M5 Pro with the bench build, `--profile fast` and `bench/bench.py` at temperature 0: prose was faster with it, copy was not slower. The `fast` profile does not set it yet. | exact |
 | `OPENMX_POLICY` | `fixed` | How a decode step chooses its number of drafts: `fixed` or `stepwise`. The product build always uses `fixed`. | exact |
 | `OPENMX_SPEC` | on | `0` turns off speculative sampling above temperature 0. Greedy drafts then stand only when the row's own draw gives them. | exact |
 | `OPENMX_WIDE_TM` | 64 | The rows of one tile of the output head in a wide readout, 8 to 64 in steps of 8. | exact |
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
 | `OPENMX_QOS` | unset | `ui`: the thread that runs forwards asks for the user-interactive QoS class. | no output effect |
+| `OPENMX_EARLY` | 32 | The steps of a forward that go to the GPU in a command buffer of their own, first, so the GPU runs them while the CPU encodes the rest. `0`: the whole forward in one command buffer. Drafts of the MTP head always use one. The default was chosen on an M5 Ultra. | no output effect |
 
 ### Model changes
 

@@ -45,10 +45,12 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 1. Part 2 of the weights. If `...-00002-of-00002.gguf` is not beside part 1, the engine searches for a shared
    n-gram table. It looks in the directory of part 1, then one directory up. In each directory it tries
    `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`, `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the same two names without
-   `ngram/`, and then any `.gguf` file under `ngram/` whose name contains `ngram`.
+   `ngram/`, and then the `.gguf` file under `ngram/` whose name contains `ngram`. If several files match this
+   last rule, the engine does not choose. It lists them and stops.
 2. To name the table yourself, use `--ple <path to the table>`.
-3. The vision tower. The engine uses the first `mmproj*.gguf` file in the directory of the weights, or one
-   directory up. To name it yourself, use `--mmproj <path>`.
+3. The vision tower. The engine uses the `mmproj*.gguf` file in the directory of the weights, or else one
+   directory up. If one directory holds more than one `mmproj*.gguf` file, the engine lists them and stops.
+   To name the tower yourself, use `--mmproj <path>`.
 
 Start the engine with the path of part 1:
 
@@ -117,7 +119,7 @@ same command again (`--continue-at -`).
 5. Start the engine with the path of part 1:
 
    ```sh
-   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --no-agent --port 8080
+   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
    ```
 
 The folder name `~/models/qwen4-gsq-rco` is an example. Any folder works, if the three files keep this layout.

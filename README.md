@@ -126,6 +126,7 @@ value wins when both are set.
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
+| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 
 The server makes one reply at a time. Other requests wait.
@@ -164,7 +165,8 @@ engine's extra timing pass (`OPENMX_TIMING`) was on. We will measure again on th
 first release.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
-speed for four public workloads: prose, code, a tool call that copies a file, and a long context. The table
+speed for five public workloads: prose, code, a tool call that copies a file, a long context, and a turn that
+thinks, explains and calls a tool. The table
 above was not made with this tool: it came from earlier runs with other prompts. Thus a result of
 `bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
 run `bench/bench.py` on each with the same options.

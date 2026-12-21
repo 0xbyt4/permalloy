@@ -28,7 +28,8 @@ const usage =
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
-    \\                       1: no drafting, as --no-mtp --no-copy
+    \\                       1: no drafting, as --no-mtp --no-copy; the fast profile sets its own rows, so there only 1
+    \\                       has an effect
     \\         --profile: fast unless given: the fastest settings measured; four of them change the output distribution
     \\                    a little (the output head requantized to q4_1 at load, half activations on dense tiles on M5,
     \\                    lenient draft acceptance, wide copy rounds); exact: none of the fast settings, the model's own
@@ -207,20 +208,19 @@ const Gate = struct {
     }
 };
 
-/// The first `mmproj*.gguf` in the model's directory or, as a repo ships it beside its quant folders, the one above.
+/// The `mmproj*.gguf` in the model's directory or, as a repo ships it beside its quant folders, the one above.
+/// Several in the same directory: error.SeveralFiles, and the user names one with --mmproj.
 fn findTower(gpa: std.mem.Allocator, path: []const u8) !?[]const u8 {
     var dir = std.fs.path.dirname(path) orelse ".";
     for (0..2) |_| {
-        if (std.c.opendir(try gpa.dupeSentinel(u8, dir, 0))) |d| {
-            defer _ = std.c.closedir(d);
-            while (std.c.readdir(d)) |entry| {
-                const name = std.mem.sliceTo(&entry.name, 0);
-                if (std.mem.startsWith(u8, name, "mmproj") and std.mem.endsWith(u8, name, ".gguf")) return try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name });
-            }
-        }
+        if (try os.onlyFile(gpa, dir, isTower, "--mmproj")) |found| return found;
         dir = std.fs.path.dirname(dir) orelse return null;
     }
     return null;
+}
+
+fn isTower(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "mmproj") and std.mem.endsWith(u8, name, ".gguf");
 }
 
 /// The rows the tower of the mmproj at `path` makes of the image file `image`, for a trunk `width` wide, into

@@ -7,17 +7,24 @@ const fast = @import("model.zig").fast;
 const speed_lenient = @import("model.zig").speed_profile.lenient;
 const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
-var lenient_set: ?f32 = null;
-var repeat_run_set: ?usize = null;
+/// The bench build's OPENMX_LENIENT and OPENMX_LENIENT_REPEAT, read once: null where the knob is not set.
+var lenient_knob: ?f32 = null;
+var repeat_run_knob: ?usize = null;
+var knobs_read = false;
+
+fn readKnobs() void {
+    if (knobs_read) return;
+    knobs_read = true;
+    if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
+    if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+}
 
 /// OPENMX_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
 /// held to all of q whatever `lenient` says; 0: none is. The `fast` profile's is `model.speed_profile.repeat_run`.
+/// A knob that is set wins over the profile, as in `model.Tuning`.
 fn repeatRun() usize {
-    if (fast()) return speed_repeat_run;
-    if (repeat_run_set) |v| return v;
-    const v: usize = if (knob("OPENMX_LENIENT_REPEAT")) |t| std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0 else 0;
-    repeat_run_set = v;
-    return v;
+    readKnobs();
+    return repeat_run_knob orelse if (fast()) speed_repeat_run else 0;
 }
 
 /// The share of q a draft is held to in `speculateAt`: `lenient`, but 1 (exact) for a draft that goes on with a
@@ -33,11 +40,8 @@ pub fn share(run: usize) f32 {
 /// OPENMX_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the `fast` profile's
 /// is `model.speed_profile.lenient`.
 fn lenient() f32 {
-    if (fast()) return speed_lenient;
-    if (lenient_set) |v| return v;
-    const v: f32 = if (knob("OPENMX_LENIENT")) |t| std.fmt.parseFloat(f32, std.mem.span(t)) catch 1 else 1;
-    lenient_set = v;
-    return v;
+    readKnobs();
+    return lenient_knob orelse if (fast()) speed_lenient else 1;
 }
 
 /// Candidates read back per token: the widest top-k there is.
@@ -577,16 +581,18 @@ test "a draft held to all of q comes as often as the row gives it, and held to h
 }
 
 test "the share of q: lenient for a draft that repeats nothing or little, all of q from the repeat run set" {
-    const before = .{ lenient_set, repeat_run_set };
+    const before = .{ lenient_knob, repeat_run_knob, knobs_read };
     defer {
-        lenient_set = before[0];
-        repeat_run_set = before[1];
+        lenient_knob = before[0];
+        repeat_run_knob = before[1];
+        knobs_read = before[2];
     }
-    lenient_set = 0.5;
-    repeat_run_set = 0;
+    knobs_read = true;
+    lenient_knob = 0.5;
+    repeat_run_knob = 0;
     try std.testing.expectEqual(@as(f32, 0.5), share(0));
     try std.testing.expectEqual(@as(f32, 0.5), share(32));
-    repeat_run_set = 4;
+    repeat_run_knob = 4;
     try std.testing.expectEqual(@as(f32, 0.5), share(0));
     try std.testing.expectEqual(@as(f32, 0.5), share(3));
     try std.testing.expectEqual(@as(f32, 1), share(4));
@@ -595,14 +601,42 @@ test "the share of q: lenient for a draft that repeats nothing or little, all of
 
 test "the fast profile holds a draft to half of q, and to all of q once it goes on with a repeat of 16 tokens" {
     const model = @import("model.zig");
-    const before = model.profile;
-    defer model.profile = before;
+    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read };
+    defer {
+        model.profile = before[0];
+        lenient_knob = before[1];
+        repeat_run_knob = before[2];
+        knobs_read = before[3];
+    }
+    knobs_read = true;
+    lenient_knob = null;
+    repeat_run_knob = null;
     model.profile = .fast;
     try std.testing.expectEqual(@as(f32, 0.5), share(0));
     try std.testing.expectEqual(@as(f32, 0.5), share(15));
     try std.testing.expectEqual(@as(f32, 1), share(16));
     model.profile = .exact;
     try std.testing.expectEqual(@as(f32, 1), share(0));
+}
+
+test "a lenient knob that is set wins over the fast profile" {
+    const model = @import("model.zig");
+    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read };
+    defer {
+        model.profile = before[0];
+        lenient_knob = before[1];
+        repeat_run_knob = before[2];
+        knobs_read = before[3];
+    }
+    knobs_read = true;
+    model.profile = .fast;
+    lenient_knob = 1;
+    repeat_run_knob = null;
+    try std.testing.expectEqual(@as(f32, 1), share(0));
+    lenient_knob = null;
+    repeat_run_knob = 4;
+    try std.testing.expectEqual(@as(f32, 1), share(4));
+    try std.testing.expectEqual(@as(f32, 0.5), share(3));
 }
 
 test "the DRY rule penalises the token that goes on with a long repeat of the thought's own text, and nothing outside a thought" {
