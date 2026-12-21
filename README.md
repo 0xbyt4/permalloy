@@ -149,7 +149,9 @@ We did not measure:
 - any other model or quant
 - the `exact` profile
 
-These numbers are true only under the conditions above.
+These numbers are true only under the conditions above. The record of these runs does not say whether the
+engine's extra timing pass (`MOTE_TIMING`) was on. We will measure again on the release build before the
+first release.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
 speed for four public workloads: prose, code, a tool call that copies a file, and a long context. The table
