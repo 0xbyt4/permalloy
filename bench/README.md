@@ -25,7 +25,7 @@ Useful options (run `--help` for all of them):
 | `--url` | `http://127.0.0.1:8080` | Server base URL. A URL that ends in `/v1` also works. |
 | `--model` | first entry of `/v1/models` | Model name to send. |
 | `--runs` | 3 | Measured runs per workload. |
-| `--workloads` | `prose,code,copy,long,mixed` | Comma-separated subset. |
+| `--workloads` | `prose,code,copy,long,mixed`; `turns` runs only when you name it | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
@@ -35,6 +35,7 @@ Useful options (run `--help` for all of them):
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
+| `--drop-reasoning` | off | In the `turns` workload, send turn 1's reply back without its `reasoning_content`, as some clients do. |
 | `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
 ## Workloads
@@ -48,6 +49,7 @@ All prompts are written for this tool and are in `bench.py`.
 | `copy` | A 50-line file and a one-word rename, with a `write_file` tool | 1536 tokens | A tool call that repeats most of the prompt. Engines that draft from the prompt are fastest here. |
 | `long` | A generated ledger and one question about it | 128 tokens | Prompt read speed on a long context. The reply is short, so the tool usually reports no generation speed for it (see Method). |
 | `mixed` | A 19-line file with one bug: find it, explain it, write the fixed file with a `write_file` tool | 3072 tokens | One agent-like turn: thinking, a short explanation and a tool call that repeats most of the file. The tool asks the model to think (`enable_thinking: true`) unless `--thinking` says otherwise. |
+| `turns` | Turn 1: the `mixed` request. Turn 2: the same messages, turn 1's reply sent back, and the tool's answer | 3072 tokens, then 1 | How much of turn 1 the server's prefix cache serves in turn 2 (see below). No speed is computed. |
 
 The ledger of the `long` workload comes from a seeded random generator, so the same `--seed` and
 `--long-records` give the same text.
@@ -144,6 +146,29 @@ on the chat endpoint that this tool uses, so a result from openmx has no draft f
 
 `first_output_s` is the time to the first streamed text. openmx sends a tool call whole when it is
 complete, so for the `copy` workload this time is close to the total time.
+
+## The turns workload
+
+An agent sends the whole conversation again in every turn. A server with a prefix cache reads again only
+the tokens after the first one that differs from what it holds. After turn 1 it holds turn 1's prompt and
+reply. In turn 2 the client sends that reply back as a message, and the server renders it again with its
+chat template. If the rendering differs from the tokens that the model generated (for example in the
+whitespace around a thought, or because the client drops the thought), the cache breaks at that point.
+Then the server reads the rest of turn 1's reply again, in every turn.
+
+Each run sends turn 1 in full, then turn 2 with a reply limit of 1 token. The run reports:
+
+| Field | Meaning |
+|---|---|
+| `reusable_tokens` | Turn 1's prompt tokens plus its reply tokens: what an ideal cache serves in turn 2. |
+| `turn2_cached_tokens` | The cached tokens that the server reports for turn 2 (`usage.prompt_tokens_details.cached_tokens`). |
+| `reuse_share` | `turn2_cached_tokens / reusable_tokens`, at most 1. |
+| `turn2_reread_tokens` | `reusable_tokens - turn2_cached_tokens`: turn 1's tokens that turn 2 reads again. |
+| `turn2_prompt_s` | Turn 2's wall time: it reads the new tokens and makes 1 token. |
+
+The reply is sent back as the stream gave it: `content`, `reasoning_content` and `tool_calls`. With
+`--drop-reasoning` the thought is left out. A server does not run the last token of a reply (openmx does
+not), so that token is not in its cache: a perfect result shows a share just under 1.
 
 ## Compare two results
 
