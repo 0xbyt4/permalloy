@@ -15,8 +15,8 @@ other engines on the same prompts. It needs only Python 3 and its standard libra
 
 3. Read the progress lines on standard error. Read the full result in `result.json`.
 
-The tool sends 2 requests per run, 3 runs per workload and 1 warm-up request: 31 requests with the
-defaults. It runs one request at a time.
+The tool sends 2 requests per run of most workloads, 3 per run of `agent`, 3 runs per workload and 1 warm-up
+request: 40 requests with the defaults. It runs one request at a time.
 
 Useful options (run `--help` for all of them):
 
@@ -25,7 +25,7 @@ Useful options (run `--help` for all of them):
 | `--url` | `http://127.0.0.1:8080` | Server base URL. A URL that ends in `/v1` also works. |
 | `--model` | first entry of `/v1/models` | Model name to send. |
 | `--runs` | 3 | Measured runs per workload. |
-| `--workloads` | `prose,code,copy,long,mixed`; `turns` runs only when you name it | Comma-separated subset. |
+| `--workloads` | `prose,code,copy,long,mixed,agent`; `turns` runs only when you name it | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
@@ -33,11 +33,11 @@ Useful options (run `--help` for all of them):
 | `--samplers` | none | Comma-separated sampler chain to send as llama-server's `samplers` field, for example `top_p,top_k,temperature`. A server that supports it then applies the samplers in that order. Without it, the server's own chain applies. |
 | `--thinking` | `server` | `on` or `off` sends `chat_template_kwargs.enable_thinking`; `server` sends nothing. |
 | `--long-records` | 400 | Ledger entries in the long workload. More entries make a longer prompt. |
-| `--context-records` | 0 | Ledger entries put before the prose, code, copy and mixed tasks. The reply is then generated at a longer context. 0 adds nothing. |
+| `--context-records` | 0 | Ledger entries put before the prose, code, copy and mixed tasks. The reply is then generated at a longer context. 0 adds nothing. It also sets the length of the `agent` workload's ledger, which has 300 entries when it is 0. |
 | `--tag` | current time | Base of the per-request prompt tags (see below). |
 | `--api-key-env` | none | Name of an environment variable that holds a bearer token. |
 | `--out` | standard output | File for the JSON result. |
-| `--drop-reasoning` | off | In the `turns` workload, send turn 1's reply back without its `reasoning_content`, as some clients do. |
+| `--drop-reasoning` | off | In the `turns` and `agent` workloads, send each reply back without its `reasoning_content`, as some clients do. |
 | `--compare A.json B.json` | none | Print two results side by side and exit. Sends no request. |
 
 ## Workloads
@@ -51,6 +51,7 @@ All prompts are written for this tool and are in `bench.py`.
 | `copy` | A 50-line file and a one-word rename, with a `write_file` tool | 1536 tokens | A tool call that repeats most of the prompt. Engines that draft from the prompt are fastest here. |
 | `long` | A generated ledger and one question about it | 128 tokens | Prompt read speed on a long context. The reply is short, so the tool usually reports no generation speed for it (see Method). |
 | `mixed` | A 19-line file with one bug: find it, explain it, write the fixed file with a `write_file` tool | 3072 tokens | One agent-like turn: thinking, a short explanation and a tool call that repeats most of the file. The tool asks the model to think (`enable_thinking: true`) unless `--thinking` says otherwise. |
+| `agent` | A ledger of 300 entries, a 29-line script with one bug and five tools (`list_dir`, `read_file`, `search`, `edit_file`, `run_command`): find the cause, fix it, run the script | 3072 tokens a turn, 3 turns | The work of a coding agent at a long context: the model thinks, then calls a tool with short arguments or answers in a few sentences. Nothing asks it to repeat a file. The tool asks the model to think unless `--thinking` says otherwise. See below. |
 | `turns` | Turn 1: the `mixed` request. Turn 2: the same messages, turn 1's reply sent back, and the tool's answer | 3072 tokens, then 1 | How much of turn 1 the server's prefix cache serves in turn 2 (see below). No speed is computed. |
 
 The ledger of the `long` workload comes from a seeded random generator, so the same `--seed` and
@@ -153,8 +154,8 @@ reply length. The summary rounds every value to two decimals.
 `drafts` and `draft_accept_rate` appear only when the server reports draft counters for the reply:
 `draft_n`, `draft_n_accepted`, `draft_repeat_n` or `draft_repeat_n_accepted`, in `usage` or in a
 llama-server-style `timings` object of the stream. `draft_accept_rate` is `draft_n_accepted / draft_n`, and the
-summary then has its median and range too. openmx reports these counters on `POST /completion` only, not
-on the chat endpoint that this tool uses, so a result from openmx has no draft fields.
+summary then has its median and range too. openmx reports these counters in `usage` and `timings` when a
+reply verified a draft.
 
 `first_output_s` is the time to the first streamed text. openmx sends a tool call whole when it is
 complete, so for the `copy` workload this time is close to the total time.
@@ -182,6 +183,50 @@ The reply is sent back as the stream gave it: `content`, `reasoning_content` and
 `--drop-reasoning` the thought is left out. A server does not run the last token of a reply (openmx does
 not), so that token is not in its cache: a perfect result shows a share just under 1.
 
+## The agent workload
+
+The `agent` workload measures what an agent client asks of a server: a long prompt with tool definitions,
+a thought before each answer, and short tool calls. It is the workload to use for speed decisions about
+agent use. The other workloads each show one part of it.
+
+Each run sends 3 turns, and the server generates each of them in full:
+
+1. Turn 1 sends the ledger, the task and the tools. Its prompt has a new tag, so the server reads it in full.
+2. Each later turn sends the conversation so far, the last reply as the stream gave it (thought, content and
+   tool calls) and the answer of each tool call. A reply without a tool call gets a short follow-up question
+   from the user instead.
+
+The tools act on a small project that the tool keeps in memory: the ledger, as `data/ledger.txt`, and the
+script `tools/report.py`. Their answers are computed, not fixed: `run_command` prints what the script prints
+for the ledger, and after a correct `edit_file` it prints the fixed totals. Thus the same calls get the same
+answers, but different replies lead to different turns. Compare runs only when their token counts are close.
+
+Each turn reports:
+
+| Field | Meaning |
+|---|---|
+| `prompt_tokens`, `cached_tokens` | From the turn's `usage`. |
+| `reread_tokens` | `prompt_tokens - cached_tokens`: the tokens the server read for the turn. In a later turn, an ideal cache reads only the tools' answers and the template's tokens around them. |
+| `thought_tokens` | The thought's streamed text, tokenized again by the server's `POST /tokenize`. `null` when the server has no such endpoint. |
+| `text_tokens` | `completion_tokens - thought_tokens`: the end of the thought, the content and the tool calls. |
+| `thinking_tok_s` | Thought tokens after the first, over the time from the thought's first streamed piece to its last. |
+| `text_tok_s` | Text tokens over the time from the thought's last piece to the reply's last piece. |
+| `generate_tok_s` | Reply tokens after the first, over the time from the first piece to the last. |
+| `server_prompt_tok_s`, `server_generate_tok_s` | The server's own clock, as in the other workloads. |
+| `tools` | The names of the tools that the reply called. |
+
+A run reports the same rates over its 3 turns (the tokens of all timed spans over their time),
+`first_prompt_tok_s` (turn 1's `server_prompt_tok_s`), `reread_tokens_per_turn` (the mean of turns 2 and 3)
+and the token totals. The summary has the median and range of each.
+
+Limits:
+
+- The split between thought and text is an estimate. Tokenizing the thought's text again can give a few
+  tokens more or less than the model generated.
+- openmx sends a tool call whole when it is complete. Thus `text_tok_s` counts the time from the end of the
+  thought to the end of the call, not the time of each token.
+- The draft counters cover the whole reply, thought and text together.
+
 ## Compare two results
 
 ```sh
@@ -189,8 +234,8 @@ python3 -I bench/bench.py --compare before.json after.json
 ```
 
 For each workload in both files, the command prints the median and the range (minimum to maximum) of
-`prompt_tok_s`, `generate_tok_s` and, when present, `server_generate_tok_s`, `draft_accept_rate`, `reuse_share`
-and `turn2_prompt_s`, then B / A of the medians. The last
+`prompt_tok_s`, `generate_tok_s` and, when present, `thinking_tok_s`, `text_tok_s`, `server_generate_tok_s`,
+`draft_accept_rate`, `reuse_share`, `turn2_prompt_s` and `reread_tokens_per_turn`, then B / A of the medians. The last
 column says `overlap` when the two ranges overlap: the difference is then within the run-to-run spread, and
 more runs are needed before you call it a gain or a loss. `apart` means the ranges do not overlap. The command
 prints a note when the two results used a different `--seed`, `--temperature`, `--top-p`, `--top-k`,
