@@ -151,7 +151,10 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     });
     md.copy_drafts = opts.copy_drafts;
     md.draft_rows = opts.draft_rows;
+    var phase = os.nowNs();
     try md.warm();
+    if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: build the forwards {d:.0} ms ({d} kernels compiled, {d:.0} ms compiling)\n", .{ os.msSince(phase), md.ker.compiled, @as(f64, @floatFromInt(md.ker.compile_ns)) / std.time.ns_per_ms });
+    phase = os.nowNs();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
     var server = api.Server{
@@ -164,8 +167,10 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .top_p = @floatCast(f.getFloat("general.sampling.top_p") orelse 1.0),
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
     };
+    model.Model.loadPhase("tokenizer", &phase);
     server.cache.count = opts.slots;
     try server.cache.warm(opts.slots);
+    model.Model.loadPhase("first forwards of the conversations", &phase);
     if (tower_file) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
@@ -176,6 +181,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
             std.debug.print("{s}: not this model's vision tower ({s})\n", .{ file, @errorName(e) });
         }
     }
+    model.Model.loadPhase("vision tower", &phase);
     if (model.fast()) {
         std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
             model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,

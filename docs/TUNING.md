@@ -35,7 +35,7 @@ The `fast` column gives the value that `--profile fast` sets (`model.speed_profi
 |---|---|---|---|---|
 | `OPENMX_NO_WARM` | unset | When set, the engine does not read the n-gram table into the file cache after the load. Same as `--no-warm`. | no output effect | - |
 | `OPENMX_NO_COPY` | unset | When set, the engine makes no drafts copied from the text. Same as `--no-copy`. | exact | - |
-| `OPENMX_TIMING` | unset | When set, the engine prints where the time of each request goes, by kind of forward and per reply token. It also runs an extra reference pass of the output projection, so it adds work. | no output effect | - |
+| `OPENMX_TIMING` | unset | When set, the engine prints where the time of each request goes, by kind of forward and per reply token, and the wall time of each phase of the load (`timing load:` lines; the line of the forwards' build also gives the kernels compiled and the time spent compiling them, summed over threads). It also runs an extra reference pass of the output projection, so it adds work. | no output effect | - |
 | `OPENMX_PROFILE` | unset | When set, the engine prints the GPU time of each kernel. It runs every dispatch as its own command buffer, so it makes the engine slower. | no output effect | - |
 
 ## Profile settings

@@ -1033,6 +1033,7 @@ pub const Model = struct {
     /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
     pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
         const md = try gpa.create(Model);
+        var phase = os.nowNs();
         var file = try gguf.File.openWithPle(gpa, path, ple);
         const arch = file.getString("general.architecture") orelse "";
         if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
@@ -1123,12 +1124,17 @@ pub const Model = struct {
         if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
         md.tile_lo = knob("OPENMX_TILE_LO") != null;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
+        loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
+        loadPhase("map and touch the weights", &phase);
         if (tuning.repack) |spec| try md.repackWeights(spec);
+        loadPhase("repack", &phase);
         try md.loadParams();
+        loadPhase("params", &phase);
         if (ctx == null) md.fitCtx(fit);
         md.fitChunkRows(fit);
         try md.allocScratch();
+        loadPhase("scratch", &phase);
         if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
@@ -2046,6 +2052,13 @@ pub const Model = struct {
     }
 
     /// Builds the forwards now rather than in the first request.
+    /// OPENMX_TIMING: one line a phase of the load, its wall time since `at` (then moved to now).
+    pub fn loadPhase(comptime what: []const u8, at: *u64) void {
+        if (os.setting("OPENMX_TIMING") == null) return;
+        std.debug.print("timing load: " ++ what ++ " {d:.0} ms\n", .{os.msSince(at.*)});
+        at.* = os.nowNs();
+    }
+
     pub fn warm(md: *Model) !void {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
