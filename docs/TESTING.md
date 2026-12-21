@@ -11,13 +11,14 @@ Build commands and the Zig version are in [BUILD.md](BUILD.md).
 ## Tests without a model
 
 ```sh
-./build.sh test      # unit tests on the CPU
+./build.sh test      # unit tests: no kernel runs
 ./build.sh kernels   # kernel tests on the GPU
 ```
 
 ### `./build.sh test`
 
-Unit tests in the source files. No model, no GPU.
+Unit tests in the source files. No model. No kernel runs on the GPU, but some tests in `state.zig` open
+the Metal device to make small buffers (see below).
 
 A Zig test binary runs the tests of every file that its root file uses.
 The script builds three test binaries:
@@ -28,7 +29,9 @@ The script builds three test binaries:
 | `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 
-The tests in `state.zig` run the real slot loop over a fake model, so they need no GPU.
+The tests in `state.zig` run the real slot loop over a fake model, so they run no kernel. The tests of
+`forget` (`forgetModel` in `state.zig`) open the Metal device and make small buffers for the recurrent state.
+So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
 
 ### `./build.sh kernels`
 

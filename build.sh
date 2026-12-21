@@ -3,7 +3,7 @@
 #
 #   ./build.sh            product build (--profile exact|fast, fast by default) -> out/openmx
 #   ./build.sh bench      bench build (reads the OPENMX_* knobs)   -> out/openmx-bench
-#   ./build.sh test       unit tests (no model, no GPU)
+#   ./build.sh test       unit tests (no model; no kernel runs, but some tests open the Metal device)
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
 #   ./build.sh clean      remove out/ and .zig-cache/
 #

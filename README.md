@@ -128,6 +128,10 @@ Settings in the environment are named `OPENMX_*`.
 | `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 
+If you give no model path, or give a pack name in its place, the engine looks for the model in known
+folders and, after it asks you on the terminal, can download one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
+tells which folders and which files.
+
 The server makes one reply at a time. Other requests wait.
 
 [docs/SANDBOX.md](docs/SANDBOX.md) shows how to run the server under a macOS sandbox profile.
