@@ -973,6 +973,116 @@ test "hc adds a block's output into every stream by its injection weight and RMS
     }
 }
 
+test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 1-5 tokens, the state's slots, 1-4 lanes a value dim" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(47);
+    const rng = prng.random();
+    // The model's key dim; fewer heads. Value head t pairs with key head t % NK.
+    const nk = 2;
+    const nv = 4;
+    const dk = 128;
+    const xs = (2 * nk + 2 * nv) * dk + 64;
+    const slots = 3;
+    const slot = nv * dk * dk;
+    const most = 5;
+    const qkvz = try g.dev.buffer(most * xs * 4);
+    defer qkvz.deinit();
+    for (qkvz.as(f32)[0 .. most * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
+    const ba = try g.dev.buffer(most * 2 * nv * 4);
+    defer ba.deinit();
+    for (ba.as(f32)[0 .. most * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
+    const a = try g.dev.buffer(nv * 4);
+    defer a.deinit();
+    for (a.as(f32)[0..nv]) |*v| v.* = -(rng.float(f32) * 0.9 + 0.1);
+    const dt = try g.dev.buffer(nv * 4);
+    defer dt.deinit();
+    for (dt.as(f32)[0..nv]) |*v| v.* = rng.float(f32) - 0.5;
+    const w = try g.dev.buffer(dk * 4);
+    defer w.deinit();
+    for (w.as(f32)[0..dk]) |*v| v.* = rng.float(f32) + 0.5;
+    const state = try g.dev.buffer(slots * slot * 4);
+    defer state.deinit();
+    const s0 = try gpa.alloc(f32, slots * slot);
+    defer gpa.free(s0);
+    for (s0) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const out = try g.dev.buffer(most * nv * dk * 4);
+    defer out.deinit();
+    // The CPU's state of one value head: [value dim][key dim], as the kernel's columns.
+    const st = try gpa.alloc(f64, dk * dk);
+    defer gpa.free(st);
+    const o = try gpa.alloc(f64, dk);
+    defer gpa.free(o);
+    for ([_]usize{ 1, 2, 4 }) |lanes| for ([_]u32{ 1, 3, 5 }) |n| {
+        const cur: u32 = 1;
+        const ctl = try control(g, 0, n);
+        defer ctl.deinit();
+        ctl.as(openmx.model.Ctl)[0].cur = cur;
+        @memcpy(state.as(f32)[0 .. slots * slot], s0);
+        @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
+        const macros = [_]kernels.Macro{
+            .{ .name = "NK", .value = nk },       .{ .name = "NV", .value = nv },     .{ .name = "DK", .value = dk },
+            .{ .name = "XS", .value = xs },       .{ .name = "LANES", .value = @intCast(lanes) },
+            .{ .name = "SLOTS", .value = slots }, .{ .name = "SLOT", .value = slot },
+        };
+        const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &macros), .groups = .{ nv, 1, 1 }, .group = .{ dk * lanes, 1, 1 } };
+        try g.run(l, &.{ qkvz, ba, a, dt, w, state, out, ctl }, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+        for (0..nv) |t| {
+            for (st, 0..) |*v, i| v.* = s0[cur * slot + t * dk * dk + i];
+            for (0..n) |m| {
+                const row = qkvz.as(f32)[m * xs ..][0..xs];
+                const q = row[(t % nk) * dk ..][0..dk];
+                const k = row[(nk + t % nk) * dk ..][0..dk];
+                var qq: f64 = 0;
+                var kk: f64 = 0;
+                for (q, k) |qi, ki| {
+                    qq += @as(f64, qi) * qi;
+                    kk += @as(f64, ki) * ki;
+                }
+                const qs = 1 / @sqrt(qq + 1e-6) / @sqrt(@as(f64, dk));
+                const ks = 1 / @sqrt(kk + 1e-6);
+                const bav = ba.as(f32)[m * 2 * nv ..][0 .. 2 * nv];
+                const beta = 1 / (1 + @exp(-@as(f64, bav[t])));
+                const rate = @as(f64, bav[nv + t]) + dt.as(f32)[t];
+                const decay = @exp(@as(f64, a.as(f32)[t]) * (if (rate > 20) rate else @log(1 + @exp(rate))));
+                var oo: f64 = 0;
+                for (0..dk) |j| {
+                    const col = st[j * dk ..][0..dk];
+                    var mem: f64 = 0;
+                    for (col, k) |sv, ki| mem += sv * ki;
+                    const delta = (@as(f64, row[(2 * nk + t) * dk + j]) - decay * ks * mem) * beta;
+                    var oj: f64 = 0;
+                    for (col, k, q) |*sv, ki, qi| {
+                        sv.* = sv.* * decay + ki * ks * delta;
+                        oj += sv.* * qi;
+                    }
+                    o[j] = oj * qs;
+                    oo += o[j] * o[j];
+                }
+                const scale = 1 / @sqrt(oo / dk + 1e-6);
+                for (0..dk) |j| {
+                    const z: f64 = row[(2 * nk + nv + t) * dk + j];
+                    const want = w.as(f32)[j] * o[j] * scale / (1 + @exp(-z));
+                    const got: f64 = out.as(f32)[(m * nv + t) * dk + j];
+                    if (!(@abs(got - want) <= 1e-4 * (1 + @abs(want)))) {
+                        std.debug.print("gdn_step lanes={d} n={d}: token {d} head {d} dim {d}: gpu {d} cpu {d}\n", .{ lanes, n, m, t, j, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+                // The state after token m sits in slot min(m, SLOTS - 1), where a later token does not overwrite it.
+                if (!(m < slots - 1 or m + 1 == n)) continue;
+                const at = @as(usize, @min(m, slots - 1)) * slot + t * dk * dk;
+                for (st, state.as(f32)[at..][0 .. dk * dk], 0..) |want, got, i| if (!(@abs(got - want) <= 1e-5 * (1 + @abs(want)))) {
+                    std.debug.print("gdn_step lanes={d} n={d}: token {d} head {d} state {d}: gpu {d} cpu {d}\n", .{ lanes, n, m, t, i, got, want });
+                    return error.TestUnexpectedResult;
+                };
+            }
+        }
+    };
+}
+
 /// `dense_tile` over `m` rows of `x` (halfs, `tm` rows of room, `k` a row) into `o` (`n` a row); its matrix units
 /// need a device with them.
 fn denseTile(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, w: metal.Buffer, x: metal.Buffer, x_off: usize, o: metal.Buffer) !void {
