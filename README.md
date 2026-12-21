@@ -99,7 +99,7 @@ this:
 
 1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
    head agrees with the top-1 token of the file's head 0.976 of the time.
-2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
+2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
 4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), in forwards of 3 rows or more,
@@ -110,7 +110,8 @@ this:
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`.
+Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) ignores almost all of
+them; only the bench build reads them.
 
 ## Options
 
