@@ -1,12 +1,25 @@
-Mote
-Copyright (c) 2026 David Dalcu
+openmx
+Copyright (c) 2026 The openmx contributors
 
-Mote as a whole is distributed under the MIT License (see LICENSE). It
+openmx is a modified version of Mote. It starts from Mote at commit e1a6e36
+and adds its own changes on top.
+
+openmx as a whole is distributed under the MIT License (see LICENSE). It
 incorporates third-party work that remains under its own license, listed below.
 Those licenses continue to apply to those portions. A copy of the Apache
 License, Version 2.0 ships with this distribution as LICENSE-APACHE-2.0.
 
 The source comments at each site name their upstream too.
+
+--------------------------------------------------------------------------------
+Mote
+https://github.com/ddalcu/mote
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+openmx is built on Mote: the engine, the Metal kernels, the server and the
+tests come from Mote, and the attributions below are carried over from Mote's
+NOTICE.
 
 --------------------------------------------------------------------------------
 mlx-serve
