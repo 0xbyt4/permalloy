@@ -108,6 +108,7 @@ pub const Tuning = struct {
     draft_seen: usize = 0,
     seen_far: usize = short_far,
     chain: f32 = 0,
+    least: f32 = 0,
     copy_rows: bool = false,
     copy_window: usize = default_copy_window,
     force_rows: [8]u8 = @splat(0),
@@ -139,6 +140,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_DRAFT_SEEN")) |v| t.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_SEEN_FAR")) |v| t.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
         if (knob("OPENMX_CHAIN")) |v| t.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (knob("OPENMX_LEAST")) |v| t.least = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
         if (knob("OPENMX_COPY") != null) t.copy_rows = true;
         if (knob("OPENMX_COPY_WINDOW")) |v| t.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch t.copy_window;
         if (knob("OPENMX_ROWS")) |v| {
@@ -1061,6 +1063,7 @@ pub const Pick = extern struct {
     temperature: f32 = 1,
     chain: f32 = 0,
     u: f32 = 0,
+    least: f32 = 0,
 
     /// The chain's top-k, null without one.
     fn cutsTo(p: Pick) ?u32 {
@@ -1074,6 +1077,7 @@ pub const Drawn = extern struct {
     n: u32,
     more: u32,
     run: f32,
+    kept: u32,
     ids: [sample_cands]u32,
     p: [sample_cands]f32,
 };
@@ -1306,6 +1310,8 @@ pub const Model = struct {
     /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
     /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
     chain: f32 = 0,
+    /// OPENMX_LEAST (bench): `Pick.least`.
+    least: f32 = 0,
     /// OPENMX_ROWS_ADAPT (bench): the set rows (OPENMX_ROWS or the profile's) are the most a decode forward takes;
     /// the slot fills only as many with the head's drafts as its measured rates and times pay for
     /// (`state.Slot.next`). Off: every such forward takes the set rows. OPENMX_ROWS_ADAPT=greedy: only while the
@@ -1445,6 +1451,7 @@ pub const Model = struct {
         md.cand_log = knob("OPENMX_CANDLOG") != null;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
+        md.least = tuning.least;
         md.copy_rows = tuning.copy_rows;
         md.copy_window = tuning.copy_window;
         md.copy_max = tuning.copy_max;
@@ -2478,18 +2485,21 @@ pub const Model = struct {
 
     /// OPENMX_TURNS (bench): the settings a reply runs under, by turns, a letter each: `s` rows staged before the
     /// forward is encoded, `a` beside it, `g` drafts drawn on the GPU too, `w` with the trunk
-    /// waited for by polling too. Replies of one load compare better than two loads.
+    /// waited for by polling too, `r` as `g` under OPENMX_CHAIN=0.8 and OPENMX_LEAST=0.4. Replies of one load compare better than two loads.
     pub fn takeTurn(md: *Model, reply: usize) void {
         const list = std.mem.span(knob("OPENMX_TURNS") orelse return);
         if (list.len == 0) return;
         const c = list[reply % list.len];
-        const level = std.mem.indexOfScalar(u8, "sagw", c) orelse return;
+        const level = std.mem.indexOfScalar(u8, "sagwr", c) orelse return;
         md.staging.wait();
         md.ahead_of = null;
         if (md.links != null) md.links_kept = md.links;
         md.links = if (level >= 2) md.links_kept else null;
         md.stage_serial = level == 0;
-        md.spin = level >= 3;
+        md.spin = level == 3;
+        const tuning = Tuning.resolve();
+        md.chain = if (level == 4) 0.8 else tuning.chain;
+        md.least = if (level == 4) 0.4 else tuning.least;
         std.debug.print("turn {c}\n", .{c});
     }
 
@@ -2630,6 +2640,7 @@ pub const Model = struct {
             try p.spin();
             out[k - 1] = &drawn[k];
             made = k;
+            if (drawn[k].kept == 0) break;
             md.stageAhead(st, drawn[k].id);
             if (drawn[k].more == 0) break;
         }

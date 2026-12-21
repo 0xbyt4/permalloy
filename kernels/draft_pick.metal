@@ -28,6 +28,7 @@ struct Pick {
     float temperature;
     float chain;   // the run ends once the product of its drafts' chances is under this
     float u;       // the draw, in [0, 1)
+    float least;   // no row for a draft if the run's product times the best candidate's chance is under this
 };
 
 struct Drawn {
@@ -35,6 +36,7 @@ struct Drawn {
     uint n;
     uint more;     // a pass follows
     float run;     // the product of the drafts' chances so far
+    uint kept;     // the draft goes into the forward
     uint ids[CANDS];
     float p[CANDS];
 };
@@ -136,7 +138,10 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
         out.n = kept;
         out.id = out.ids[won];
         out.run = run;
-        more = !o.last && run >= o.chain;
+        // By the distribution alone, not by the draft drawn from it: so the sampling stays exact.
+        const bool worth = before.run * out.p[0] >= o.least;
+        out.kept = worth;
+        more = worth && !o.last && run >= o.chain;
         out.more = more;
         chosen = place[won];
     }

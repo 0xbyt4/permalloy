@@ -1688,6 +1688,7 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
         o.specials = specials;
         o.keep = sample.max_cands;
         o.chain = 0.4;
+        o.least = if (trial % 2 == 0) 0 else 0.35;
         o.u = rng.float(f32);
         o.last = @intFromBool(trial % 7 == 6);
         drawn.as(model.Drawn)[0].run = 0.9;
@@ -1719,7 +1720,9 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
         if (@abs(sum - o.u) > 1e-5 and @abs(sum - d.p[at] - o.u) > 1e-5) try std.testing.expectEqual(d.ids[at], d.id);
         const own = std.mem.indexOfScalar(u32, d.ids[0..q.n], d.id).?;
         try std.testing.expectApproxEqAbs(0.9 * d.p[own], d.run, 1e-5);
-        const more = o.last == 0 and d.run >= o.chain;
+        const worth = 0.9 * d.p[0] >= o.least;
+        try std.testing.expectEqual(@as(u32, @intFromBool(worth)), d.kept);
+        const more = worth and o.last == 0 and d.run >= o.chain;
         try std.testing.expectEqual(@as(u32, @intFromBool(more)), d.more);
         for (grids.as(u32), plan.as(u32)) |a, b| try std.testing.expectEqual(if (more) b else 0, a);
         const p = order[own];

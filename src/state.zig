@@ -344,6 +344,11 @@ pub const Slot = struct {
                     n = i;
                     break;
                 }
+                // A draft unlikely to come gets no row. The distribution decides, before the draw: the sampling stays exact.
+                if (chain * self.proposals[i - 1].p[0] < md.least) {
+                    n = i;
+                    break;
+                }
                 ids[i] = self.sampler.?.drawFrom(&self.proposals[i - 1]);
             } else {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
@@ -362,8 +367,8 @@ pub const Slot = struct {
             }
             // No more drafts behind a run that is unlikely to come. Whether one more is made depends on the drafts
             // before it only, and every draft made is verified: the sampling stays exact.
+            chain *= self.chance[i - 1];
             if (md.chain > 0) {
-                chain *= self.chance[i - 1];
                 if (chain < md.chain and i + 1 < n) {
                     n = i + 1;
                     break;
@@ -753,6 +758,7 @@ pub const Slot = struct {
         for (picks[0 .. n - 1]) |*p| {
             p.* = like;
             p.chain = md.chain;
+            p.least = md.least;
             p.u = sp.rng.random().float(f32);
         }
         var out: [model.slots - 1]*const model.Drawn = undefined;
@@ -768,7 +774,7 @@ pub const Slot = struct {
             if (model.clock.on) model.clock.made += 1;
         }
         average(&self.draft_ms, @floatCast((model.Model.nowMs() - t0) / @as(f64, @floatFromInt(made))));
-        return made;
+        return if (out[made - 1].kept != 0) made else made - 1;
     }
 
     /// The head's drafts behind `ids[0]`, one at a time, into `ids[1..]`: the run's rows. A draft's chance under the
@@ -1281,6 +1287,7 @@ const RH = struct {
         draft_rows: usize = model.default_draft_rows,
         max_rows: usize = 0,
         chain: f32 = 0,
+        least: f32 = 0,
         rows_adapt: model.RowsAdapt = .off,
         copy_max: usize = 0,
         copy_resume: bool = false,
@@ -1465,10 +1472,10 @@ const RH = struct {
         return out;
     }
 
-    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: model.RowsAdapt = .off };
+    const Config = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32, min_p: f32 = 0, slots: usize, copy: bool, spec: bool = true, policy: model.Policy = .fixed, draft_rows: usize = model.default_draft_rows, short: usize = 4, same_head: bool = false, forced: usize = 0, rows_adapt: model.RowsAdapt = .off, chain: f32 = 0, least: f32 = 0 };
 
     fn run(cfg: Config, trials: usize, seed: u64) !struct { chi: f64, crit: f64, df: usize, stood: usize, made: usize, runs: usize, deep: [model.slots]usize, verified: usize, accepted: usize } {
-        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt };
+        var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt, .chain = cfg.chain, .least = cfg.least };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
         // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
@@ -1535,6 +1542,7 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         .{ .name = "fixed T0.9 spec=0 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .spec = false },
         .{ .name = "fixed draft_rows1 T0.9 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .draft_rows = 1 },
         // The bench build's other policies.
+        .{ .name = "rows 5 chain and least T1.0 slots6 nocopy", .temperature = 1.0, .top_k = 0, .top_p = 1, .slots = 6, .copy = false, .forced = 5, .chain = 0.12, .least = 0.2 },
         .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
         // Set rows as the most a forward takes (OPENMX_ROWS_ADAPT).
