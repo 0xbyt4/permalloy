@@ -264,7 +264,8 @@ pub const Slot = struct {
             // room. The draft is copied from the text where a copy makes more tokens a millisecond than the head's
             // draft (no pass of the head to pay for), else it is the head's. Without the head, a copy or none.
             const limit = @min(room, md.draft_rows);
-            // OPENMX_COPY_MAX (bench): the copy may fill more rows than the head's drafts do (no pass of the head).
+            // `Model.copy_max` (the exact profile's, or OPENMX_COPY_MAX): the copy may fill more rows than the head's
+            // drafts do (no pass of the head).
             const copy_limit = if (md.copy_max != 0 and limit >= 2) @min(room, md.copy_max) else limit;
             const by_head = if (!md.hp.mtp or limit < 2) Plan{ .n = 1, .rate = 1 } else self.fastest(&self.comes, self.draftMs(), limit);
             const by_copy = if (no_copy or limit < 2) Plan{ .n = 1, .rate = 0 } else self.fastest(&self.copy_comes[self.bucket], 0, @min(copy_limit, 1 + found));
