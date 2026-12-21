@@ -64,11 +64,11 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "selftest") and args.items.len == 3) return selftest(gpa, args.items[1], args.items[2]);
     if (std.mem.eql(u8, cmd, "weights") and args.items.len == 2) return weights(gpa, args.items[1]);
     if (std.mem.eql(u8, cmd, "tower") and args.items.len >= 4) {
-        return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) std.fmt.parseInt(usize, args.items[4], 10) catch return out("{s}", .{usage}) else 2048);
+        return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) std.fmt.parseInt(usize, args.items[4], 10) catch badUsage() else 2048);
     }
     const drafts = std.mem.eql(u8, cmd, "drafts");
     if ((drafts or std.mem.eql(u8, cmd, "logits")) and args.items.len >= 3) {
-        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) std.fmt.parseInt(usize, args.items[3], 10) catch return out("{s}", .{usage}) else 1, drafts);
+        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) std.fmt.parseInt(usize, args.items[3], 10) catch badUsage() else 1, drafts);
     }
 
     var path: ?[]const u8 = null;
@@ -98,24 +98,24 @@ pub fn main(init: std.process.Init) !void {
             copy_drafts = false;
         } else {
             i += 1;
-            if (i == args.items.len) return out("{s}", .{usage});
+            if (i == args.items.len) badUsage();
             if (std.mem.eql(u8, arg, "--port")) {
-                port = std.fmt.parseInt(u16, args.items[i], 10) catch return out("{s}", .{usage});
+                port = std.fmt.parseInt(u16, args.items[i], 10) catch badUsage();
             } else if (std.mem.eql(u8, arg, "--ctx")) {
-                ctx = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
+                ctx = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
             } else if (std.mem.eql(u8, arg, "--mmproj")) {
                 mmproj = args.items[i];
             } else if (std.mem.eql(u8, arg, "--ple")) {
                 ple = args.items[i];
             } else if (std.mem.eql(u8, arg, "--draft-rows")) {
-                draft_rows = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
-                if (draft_rows < 1 or draft_rows > 2) return out("{s}", .{usage});
+                draft_rows = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
+                if (draft_rows < 1 or draft_rows > 2) badUsage();
             } else if (std.mem.eql(u8, arg, "--profile")) {
-                profile = model.Profile.parse(args.items[i]) orelse return out("{s}", .{usage});
+                profile = model.Profile.parse(args.items[i]) orelse badUsage();
             } else if (std.mem.eql(u8, arg, "--slots")) {
-                slots = std.fmt.parseInt(usize, args.items[i], 10) catch return out("{s}", .{usage});
-                if (slots < 1 or slots > state.max_slots) return out("{s}", .{usage});
-            } else return out("{s}", .{usage});
+                slots = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
+                if (slots < 1 or slots > state.max_slots) badUsage();
+            } else badUsage();
         }
     }
     model.profile = profile;
@@ -125,6 +125,12 @@ pub fn main(init: std.process.Init) !void {
         copy_drafts = false;
     }
     return serve(gpa, path, port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
+}
+
+/// A command line that cannot be read: the usage on stderr, and exit status 2, so a script sees the mistake.
+fn badUsage() noreturn {
+    std.debug.print("{s}", .{usage});
+    std.process.exit(2);
 }
 
 /// The model at `named`, or the one models.zig picks, behind the API on `port`. `mmproj`: its
