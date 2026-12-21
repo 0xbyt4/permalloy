@@ -68,7 +68,10 @@ Each run of a workload sends two streamed requests with the same messages:
 3. If the generation time is shorter than the probe's wall time, the tool does not report the generation
    speed. The generation time is the difference of two requests, and the prompt time varies from run to run.
    When the reply is short, that variation is a large part of the difference. The run then has
-   `generate_tok_s: null` and a `generate_note` that says why.
+   `generate_tok_s: null` and a `generate_note` that says why. This happens at long contexts too, where the
+   prompt takes longer than the reply. If the server sends its own clock (see below), use
+   `server_generate_tok_s` then: the note says so, and the progress line shows that rate in place of the
+   client's.
 
 The server's own clock gives a second pair of rates, when the stream carries a llama-server `timings`
 object (openmx sends one in the last chunk). `server_generate_tok_s` is `predicted_n / predicted_ms` of the
