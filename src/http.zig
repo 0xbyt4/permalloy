@@ -3,7 +3,37 @@
 //! local single-model server needs nothing beyond accept / recv / send / poll.
 const std = @import("std");
 const builtin = @import("builtin");
+const os = @import("os.zig");
 const c = std.c;
+
+/// The largest body one request may declare.
+pub const max_body = 512 << 20;
+/// The body bytes that all requests being read and handled may declare together: a client past it gets a 503, so
+/// parallel large requests cannot take the memory the model needs.
+pub const body_budget = 1 << 30;
+/// The connections served at once; one past it gets a 503 at accept and is closed.
+pub const max_connections = 64;
+/// A request's head and body must arrive within this time.
+const read_deadline_ns = 60 * std.time.ns_per_s;
+/// One receive waits at most this long for bytes.
+const recv_timeout = c.timeval{ .sec = 10, .usec = 0 };
+/// A body is received in steps of at most this many bytes, so memory follows the bytes that came, not the length
+/// a client declares.
+const recv_step = 1 << 20;
+
+/// The declared body bytes of the requests in flight (`body_budget`).
+var bodies_in_flight: std.atomic.Value(usize) = .init(0);
+/// The connections in flight (`max_connections`).
+var connections: std.atomic.Value(usize) = .init(0);
+
+/// Takes `n` bytes of `body_budget`; false when they do not fit.
+fn reserveBody(n: usize) bool {
+    var now = bodies_in_flight.load(.monotonic);
+    while (true) {
+        if (n > body_budget - now) return false;
+        now = bodies_in_flight.cmpxchgWeak(now, now + n, .monotonic, .monotonic) orelse return true;
+    }
+}
 
 pub const Request = struct {
     method: []const u8,
@@ -17,9 +47,19 @@ pub const Conn = struct {
     dead: bool = false,
     /// An event stream is open: the response's status has gone out.
     streaming: bool = false,
+    /// The bytes of `body_budget` this connection's request holds, given back by `release`.
+    reserved: usize = 0,
+
+    /// Gives back the body budget the request took.
+    pub fn release(self: *Conn) void {
+        _ = bodies_in_flight.fetchSub(self.reserved, .monotonic);
+        self.reserved = 0;
+    }
 
     /// Reads one request; `gpa` owns its bytes.
+    /// error.Busy: the body does not fit `body_budget` now; error.Timeout: the request did not arrive in time.
     pub fn read(self: *Conn, gpa: std.mem.Allocator) !Request {
+        const t0 = os.nowNs();
         var buf: std.ArrayList(u8) = .empty;
         var head_end: usize = 0;
         while (true) {
@@ -28,6 +68,7 @@ pub const Conn = struct {
                 break;
             }
             if (buf.items.len > 64 << 10) return error.HeaderTooLarge;
+            if (os.nowNs() - t0 > read_deadline_ns) return error.Timeout;
             try self.recvInto(gpa, &buf, 4096);
         }
         const head = buf.items[0..head_end];
@@ -52,16 +93,26 @@ pub const Conn = struct {
             if (std.ascii.eqlIgnoreCase(name, "origin")) origin = if (origin == null) value else return error.ForbiddenOrigin;
             if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = if (content_type == null) value else return error.UnsupportedMediaType;
         }
-        if (content_length > 512 << 20) return error.BodyTooLarge;
+        if (content_length > max_body) return error.BodyTooLarge;
         // Judged now, while the header slices point into `buf`; refused once the body is in, as a socket closed with
         // bytes unread is reset and the client would lose the refusal.
         const admitted = admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
+        if (!reserveBody(content_length)) {
+            // Read and dropped, not kept: a socket closed with bytes unread is reset and the client would lose the 503.
+            if (expect_continue) return error.Busy;
+            try self.drain(buf.items.len - head_end, content_length, t0);
+            return error.Busy;
+        }
+        self.reserved += content_length;
         if (expect_continue) self.send("HTTP/1.1 100 Continue\r\n\r\n"); // curl waits a second for this before a large body
         // `method` and `target` are offsets into `buf`, which the body reads below may move.
         const method_len = method.len;
         const target_at = method.len + 1;
         const target_len = (std.mem.indexOfScalar(u8, target, '?') orelse target.len);
-        while (buf.items.len < head_end + content_length) try self.recvInto(gpa, &buf, head_end + content_length - buf.items.len);
+        while (buf.items.len < head_end + content_length) {
+            if (os.nowNs() - t0 > read_deadline_ns) return error.Timeout;
+            try self.recvInto(gpa, &buf, @min(recv_step, head_end + content_length - buf.items.len));
+        }
         try admitted;
         return .{ .method = buf.items[0..method_len], .path = buf.items[target_at..][0..target_len], .body = buf.items[head_end..][0..content_length] };
     }
@@ -72,6 +123,18 @@ pub const Conn = struct {
         var len: c.socklen_t = @sizeOf(c.sockaddr.in);
         if (c.getsockname(self.fd, @ptrCast(&addr), &len) != 0 or addr.family != c.AF.INET) return null;
         return std.mem.bigToNative(u16, addr.port);
+    }
+
+    /// Receives and drops the rest of a body of `total` bytes, `have` of them already in: no memory is kept for it.
+    fn drain(self: *Conn, have: usize, total: usize, t0: u64) !void {
+        var left = total -| have;
+        var sink: [64 << 10]u8 = undefined;
+        while (left > 0) {
+            if (os.nowNs() - t0 > read_deadline_ns) return error.Timeout;
+            const n = c.recv(self.fd, &sink, @min(left, sink.len), 0);
+            if (n <= 0) return error.ConnectionClosed;
+            left -= @intCast(n);
+        }
     }
 
     fn recvInto(self: *Conn, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), want: usize) !void {
@@ -171,6 +234,7 @@ fn reason(status: u16) []const u8 {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
@@ -178,6 +242,9 @@ fn reason(status: u16) []const u8 {
         else => "Internal Server Error",
     };
 }
+
+/// The 503 of a request past `max_connections` or `body_budget`.
+pub const busy = "{\"error\":{\"message\":\"server busy: too many requests at once\",\"type\":\"server_error\",\"code\":null}}";
 
 /// Listens on 127.0.0.1:`port` and runs `handler(ctx, conn)` on a thread per connection. Never returns.
 pub fn serve(port: u16, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Conn) void) !void {
@@ -203,7 +270,9 @@ pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Con
         fn run(cx: @TypeOf(ctx), client: c.fd_t) void {
             var conn = Conn{ .fd = client };
             handler(cx, &conn);
+            conn.release();
             _ = c.close(client);
+            _ = connections.fetchSub(1, .monotonic);
         }
     };
     while (true) {
@@ -213,8 +282,18 @@ pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Con
         // A client that stops reading without hanging up must not hold the engine: its send fails instead.
         const patience = c.timeval{ .sec = 30, .usec = 0 };
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));
+        // A client that stops sending must not hold a thread: its receive fails instead.
+        _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.RCVTIMEO, &recv_timeout, @sizeOf(c.timeval));
+        if (connections.fetchAdd(1, .monotonic) >= max_connections) {
+            var conn = Conn{ .fd = client };
+            conn.respond(503, "application/json", busy);
+            _ = c.close(client);
+            _ = connections.fetchSub(1, .monotonic);
+            continue;
+        }
         const t = std.Thread.spawn(.{}, Worker.run, .{ ctx, client }) catch {
             _ = c.close(client);
+            _ = connections.fetchSub(1, .monotonic);
             continue;
         };
         t.detach();
@@ -318,6 +397,7 @@ test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a
         const accepted = c.accept(server, null, null);
         defer _ = c.close(accepted);
         var conn = Conn{ .fd = accepted };
+        defer conn.release();
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         if (case.want) |_| {
@@ -325,4 +405,119 @@ test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a
             try std.testing.expectEqualStrings(case.body, req.body);
         } else |e| try std.testing.expectError(e, conn.read(arena.allocator()));
     }
+}
+
+/// A connected loopback pair: the server's end as a `Conn`, the client's fd, and the port (for the Host header).
+fn testPair() !struct { conn: Conn, client: c.fd_t, port: u16 } {
+    const server = try listen(0);
+    defer _ = c.close(server);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    if (c.getsockname(server, @ptrCast(&addr), &len) != 0) return error.SocketFailed;
+    const client = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (c.connect(client, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.SocketFailed;
+    const accepted = c.accept(server, null, null);
+    if (accepted < 0) return error.SocketFailed;
+    return .{ .conn = .{ .fd = accepted }, .client = client, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+/// Sends a POST of `body` (`declared` bytes in its Content-Length) to `path` from `client`, with a valid Host.
+fn testPost(client: c.fd_t, port: u16, path: []const u8, declared: usize, body: []const u8) !void {
+    var head: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&head, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ path, port, declared });
+    _ = c.send(client, text.ptr, text.len, 0);
+    _ = c.send(client, body.ptr, body.len, 0);
+}
+
+test "a request reads, and gives its body budget back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    const before = bodies_in_flight.load(.monotonic);
+    try testPost(p.client, p.port, "/v1/chat/completions?x=1", 4, "abcd");
+    const req = try p.conn.read(arena.allocator());
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/v1/chat/completions", req.path);
+    try std.testing.expectEqualStrings("abcd", req.body);
+    try std.testing.expectEqual(before + 4, bodies_in_flight.load(.monotonic));
+    p.conn.release();
+    try std.testing.expectEqual(before, bodies_in_flight.load(.monotonic));
+}
+
+test "a body past what the budget has left is read, dropped and refused as busy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Leave 3 bytes of the budget.
+    const taken = body_budget - 3 - bodies_in_flight.load(.monotonic);
+    try std.testing.expect(reserveBody(taken));
+    defer _ = bodies_in_flight.fetchSub(taken, .monotonic);
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    try testPost(p.client, p.port, "/completion", 4, "abcd");
+    try std.testing.expectError(error.Busy, p.conn.read(arena.allocator()));
+    try std.testing.expectEqual(0, p.conn.reserved);
+    try std.testing.expectEqual(body_budget - 3, bodies_in_flight.load(.monotonic));
+    // The body is gone from the socket: nothing is left to reset the connection on close.
+    var byte: u8 = 0;
+    try std.testing.expect(c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT) < 0);
+}
+
+test "a declared body past the limit is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    try testPost(p.client, p.port, "/completion", max_body + 1, "");
+    try std.testing.expectError(error.BodyTooLarge, p.conn.read(arena.allocator()));
+}
+
+test "memory follows the body bytes that came, not the declared length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    defer p.conn.release();
+    // A short receive wait stands in for the server's, so that the stalled body ends the read.
+    const wait = c.timeval{ .sec = 0, .usec = 200_000 };
+    _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &wait, @sizeOf(c.timeval));
+    try testPost(p.client, p.port, "/completion", max_body, "ab");
+    var counting = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer counting.deinit();
+    try std.testing.expectError(error.ConnectionClosed, p.conn.read(counting.allocator()));
+    try std.testing.expect(counting.queryCapacity() < 8 * recv_step);
+}
+
+test "a connection past the limit gets a 503 and the others go on" {
+    const Hold = struct {
+        open: std.atomic.Value(bool) = .init(false),
+        fn handle(h: *@This(), _: *Conn) void {
+            while (!h.open.load(.acquire)) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+        }
+    };
+    var hold: Hold = .{};
+    const fd = try listen(0);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    _ = c.getsockname(fd, @ptrCast(&addr), &len);
+    (try std.Thread.spawn(.{}, accept, .{ fd, &hold, Hold.handle })).detach();
+    var clients: [max_connections + 1]c.fd_t = undefined;
+    for (&clients) |*client| {
+        client.* = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        try std.testing.expectEqual(0, c.connect(client.*, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    }
+    defer for (clients) |client| {
+        _ = c.close(client);
+    };
+    // The held ones get nothing; the last one gets the 503 at once.
+    var reply: [512]u8 = undefined;
+    const n = c.recv(clients[max_connections], &reply, reply.len, 0);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(std.mem.startsWith(u8, reply[0..@intCast(n)], "HTTP/1.1 503 "));
+    hold.open.store(true, .release);
+    while (connections.load(.monotonic) > 0) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
 }
