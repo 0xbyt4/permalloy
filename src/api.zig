@@ -23,6 +23,8 @@ const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO re
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const collision = "two pictures of this request share an image id: send them in separate requests";
 const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
+const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
+const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
 fn refusal(e: anyerror) ?[]const u8 {
@@ -30,6 +32,8 @@ fn refusal(e: anyerror) ?[]const u8 {
         error.OutOfMemory, error.GpuCommandFailed => null,
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
+        error.UnsupportedImageFormat => bad_format,
+        error.ImageTooThin => too_thin,
         error.TooManyImages => too_many,
         error.ImageIdCollision => collision,
         else => bad_image,
@@ -211,7 +215,8 @@ pub const Server = struct {
             var body: std.ArrayList(u8) = .empty;
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
             http.jsonString(a, &body, self.model_name) catch return;
-            body.appendSlice(a, ",\"object\":\"model\",\"owned_by\":\"openmx\"}]}") catch return;
+            // `created` as llama-server gives it, the time of the request: OpenAI's model object has one.
+            body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"openmx\"}}]}}", .{os.unixTime()}) catch return;
             return conn.respond(200, "application/json", body.items);
         }
         if (nestsDeeper(req.body, max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{max_nesting}));
@@ -1176,6 +1181,8 @@ test "a picture refused for its size, or as unreadable, is a 400; the server's o
     try std.testing.expectEqualStrings(too_large, refusal(error.ImageTooLarge).?);
     try std.testing.expectEqualStrings("a picture may be at most 16384 pixels on a side and 67108864 pixels in all", too_large);
     try std.testing.expectEqualStrings(bad_image, refusal(error.UnreadableImage).?);
+    try std.testing.expectEqualStrings(bad_format, refusal(error.UnsupportedImageFormat).?);
+    try std.testing.expectEqualStrings(too_thin, refusal(error.ImageTooThin).?);
     try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
     try std.testing.expect(refusal(error.OutOfMemory) == null);
     try std.testing.expect(refusal(error.GpuCommandFailed) == null);
@@ -1617,4 +1624,236 @@ test "a body at the nesting limit is written back as JSON on a server thread's s
     const t = try std.Thread.spawn(.{}, Deep.dump, .{&ok});
     t.join();
     try std.testing.expect(ok);
+}
+
+/// A parser holding a finished reply's parts, as `Reply` reads them (no tokenizer: `Reply` never feeds it).
+/// `field` takes a JSON null for a missing member, so the tests below read nulls with `object.get`.
+fn testParsed(a: std.mem.Allocator, reasoning: []const u8, content: []const u8, calls: []const chat.Call) !chat.Parser {
+    var p: chat.Parser = .{ .gpa = a, .tok = undefined, .tools = &.{}, .stops = &.{}, .mode = .content, .think = 0, .think_end = 0, .call = 0, .call_end = 0 };
+    try p.reasoning.appendSlice(a, reasoning);
+    try p.content.appendSlice(a, content);
+    try p.calls.appendSlice(a, calls);
+    return p;
+}
+
+const test_head = "\"id\":\"chatcmpl-0000002a\",\"created\":1,\"model\":\"m\"";
+const test_calls = [_]chat.Call{ .{ .name = "read_file", .arguments = "{\"path\":\"a.txt\"}" }, .{ .name = "run", .arguments = "{\"cmd\":[\"ls\",\"-l\"]}" } };
+
+test "a stream, as docs/API.md lists it: role, thought, answer, one whole call a chunk, the finish with timings, usage, [DONE]" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var conn = http.Conn{ .fd = fds[0] };
+    var reply = Reply{ .a = a, .conn = &conn, .head = test_head, .call_id = 0x2a };
+    try reply.chunk("\"role\":\"assistant\",\"content\":\"\"", null);
+    const p = try testParsed(a, "Look first.", "Reading it.", &test_calls);
+    try reply.send(&p);
+    try reply.end(&p, "tool_calls", "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}", "\"timings\":{\"predicted_n\":10}", true);
+    _ = std.c.close(fds[0]);
+
+    var all: std.ArrayList(u8) = .empty;
+    var got: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.recv(fds[1], &got, got.len, 0);
+        if (n <= 0) break;
+        try all.appendSlice(a, got[0..@intCast(n)]);
+    }
+    var chunks: std.ArrayList(Value) = .empty;
+    var events = std.mem.splitSequence(u8, all.items, "\n\n");
+    var done = false;
+    while (events.next()) |e| {
+        if (e.len == 0) continue;
+        try std.testing.expect(std.mem.startsWith(u8, e, "data: "));
+        try std.testing.expect(!done);
+        if (std.mem.eql(u8, e, "data: [DONE]")) {
+            done = true;
+            continue;
+        }
+        try std.testing.expect(std.mem.indexOfScalar(u8, e, '\n') == null);
+        const v = try std.json.parseFromSliceLeaky(Value, a, e["data: ".len..], .{});
+        try std.testing.expectEqualStrings("chatcmpl-0000002a", string(field(v, "id")).?);
+        try std.testing.expectEqualStrings("m", string(field(v, "model")).?);
+        try std.testing.expectEqualStrings("chat.completion.chunk", string(field(v, "object")).?);
+        try std.testing.expect(field(v, "created") != null);
+        try chunks.append(a, v);
+    }
+    try std.testing.expect(done);
+    // role, thought, answer, two calls, the finish, usage.
+    try std.testing.expectEqual(@as(usize, 7), chunks.items.len);
+    const delta = struct {
+        fn of(v: Value) Value {
+            return field(field(v, "choices").?.array.items[0], "delta").?;
+        }
+        fn finish(v: Value) Value {
+            return field(v, "choices").?.array.items[0].object.get("finish_reason").?;
+        }
+    };
+    try std.testing.expectEqualStrings("assistant", string(field(delta.of(chunks.items[0]), "role")).?);
+    try std.testing.expectEqualStrings("Look first.", string(field(delta.of(chunks.items[1]), "reasoning_content")).?);
+    try std.testing.expectEqualStrings("Reading it.", string(field(delta.of(chunks.items[2]), "content")).?);
+    var ids: [2][]const u8 = undefined;
+    for (chunks.items[3..5], 0..) |v, i| {
+        const calls = field(delta.of(v), "tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqual(@as(i64, @intCast(i)), calls[0].object.get("index").?.integer);
+        try std.testing.expectEqualStrings("function", string(field(calls[0], "type")).?);
+        ids[i] = string(field(calls[0], "id")).?;
+        try std.testing.expect(std.mem.startsWith(u8, ids[i], "call_"));
+        const function = field(calls[0], "function").?;
+        try std.testing.expectEqualStrings(test_calls[i].name, string(field(function, "name")).?);
+        // The arguments are a JSON string that holds the whole object.
+        const args = string(field(function, "arguments")).?;
+        try std.testing.expectEqualStrings(test_calls[i].arguments, args);
+        _ = try std.json.parseFromSliceLeaky(Value, a, args, .{});
+    }
+    try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
+    for (chunks.items[0..5]) |v| try std.testing.expect(delta.finish(v) == .null);
+    const last = chunks.items[5];
+    try std.testing.expectEqual(@as(usize, 0), delta.of(last).object.count());
+    try std.testing.expectEqualStrings("tool_calls", delta.finish(last).string);
+    try std.testing.expect(field(last, "timings") != null);
+    try std.testing.expect(field(last, "usage") == null);
+    const usage = chunks.items[6];
+    try std.testing.expectEqual(@as(usize, 0), field(usage, "choices").?.array.items.len);
+    try std.testing.expectEqual(@as(f64, 14), number(field(field(usage, "usage").?, "total_tokens")).?);
+}
+
+test "a body without a stream, as docs/API.md shows it: null content beside calls, calls without index, usage and timings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const usage = "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}";
+    const timings = "\"timings\":{\"predicted_n\":10}";
+    {
+        var reply = Reply{ .a = a, .conn = null, .head = test_head, .call_id = 0x2a };
+        const p = try testParsed(a, "Look first.", "", &test_calls);
+        try reply.end(&p, "tool_calls", usage, timings, false);
+        const v = try std.json.parseFromSliceLeaky(Value, a, reply.buf.items, .{});
+        try std.testing.expectEqualStrings("chat.completion", string(field(v, "object")).?);
+        try std.testing.expectEqualStrings("chatcmpl-0000002a", string(field(v, "id")).?);
+        const choice = field(v, "choices").?.array.items[0];
+        try std.testing.expectEqual(@as(i64, 0), choice.object.get("index").?.integer);
+        try std.testing.expectEqualStrings("tool_calls", string(field(choice, "finish_reason")).?);
+        const message = field(choice, "message").?;
+        try std.testing.expectEqualStrings("assistant", string(field(message, "role")).?);
+        try std.testing.expect(message.object.get("content").? == .null);
+        try std.testing.expectEqualStrings("Look first.", string(field(message, "reasoning_content")).?);
+        const calls = field(message, "tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        for (calls, test_calls) |c, want| {
+            try std.testing.expect(c.object.get("index") == null);
+            try std.testing.expectEqualStrings("function", string(field(c, "type")).?);
+            try std.testing.expectEqualStrings(want.arguments, string(field(field(c, "function").?, "arguments")).?);
+        }
+        try std.testing.expect(field(v, "usage") != null);
+        try std.testing.expect(field(v, "timings") != null);
+    }
+    {
+        // Text only: content is the text, no reasoning_content and no tool_calls member.
+        var reply = Reply{ .a = a, .conn = null, .head = test_head, .call_id = 0x2b };
+        const p = try testParsed(a, "", "2, 3 and 5.", &.{});
+        try reply.end(&p, "stop", usage, timings, false);
+        const v = try std.json.parseFromSliceLeaky(Value, a, reply.buf.items, .{});
+        const message = field(field(v, "choices").?.array.items[0], "message").?;
+        try std.testing.expectEqualStrings("2, 3 and 5.", string(field(message, "content")).?);
+        try std.testing.expect(field(message, "reasoning_content") == null);
+        try std.testing.expect(field(message, "tool_calls") == null);
+    }
+}
+
+test "errors, as docs/API.md shows them: the OpenAI shape with its status, or one event once a stream has started" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |streaming| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[1]);
+        var conn = http.Conn{ .fd = fds[0] };
+        if (streaming) conn.sseStart();
+        fail(&conn, a, 400, "context_length_exceeded", "the prompt is \"long\"");
+        fail(&conn, a, 500, null, "OutOfMemory");
+        _ = std.c.close(fds[0]);
+        var all: std.ArrayList(u8) = .empty;
+        var got: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.recv(fds[1], &got, got.len, 0);
+            if (n <= 0) break;
+            try all.appendSlice(a, got[0..@intCast(n)]);
+        }
+        const text = all.items;
+        // Two bodies, each `{"error":{message,type,code}}`.
+        var bodies: [2][]const u8 = undefined;
+        if (streaming) {
+            try std.testing.expect(std.mem.startsWith(u8, text, "HTTP/1.1 200 OK\r\n"));
+            var events = std.mem.splitSequence(u8, text[std.mem.indexOf(u8, text, "\r\n\r\n").? + 4 ..], "\n\n");
+            for (&bodies) |*b| b.* = events.next().?["data: ".len..];
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, text, "HTTP/1.1 400 "));
+            try std.testing.expect(std.mem.indexOf(u8, text, "HTTP/1.1 500 ") != null);
+            var at: usize = 0;
+            for (&bodies) |*b| {
+                const start = std.mem.indexOfPos(u8, text, at, "\r\n\r\n").? + 4;
+                const end = std.mem.indexOfPos(u8, text, start, "HTTP/1.1 ") orelse text.len;
+                b.* = text[start..end];
+                at = end;
+            }
+        }
+        const wants = [_]struct { message: []const u8, type: []const u8, code: ?[]const u8 }{
+            .{ .message = "the prompt is \"long\"", .type = "invalid_request_error", .code = "context_length_exceeded" },
+            .{ .message = "OutOfMemory", .type = "server_error", .code = null },
+        };
+        for (bodies, wants) |b, want| {
+            const e = field(try std.json.parseFromSliceLeaky(Value, a, b, .{}), "error").?;
+            try std.testing.expectEqualStrings(want.message, string(field(e, "message")).?);
+            try std.testing.expectEqualStrings(want.type, string(field(e, "type")).?);
+            if (want.code) |code| try std.testing.expectEqualStrings(code, string(field(e, "code")).?) else try std.testing.expect(e.object.get("code").? == .null);
+        }
+    }
+}
+
+test "GET /v1/models and /health answer with the shapes docs/API.md shows" {
+    const c = std.c;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server: Server = undefined;
+    server.tower = null;
+    server.model_name = "Qwen \"4\"";
+    for ([_][]const u8{ "/v1/models", "/health" }) |path| {
+        var p = try http.testPair();
+        defer _ = c.close(p.client);
+        var head: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&head, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ path, p.port });
+        _ = c.send(p.client, text.ptr, text.len, 0);
+        server.handle(&p.conn);
+        p.conn.release();
+        _ = c.close(p.conn.fd);
+        var reply: [2048]u8 = undefined;
+        var got: usize = 0;
+        while (got < reply.len) {
+            const n = c.recv(p.client, reply[got..].ptr, reply.len - got, 0);
+            if (n <= 0) break;
+            got += @intCast(n);
+        }
+        const all = reply[0..got];
+        try std.testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, all, "Content-Type: application/json\r\n") != null);
+        const v = try std.json.parseFromSliceLeaky(Value, a, all[std.mem.indexOf(u8, all, "\r\n\r\n").? + 4 ..], .{});
+        if (std.mem.eql(u8, path, "/health")) {
+            try std.testing.expectEqualStrings("ok", string(field(v, "status")).?);
+            try std.testing.expect(v.object.get("images").? == .bool and !v.object.get("images").?.bool);
+            continue;
+        }
+        try std.testing.expectEqualStrings("list", string(field(v, "object")).?);
+        const m = field(v, "data").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), m.len);
+        try std.testing.expectEqualStrings("Qwen \"4\"", string(field(m[0], "id")).?);
+        try std.testing.expectEqualStrings("model", string(field(m[0], "object")).?);
+        try std.testing.expectEqualStrings("openmx", string(field(m[0], "owned_by")).?);
+        try std.testing.expect(m[0].object.get("created").? == .integer);
+    }
 }

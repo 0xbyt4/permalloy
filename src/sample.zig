@@ -7,9 +7,11 @@ const fast = @import("model.zig").fast;
 const speed_lenient = @import("model.zig").speed_profile.lenient;
 const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
-/// The bench build's OPENMX_LENIENT and OPENMX_LENIENT_REPEAT, read once: null where the knob is not set.
+/// The bench build's OPENMX_LENIENT, OPENMX_LENIENT_REPEAT and OPENMX_LENIENT_TV, read once: null where the knob is
+/// not set.
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
+var lenient_tv_knob: ?f32 = null;
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -17,6 +19,19 @@ fn readKnobs() void {
     knobs_read = true;
     if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+    if (knob("OPENMX_LENIENT_TV")) |t| {
+        // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
+        const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
+        lenient_tv_knob = if (v >= 0) v else null;
+    }
+}
+
+/// OPENMX_LENIENT_TV (bench): the most a lenient row's draw may differ from the row's own distribution, as a total
+/// variation distance; null: no bound. A lenient rule moves exactly as much mass as it adds to the chance that the
+/// draft stands (`speculateAt`), so the bound caps that added chance at this value.
+fn lenientTv() ?f32 {
+    readKnobs();
+    return lenient_tv_knob;
 }
 
 /// OPENMX_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
@@ -210,10 +225,19 @@ pub const Sampler = struct {
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
+            if (held < 1) if (lenientTv()) |most| {
+                if (self.rng.random().float(f32) < boundedStand(cands[0..n], p[0..n], q, i, held, most)) return i;
+                return self.rejected(cands[0..n], p[0..n], q, at);
+            };
             if (p[i] >= bar) return i;
             if (self.rng.random().float(f32) * bar < p[i]) return i;
         }
-        // Rejected: from what p has beyond q.
+        return self.rejected(cands[0..n], p[0..n], q, at);
+    }
+
+    /// `speculateAt` after the draft fell: a token from what p has beyond q.
+    fn rejected(self: *Sampler, cands: []const Cand, p: []const f32, q: *const Proposal, at: ?usize) usize {
+        const n = cands.len;
         var rest: [max_cands]f32 = undefined;
         var total: f32 = 0;
         for (cands[0..n], p[0..n], rest[0..n]) |c, w, *r| {
@@ -373,6 +397,28 @@ pub fn textTail(ids: []const u32, last_n: usize) struct { at: usize, n: usize } 
     var n: usize = 0;
     while (at > 0 and n < last_n) : (at -= 1) n += @intFromBool(!isImage(ids[at - 1]));
     return .{ .at = at, .n = n };
+}
+
+/// The chance that the draft at `at` stands under OPENMX_LENIENT_TV (`speculateAt`): the exact rule's min(1, p / q),
+/// moved towards the lenient rule's min(1, p / (held q)) as far as the bound `most` allows. Over a draw of the
+/// draft from q the lenient rule adds sum min(q, p / held) - sum min(p, q) to the chance that a draft stands, and
+/// its draw differs from p by exactly that much (total variation): the tokens it favours are those with p < q,
+/// which the rest after a fall never gives. Taking the same share t of the gain on every draft makes the gain, and
+/// so the distance, t times as large: t = most / gain where the gain is larger.
+fn boundedStand(cands: []const Cand, p: []const f32, q: *const Proposal, at: usize, held: f32, most: f32) f32 {
+    var exact: f32 = 0;
+    var loose: f32 = 0;
+    for (cands, p) |c, w| {
+        const qc = q.of(c.id);
+        exact += @min(w, qc);
+        loose += @min(qc, w / held);
+    }
+    const gain = loose - exact;
+    const t: f32 = if (gain > most) most / gain else 1;
+    const q_at = q.of(cands[at].id);
+    const s_exact = @min(1, p[at] / q_at);
+    const s_loose = @min(1, p[at] / (q_at * held));
+    return s_exact + t * (s_loose - s_exact);
 }
 
 /// The distribution a draft was drawn from: the tokens it could have been and their chances.
@@ -799,4 +845,54 @@ test "the head's penalties read the text tokens alone, past any picture, as p's 
     try std.testing.expectEqual(@as(usize, 0), textTail(&ids, 9).at);
     try std.testing.expectEqual(@as(usize, 3), textTail(&ids, 9).n);
     try std.testing.expectEqual(@as(usize, 6), textTail(&ids, 0).at);
+}
+
+test "OPENMX_LENIENT_TV bounds how far a lenient row's draw is from the row's own distribution" {
+    const before = .{ lenient_tv_knob, knobs_read };
+    defer {
+        lenient_tv_knob = before[0];
+        knobs_read = before[1];
+    }
+    knobs_read = true;
+    var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(5) };
+    const row = testRow(3, false);
+    var p: [max_cands]f32 = undefined;
+    const n = s.dist(&row, null, &p);
+    // A head's proposal that likes the row's weaker tokens: lenient rows then favour them.
+    var q = Proposal{ .n = 4 };
+    const q_chances = [4]f32{ 0.4, 0.3, 0.2, 0.1 };
+    for (0..4) |k| {
+        q.ids[k] = row[n - 1 - k].id;
+        q.p[k] = q_chances[k];
+    }
+    var exact: f32 = 0;
+    var loose: f32 = 0;
+    for (row[0..n], p[0..n]) |c, w| {
+        exact += @min(w, q.of(c.id));
+        loose += @min(q.of(c.id), w / 0.5);
+    }
+    const gain = loose - exact;
+    try std.testing.expect(gain > 0.1);
+    var draw = std.Random.DefaultPrng.init(9);
+    const trials = 400_000;
+    for ([_]?f32{ null, gain / 2, 0.02 }) |bound| {
+        lenient_tv_knob = bound;
+        var seen: [max_cands]f64 = @splat(0);
+        for (0..trials) |_| {
+            var u = draw.random().float(f32);
+            var d: u32 = q.ids[q.n - 1];
+            for (q.ids[0..q.n], q.p[0..q.n]) |id, w| {
+                if (u < w) {
+                    d = id;
+                    break;
+                }
+                u -= w;
+            }
+            seen[s.speculateAt(&row, null, d, &q, 0.5)] += 1;
+        }
+        var distance: f64 = 0;
+        for (seen[0..n], p[0..n]) |c, w| distance += @abs(c / trials - w);
+        distance /= 2;
+        try std.testing.expectApproxEqAbs(@as(f64, if (bound) |b| @min(b, gain) else gain), distance, 0.006);
+    }
 }
