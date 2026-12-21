@@ -29,9 +29,9 @@ const usage =
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
     \\                       1: no drafting, as --no-mtp --no-copy
-    \\         --profile: fast unless given: the fastest settings measured; three of them change the output distribution
-    \\                    a little (the output head requantized to q4_1 at load, lenient draft acceptance, wide copy
-    \\                    rounds); exact: none of the fast settings, the model's own distribution
+    \\         --profile: fast unless given: the fastest settings measured; four of them change the output distribution
+    \\                    a little (the output head requantized to q4_1 at load, half activations on dense tiles, lenient
+    \\                    draft acceptance, wide copy rounds); exact: none of the fast settings, the model's own distribution
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most

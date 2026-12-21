@@ -387,7 +387,8 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
   tokens (for example `</think>`). So the entries do not line up with `content` alone.
 - In a stream, each chunk carries the entries of the tokens since the chunk before it.
 - With the `fast` profile (the default), the output head is requantized to q4_1 at load. The log probabilities
-  then come from that head, not from the head in the model file. With `--profile exact` they come from the
+  then come from that head, not from the head in the model file. In forwards of 3 rows or more that head also
+  runs on the `dense_tile` kernel, which rounds the activations to halfs. With `--profile exact` they come from the
   head in the model file.
 
 ### Images

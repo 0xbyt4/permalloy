@@ -94,7 +94,7 @@ openmx has two profiles. Select one with `--profile`:
 | `fast` (default) | lossy | you want the measured speed |
 | `exact` | the model's own output | you need output that no speed shortcut changes |
 
-"Lossy" means that the `fast` profile changes the output distribution of the model. Three parts of it do
+"Lossy" means that the `fast` profile changes the output distribution of the model. Four parts of it do
 this:
 
 1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
@@ -102,8 +102,13 @@ this:
 2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path.
+4. In forwards of 3 rows or more, three large weights (`attn_qkv_gate`, `attn_q.` and the output head) run on
+   the `dense_tile` kernel. This kernel rounds the activations to 16-bit halfs. The kernel's own source note
+   gives a KL divergence of 0.004 from the reference for the output head's logits. We did not measure this
+   separately.
 
-All other parts of the `fast` profile are exact. All numbers in [Measurements](#measurements) use the
+The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
+verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
 Settings in the environment are named `OPENMX_*`. The upstream names (`MOTE_*`) still work; an `OPENMX_*`
 value wins when both are set.

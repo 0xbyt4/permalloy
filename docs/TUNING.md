@@ -47,8 +47,8 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx` and `out` (the output head). | lossy | `out=q4_1` |
 | `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. | lossy below 1 | 0.5 |
 | `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
-| `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel. | exact | `attn_qkv_gate,attn_q.,output.weight` |
-| `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | exact | 3 |
+| `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel, which rounds the activations to halfs. | lossy (half activations; KL 0.004 for the output head by the kernel's own note; not measured separately in this project) | `attn_qkv_gate,attn_q.,output.weight` |
+| `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | lossy with `OPENMX_TILE` (it decides which forwards use `dense_tile`) | 3 |
 | `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 5 |
 | `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
 | `OPENMX_COPY` | unset | When set, a forward with a set row count takes its drafts from the text where the text repeats. | exact | on |
@@ -58,8 +58,9 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
 | `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
 
-The project counts three parts of the `fast` profile as lossy: the output head repack, lenient acceptance and
-wide copy rounds. It counts all other parts as exact.
+Four parts of the `fast` profile are known to change the output distribution: the output head repack, half
+activations on dense tiles, lenient acceptance and wide copy rounds. The other parts change only how many drafts
+run and where they come from; the engine verifies every draft.
 
 ## Bench-only variables
 
