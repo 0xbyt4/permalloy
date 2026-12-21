@@ -2,9 +2,11 @@
 //! prompt. The per-token histories (attention keys and values, QSA keys) are append-only, so cutting them back is
 //! free; the recurrent state (GatedDeltaNet, the n-gram conv's window) is not, so a slot keeps marks of it (copies
 //! the GPU makes: tens of megabytes each): one
-//! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where the
-//! next turn of the same conversation (or a retry) picks up: the rendered history of a turn never matches the
-//! tokens it was generated as. The other sits `tail` tokens earlier, for the same context under another question.
+//! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where a retry
+//! picks up, or a next turn whose client changed the reply it sends back (dropped or edited the thought). A client
+//! that sends the reply back as it came, thought included, needs no mark there: through the chat endpoint the
+//! rendered turn matched the tokens it was generated as, and the next turn read none of the reply again. The other
+//! sits `tail` tokens earlier, for the same context under another question.
 //! A forward ends where a mark goes, but for one a chunk forward keeps a copy of as it passes: the tail's (up to a
 //! block of tokens earlier, and not within its first block), or else the one a token before the end, the chunk
 //! then taking the last token too.
