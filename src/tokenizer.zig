@@ -24,10 +24,11 @@ pub const Tokenizer = struct {
 
         var t = Tokenizer{ .tokens = try a.alloc([]const u8, toks.len) };
         try t.ranks.ensureTotalCapacity(a, @intCast(toks.len));
-        var it = toks.strings();
+        var it = toks.strings() orelse return error.MissingTokenizer;
         var id: u32 = 0;
         while (it.next()) |text| : (id += 1) {
-            if (types.int(id) == 1) { // normal: GPT-2's printable spelling of the bytes
+            const ty = types.int(id) orelse return error.BadToken;
+            if (ty == 1) { // normal: GPT-2's printable spelling of the bytes
                 const raw = try a.alloc(u8, text.len);
                 var n: usize = 0;
                 var i: usize = 0;
@@ -41,7 +42,7 @@ pub const Tokenizer = struct {
                 t.ranks.putAssumeCapacity(raw[0..n], id);
             } else {
                 t.tokens[id] = text;
-                if (types.int(id) != 3) continue; // control tokens only; unused pad slots never match
+                if (ty != 3) continue; // control tokens only; unused pad slots never match
                 if (text.len < 2 or text[0] != '<' or std.mem.indexOfScalar(u8, text, '>') != text.len - 1) return error.BadToken;
                 try t.specials.put(a, text, id);
             }
@@ -298,6 +299,34 @@ fn pieceEnd(text: []const u8, pos: usize) usize {
     if (last_newline_end != 0) return last_newline_end;
     if (count > 1 and p < text.len) return last_start;
     return p;
+}
+
+test "a vocabulary or token types of the wrong value type are refused, not read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two strings, "a" and "<b>", as a GGUF array holds them: each a u64 length, then its bytes.
+    const words = "\x01\x00\x00\x00\x00\x00\x00\x00a\x03\x00\x00\x00\x00\x00\x00\x00<b>";
+    const ints = "\x01\x00\x00\x00\x03\x00\x00\x00";
+    const Case = struct { tokens: gguf.Array, types: gguf.Array, want: anyerror!void };
+    const cases = [_]Case{
+        .{ .tokens = .{ .elem_type = .string, .len = 2, .bytes = words }, .types = .{ .elem_type = .i32, .len = 2, .bytes = ints }, .want = {} },
+        .{ .tokens = .{ .elem_type = .i32, .len = 2, .bytes = ints }, .types = .{ .elem_type = .i32, .len = 2, .bytes = ints }, .want = error.MissingTokenizer },
+        .{ .tokens = .{ .elem_type = .string, .len = 2, .bytes = words }, .types = .{ .elem_type = .string, .len = 2, .bytes = words }, .want = error.BadToken },
+        .{ .tokens = .{ .elem_type = .string, .len = 2, .bytes = words }, .types = .{ .elem_type = .f32, .len = 2, .bytes = ints }, .want = error.BadToken },
+    };
+    for (cases) |case| {
+        var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+        defer f.arena.deinit();
+        try f.kv.put(a, "tokenizer.ggml.model", .{ .string = "gpt2" });
+        try f.kv.put(a, "tokenizer.ggml.pre", .{ .string = "qwen4" });
+        try f.kv.put(a, "tokenizer.ggml.tokens", .{ .array = case.tokens });
+        try f.kv.put(a, "tokenizer.ggml.token_type", .{ .array = case.types });
+        if (case.want) |_| {
+            const t = try Tokenizer.init(a, &f);
+            try std.testing.expectEqual(@as(?u32, 1), t.specials.get("<b>"));
+        } else |e| try std.testing.expectError(e, Tokenizer.init(a, &f));
+    }
 }
 
 fn repeat(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {

@@ -30,9 +30,11 @@ pub const Profile = enum {
 /// The profile of the product build when `--profile` is not given.
 pub const default_profile: Profile = .fast;
 
-/// The run profile, set once before `Model.load` and read only after. The bench build starts `exact` so that its
-/// OPENMX_* knobs alone decide how it runs; with `--profile fast` there a knob that is set still wins (`Tuning`).
-pub var profile: Profile = if (bench) .exact else default_profile;
+/// The run profile, set once before `Model.load` and read only after: `main` sets it in both builds (the product
+/// build to `default_profile`, the bench build to `exact`, so that its OPENMX_* knobs alone decide how it runs; with
+/// `--profile fast` there a knob that is set still wins, `Tuning`). Until then, and in the unit tests of both builds,
+/// it is `exact`.
+pub var profile: Profile = .exact;
 
 /// Whether the `fast` profile runs.
 pub fn fast() bool {
@@ -57,7 +59,7 @@ pub const speed_profile = struct {
     /// Drafts from the text where it repeats, in place of the head's (`Model.copy_rows`).
     pub const copy_rows = true;
     /// How far back such a draft's source may lie, in tokens: the whole conversation (an edit quotes a file read
-    /// long before). `state.zig`'s `copy_window` is the `.fixed` policy's.
+    /// long before). Outside `fast`: `default_copy_window`.
     pub const copy_window: usize = 1 << 20;
     /// The MTP head's shortlist: the ids below `draft_below` and the conversation's own beyond (`Model.draft_seen`).
     pub const draft_below: usize = 32768;
@@ -74,6 +76,9 @@ pub const speed_profile = struct {
     /// loses more rows).
     pub const wide: usize = 64;
 };
+
+/// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
+pub const default_copy_window: usize = 8192;
 
 /// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
 pub const exact_profile = struct {
@@ -103,7 +108,7 @@ pub const Tuning = struct {
     seen_far: usize = short_far,
     chain: f32 = 0,
     copy_rows: bool = false,
-    copy_window: usize = 8192,
+    copy_window: usize = default_copy_window,
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     tile: ?[]const u8 = null,
@@ -528,7 +533,7 @@ pub const Hparams = struct {
             .picks = try int(f, p ++ "expert_used_count"),
             .ffn = try int(f, p ++ "expert_feed_forward_length"),
             .shared_ffn = try int(f, p ++ "expert_shared_feed_forward_length"),
-            .ple_layer = @intCast((f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0)),
+            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0) orelse return error.BadMetadata) orelse return error.BadMetadata,
             .ngram = try int(f, p ++ "ple.ngram_size"),
             .ple_heads = (try int(f, p ++ "ple.ngram_size") - 1) * try int(f, p ++ "ple.heads_per_ngram"),
             .ple_row = try int(f, p ++ "embedding_length_per_layer_input"),
@@ -542,6 +547,11 @@ pub const Hparams = struct {
         // What the kernels assume beyond their macros.
         if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 8 or hp.hd % 128 != 0 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
             hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram) return error.UnsupportedModel;
+        // `stageNgrams` reads these as unsigned, divides by the sizes, and `loadParams` checks the rows they reach.
+        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return error.BadMetadata;
+        for (0..hp.ple_heads) |h| {
+            if ((hp.sizes.int(h) orelse 0) <= 0 or (hp.offsets.int(h) orelse -1) < 0) return error.BadMetadata;
+        }
         return hp;
     }
 
@@ -549,7 +559,7 @@ pub const Hparams = struct {
     fn compressRatio(ratios: gguf.Array) !usize {
         var ratio: i64 = 0;
         for (0..ratios.len) |i| {
-            const r = ratios.int(i);
+            const r = ratios.int(i) orelse return error.UnsupportedModel;
             if (r != 0 and ratio != 0 and r != ratio) return error.UnsupportedModel;
             if (r != 0) ratio = r;
         }
@@ -1082,8 +1092,8 @@ pub const Model = struct {
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
-    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a `copy_rows` draft's source may lie, in tokens.
-    copy_window: usize = 8192,
+    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a copied draft's source may lie, in tokens.
+    copy_window: usize = default_copy_window,
     /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
     /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
     chain: f32 = 0,
@@ -1163,6 +1173,12 @@ pub const Model = struct {
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
+        // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
+        if (!table.ty.supported()) return error.UnsupportedModel;
+        for (0..hp.ple_heads) |h| {
+            const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch return error.UnsupportedModel;
+            if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
+        }
         const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
 
         md.* = .{
@@ -2870,16 +2886,16 @@ pub const Model = struct {
         const hp = md.hp;
         const per_order = hp.ple_heads / (hp.ngram - 1);
         for (ids, 0..) |id, m| {
-            var mixed: u64 = @as(u64, md.plain(id)) *% @as(u64, @intCast(hp.mults.int(0)));
+            var mixed: u64 = @as(u64, md.plain(id)) *% @as(u64, @intCast(hp.mults.int(0).?));
             var cut = false;
             for (1..hp.ngram) |back| {
                 const at = past.len + m;
                 var prev: u32 = hp.eos;
                 if (!cut and at >= back) prev = md.plain(if (at - back < past.len) past[at - back] else ids[at - back - past.len]);
                 cut = cut or prev == hp.eos;
-                mixed ^= @as(u64, prev) *% @as(u64, @intCast(hp.mults.int(back)));
+                mixed ^= @as(u64, prev) *% @as(u64, @intCast(hp.mults.int(back).?));
                 for ((back - 1) * per_order..back * per_order) |head| {
-                    md.ngram_rows[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head))) + @as(u64, @intCast(hp.offsets.int(head)));
+                    md.ngram_rows[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head).?)) + @as(u64, @intCast(hp.offsets.int(head).?));
                 }
             }
         }
@@ -3013,14 +3029,13 @@ test "a run profile is named exactly: exact or fast, nothing else" {
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("fast "));
 }
 
-test "the bench build starts exact, so its knobs alone decide how it runs; the product build's default is fast" {
-    try std.testing.expect(bench);
+test "the profile is exact until main sets it, in both builds; the product build's default is fast" {
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
 }
 
-test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows" {
+test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -3051,6 +3066,12 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
     _ = c.setenv("OPENMX_WIDE", "0", 1);
     const set = Tuning.resolve();
+    if (!bench) {
+        // The product build: the same settings as with no knob set.
+        try std.testing.expectEqualDeep(plain, set);
+        try std.testing.expect(knob("OPENMX_ROWS") == null);
+        return;
+    }
     try std.testing.expectEqual(@as(usize, 2), set.force_count);
     try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0 }, set.force_rows[0..3]);
     try std.testing.expectEqualStrings("ffn_down", set.tile.?);
@@ -3086,6 +3107,13 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
     try std.testing.expect(!md.twiceOf("blk.30.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("blk.4.", "ffn_gate_exps.weight"));
     try std.testing.expect(!md.twiceOf("", "ffn_gate_exps.weight"));
+}
+
+test "compress ratios that are not integers are refused, not read" {
+    const ints = "\x00\x00\x00\x00\x04\x00\x00\x00";
+    try std.testing.expectEqual(@as(usize, 4), try Hparams.compressRatio(.{ .elem_type = .i32, .len = 2, .bytes = ints }));
+    try std.testing.expectError(error.UnsupportedModel, Hparams.compressRatio(.{ .elem_type = .f32, .len = 2, .bytes = ints }));
+    try std.testing.expectError(error.UnsupportedModel, Hparams.compressRatio(.{ .elem_type = .string, .len = 0, .bytes = "" }));
 }
 
 test "the paging counters read the system's vm statistics in their layout" {

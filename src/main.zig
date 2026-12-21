@@ -269,7 +269,7 @@ fn dump(gpa: std.mem.Allocator, path: []const u8) !void {
             out("{s} = [{d} x {s}]", .{ k, v.len, @tagName(v.elem_type) });
             if (v.elem_type != .string and v.elem_type != .bool and v.len <= 64) {
                 for (0..v.len) |i| {
-                    if (v.elem_type == .f32 or v.elem_type == .f64) out(" {d}", .{v.float(i)}) else out(" {d}", .{v.int(i)});
+                    if (v.float(i)) |x| out(" {d}", .{x}) else if (v.int(i)) |x| out(" {d}", .{x}) else out(" ?", .{});
                 }
             }
             out("\n", .{});
