@@ -7,7 +7,8 @@ made-up words. With `tools` in the request it answers with one `write_file` call
 as openmx sends tool calls. Its prefix cache works as openmx's: a prompt's tokens that equal the start of an
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
-the last chunk; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
+the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
+there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
 """
 
 import argparse
@@ -101,7 +102,9 @@ class Handler(BaseHTTPRequestHandler):
             self._event({**head, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
 
         chunk({"role": "assistant", "content": ""})
+        started = time.perf_counter()
         time.sleep((prompt - cached) / cfg["prompt_tok_s"])
+        read = time.perf_counter()
         reply = {"role": "assistant", "reasoning_content": "", "content": ""}
         for i in range(thought):
             time.sleep(1 / cfg["generate_tok_s"])
@@ -126,9 +129,18 @@ class Handler(BaseHTTPRequestHandler):
         made += thought
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
         last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
+        if cfg.get("timings"):
+            done = time.perf_counter()
+            last["timings"] = {
+                "cache_n": cached,
+                "prompt_n": prompt - cached,
+                "prompt_ms": round((read - started) * 1000, 3),
+                "predicted_n": made,
+                "predicted_ms": round((done - read) * 1000, 3),
+            }
         if cfg.get("drafts"):
             # As llama-server reports drafts: half of them accepted.
-            last["timings"] = {"predicted_n": made, "draft_n": made, "draft_n_accepted": made // 2}
+            last.setdefault("timings", {}).update({"predicted_n": made, "draft_n": made, "draft_n_accepted": made // 2})
         self._event(last)
         if include_usage and not cfg.get("no_usage"):
             usage = {
@@ -142,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(
-    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0
+    port=0, prompt_tok_s=2000.0, generate_tok_s=100.0, reply_tokens=40, key=None, no_usage=False, drafts=False, reasoning_tokens=0, timings=False
 ):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -155,6 +167,7 @@ def serve(
         "no_usage": no_usage,
         "drafts": drafts,
         "reasoning_tokens": reasoning_tokens,
+        "timings": timings,
     }
     server.lock = threading.Lock()
     server.kept = []

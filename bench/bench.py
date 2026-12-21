@@ -271,7 +271,7 @@ class Endpoint:
                     raise ServerError(f"error in the stream: {chunk['error']}")
                 if chunk.get("usage"):
                     usage = chunk["usage"]
-                # llama.cpp-style servers add a `timings` object; openmx sends one on /completion only.
+                # llama.cpp-style servers add a `timings` object; openmx sends one in the last chunk.
                 if isinstance(chunk.get("timings"), dict):
                     timings = chunk["timings"]
                 for choice in chunk.get("choices") or []:
@@ -326,7 +326,7 @@ def tag_for(base, workload, run, phase):
 
 def sampling(args):
     """The sampling fields to send: each option that is not None. A field not sent leaves the server's default."""
-    fields = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k}
+    fields = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k, "samplers": args.samplers}
     return {k: v for k, v in fields.items() if v is not None}
 
 
@@ -363,6 +363,15 @@ def draft_counters(reply):
     return found
 
 
+def server_rate(timings, n_key, ms_key):
+    """A rate the server measured itself (tokens per second), from its `timings`; None if it sent none."""
+    t = timings or {}
+    n, ms = t.get(n_key), t.get(ms_key)
+    if isinstance(n, (int, float)) and isinstance(ms, (int, float)) and ms > 0 and n > 0:
+        return round(n * 1000 / ms, 2)
+    return None
+
+
 def measure(endpoint, w, run, args, log):
     """One run of one workload: a prompt-only request, then the full request. See bench/README.md."""
     probe = endpoint.stream_chat(
@@ -391,6 +400,9 @@ def measure(endpoint, w, run, args, log):
         "finish_reason": full["finish_reason"],
         "tool_calls": full["tool_calls"],
         "output_chars": full["output_chars"],
+        # The server's own clock: generation from its first token on, and the probe's prompt reading.
+        "server_generate_tok_s": server_rate(full["timings"], "predicted_n", "predicted_ms"),
+        "server_prompt_tok_s": server_rate(probe["timings"], "prompt_n", "prompt_ms"),
     }
     if prompt_tokens is not None and probe["total_s"] > 0:
         result["prompt_tok_s"] = round((prompt_tokens - cached) / probe["total_s"], 2)
@@ -477,7 +489,7 @@ def summary(runs):
     if runs and "reuse_share" in runs[0]:
         keys = ["reuse_share", "turn2_reread_tokens", "turn2_prompt_s"]
     else:
-        keys = ["prompt_tok_s", "generate_tok_s", "first_output_s", "completion_tokens"]
+        keys = ["prompt_tok_s", "generate_tok_s", "server_prompt_tok_s", "server_generate_tok_s", "first_output_s", "completion_tokens"]
     if any("draft_accept_rate" in r for r in runs):
         keys.append("draft_accept_rate")
     for key in keys:
@@ -513,6 +525,13 @@ def top_p_arg(text):
     return value
 
 
+def samplers_arg(text):
+    names = [n.strip() for n in text.split(",")]
+    if not all(names):
+        raise argparse.ArgumentTypeError("samplers: give names separated by commas, e.g. top_p,top_k,temperature")
+    return names
+
+
 def top_k_arg(text):
     try:
         value = int(text)
@@ -542,6 +561,12 @@ def parse_args(argv):
     )
     p.add_argument("--top-p", type=top_p_arg, default=None, help="top_p to send (default: none, the server's own)")
     p.add_argument("--top-k", type=top_k_arg, default=None, help="top_k to send (default: none, the server's own)")
+    p.add_argument(
+        "--samplers",
+        type=samplers_arg,
+        default=None,
+        help="comma-separated llama-server sampler chain to send, e.g. top_p,top_k,temperature (default: none)",
+    )
     p.add_argument("--long-records", type=int, default=400, help="ledger entries in the long workload (default %(default)s)")
     p.add_argument(
         "--thinking",
@@ -574,7 +599,7 @@ def parse_args(argv):
     return args
 
 
-COMPARED = ("prompt_tok_s", "generate_tok_s", "draft_accept_rate", "reuse_share", "turn2_prompt_s")
+COMPARED = ("prompt_tok_s", "generate_tok_s", "server_generate_tok_s", "draft_accept_rate", "reuse_share", "turn2_prompt_s")
 
 
 def compare(path_a, path_b, out):
@@ -586,11 +611,11 @@ def compare(path_a, path_b, out):
     a, b = results
     for name, r, path in (("A", a, path_a), ("B", b, path_b)):
         out(f"{name}: {path}: model {r.get('model')}, {r.get('runs')} runs, started {r.get('started')}, tag {r.get('tag')}")
-    settings = ("seed", "temperature", "top_p", "top_k", "thinking")
+    settings = ("seed", "temperature", "top_p", "top_k", "samplers", "thinking")
     if [a.get(k) for k in settings] != [b.get(k) for k in settings]:
-        out("note: the two results were made with different --seed, --temperature, --top-p, --top-k or --thinking")
+        out("note: the two results were made with different --seed, --temperature, --top-p, --top-k, --samplers or --thinking")
     out("")
-    out(f"{'workload':9} {'rate':18} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
+    out(f"{'workload':9} {'rate':21} {'A median [min-max]':>24} {'B median [min-max]':>24} {'B/A':>6}  ranges")
 
     def cell(s):
         if not s or s.get("median") is None:
@@ -602,14 +627,14 @@ def compare(path_a, path_b, out):
         sa, sb = a["workloads"][w]["summary"], b["workloads"][w]["summary"]
         for key in COMPARED:
             x, y = sa.get(key), sb.get(key)
-            if not x and not y:
+            if not (x or {}).get("median") and not (y or {}).get("median"):
                 continue
             ratio, ranges = "-", ""
             if x and y and x.get("median") and y.get("median") is not None:
                 ratio = f"{y['median'] / x['median']:.2f}"
                 # Overlapping ranges: the difference is within the run-to-run spread.
                 ranges = "overlap" if x["min"] <= y["max"] and y["min"] <= x["max"] else "apart"
-            out(f"{w:9} {key:18} {cell(x):>24} {cell(y):>24} {ratio:>6}  {ranges}")
+            out(f"{w:9} {key:21} {cell(x):>24} {cell(y):>24} {ratio:>6}  {ranges}")
     only = sorted(set(a.get("workloads", {})) ^ set(b.get("workloads", {})))
     if only:
         out(f"\nin one result only: {', '.join(only)}")
@@ -684,6 +709,7 @@ def main(argv=None):
         "temperature": args.temperature,
         "top_p": args.top_p,
         "top_k": args.top_k,
+        "samplers": args.samplers,
         "thinking": args.thinking,
         "drop_reasoning": args.drop_reasoning,
         "tag": args.tag,
