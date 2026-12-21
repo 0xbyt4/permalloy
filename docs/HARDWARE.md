@@ -53,8 +53,8 @@ Caching, no matrix units).
 | Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig:1697 | attn_walk | attn_walk | verified on M5 Pro only |
 | MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig:2044, src/kernels.zig:46-50 | 32, 8 in short chunks | 32, 8 in short chunks | verified on M5 Pro only |
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig:78-79, src/model.zig:2140 | 256 | 256 | verified on M5 Pro only |
-| Dense tiles (`MOTE_TILE`, `dense_tile`): matrix units only. The speed profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:27-28, src/model.zig:1301 | Off | Off | verified on M5 Pro only |
-| Wide copy rounds (`MOTE_WIDE`, on in the speed profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1041-1044 | Off | Off | verified on M5 Pro only |
+| Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The speed profile asks for them; without matrix units the request is ignored without a message. | src/model.zig:27-28, src/model.zig:1301 | Off | Off | verified on M5 Pro only |
+| Wide copy rounds (`OPENMX_WIDE`, on in the speed profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig:1041-1044 | Off | Off | verified on M5 Pro only |
 
 Every speed constant in the speed profile (src/model.zig:24-48) and the per-path tunings above were chosen by
 measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
@@ -85,8 +85,8 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 ## How to check a new Mac
 
 1. Run the kernel tests. They use synthetic weights and need no model file:
-   `MOTE_KERNELS=$PWD/kernels zig test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
-2. Run the engine's `models` command with input from `/dev/null` (for example `mote models </dev/null`). It
+   `OPENMX_KERNELS=$PWD/kernels zig test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
+2. Run the engine's `models` command with input from `/dev/null` (for example `out/openmx models </dev/null`). It
    prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
    command goes on to offer a download of more than 15 GB; the redirect skips that question.
 3. Add the result to this page with the Mac model, memory size and macOS version.

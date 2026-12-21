@@ -116,8 +116,8 @@ pub const Kernels = struct {
     lock: os.Mutex = .{},
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
-        // MOTE_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
-        if (model.knob("MOTE_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
+        // OPENMX_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
+        if (model.knob("OPENMX_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = try std.fmt.allocPrint(gpa, "{s}/kernels", .{try os.exeDir(&buf)});
         return .{ .gpa = gpa, .dev = dev, .dir = dir };
@@ -159,7 +159,7 @@ pub const Kernels = struct {
     /// Whether a bank over `m` tokens of `picks` experts each can read an expert once for all the tokens that picked
     /// it (kernels/matvec_share.metal): a simdgroup's lanes look at every pick of the forward, two a lane.
     pub fn shares(self: *Kernels, m: usize, picks: usize) bool {
-        return !metal.is_cuda and self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("MOTE_PICK_MIN") == null;
+        return !metal.is_cuda and self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
     }
 
     /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
@@ -179,10 +179,10 @@ pub const Kernels = struct {
         // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
         // The most activation rows the column-major walk takes. On an M5 a verify forward's 2 rows run faster striped
-        // (MOTE_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
-        // rows of activations cost simdgroups in flight. MOTE_MV_COLS_ROWS overrides it (exploration only).
+        // (OPENMX_TIMING, N01: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
+        // rows of activations cost simdgroups in flight. OPENMX_MV_COLS_ROWS overrides it (exploration only).
         const cols_default: usize = if (self.dev.matrixUnits()) 1 else 2;
-        const cols_rows: usize = if (model.knob("MOTE_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
+        const cols_rows: usize = if (model.knob("OPENMX_MV_COLS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch cols_default else cols_default;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
@@ -197,8 +197,8 @@ pub const Kernels = struct {
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
         var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
-        // MOTE_MV_RPT (exploration only): weight rows a simdgroup of a plain matvec of more than one activation row.
-        if (model.knob("MOTE_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
+        // OPENMX_MV_RPT (exploration only): weight rows a simdgroup of a plain matvec of more than one activation row.
+        if (model.knob("OPENMX_MV_RPT")) |v| if (o.picks == 0 and rows > 1 and ksg == 1) {
             rpt = std.fmt.parseInt(usize, std.mem.span(v), 10) catch rpt;
         };
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
@@ -222,8 +222,8 @@ pub const Kernels = struct {
             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
-        // MOTE_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
-        if (o.picks > 0 and model.knob("MOTE_PICK_MIN") != null) try macros.append(self.gpa, .{ .name = "PICK_SKIP", .value = 1 });
+        // OPENMX_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
+        if (o.picks > 0 and model.knob("OPENMX_PICK_MIN") != null) try macros.append(self.gpa, .{ .name = "PICK_SKIP", .value = 1 });
         if (o.conv) |c| {
             // A lane must hold every token of a channel.
             std.debug.assert(o.act == .conv and !split_m and !coal_k);
@@ -255,17 +255,17 @@ pub const Kernels = struct {
     }
 
     /// Whether a bank or weight of `ty` runs in integers on the matrix units (`moeGather`'s `moe_mma`, `gemmInt`): the
-    /// type has the matvec's dot product. MOTE_NO_DP4A=1: never.
+    /// type has the matvec's dot product. OPENMX_NO_DP4A=1: never.
     pub fn intMma(ty: GgmlType) bool {
-        if (!metal.is_cuda or std.c.getenv("MOTE_NO_DP4A") != null) return false;
+        if (!metal.is_cuda or os.setting("OPENMX_NO_DP4A") != null) return false;
         return (dp4aGrid(ty) orelse return false) <= 47 * 1024;
     }
 
     /// Whether `matvecCuda` runs `o` in integers against the activations quantized to 8 bits (`quantX`): its type has
     /// the dot product, its rows' slices of 32 weights divide among the lanes, and the codebook fits a block's static
-    /// shared memory. MOTE_NO_DP4A=1: never, the decoders' floats instead.
+    /// shared memory. OPENMX_NO_DP4A=1: never, the decoders' floats instead.
     pub fn dp4a(o: Mat) bool {
-        if (!metal.is_cuda or std.c.getenv("MOTE_NO_DP4A") != null) return false;
+        if (!metal.is_cuda or os.setting("OPENMX_NO_DP4A") != null) return false;
         const grid = dp4aGrid(o.ty) orelse return false;
         const slices = o.k / 32;
         return o.k % 32 == 0 and (slices >= 32 or std.math.isPowerOfTwo(slices)) and grid <= 47 * 1024;
@@ -479,7 +479,7 @@ pub const Kernels = struct {
     }
 
     /// A plain weight over `m` rows on the matrix units (kernels/dense_tile.metal): buffers 0 x as halfs [tm, k],
-    /// 1 w, 2 out [m, n]. `lo`: x has m more rows, what the halfs left out. MOTE_TILE_RP: the multiply at reduced
+    /// 1 w, 2 out [m, n]. `lo`: x has m more rows, what the halfs left out. OPENMX_TILE_RP: the multiply at reduced
     /// precision.
     pub fn denseTile(self: *Kernels, ty: GgmlType, k: usize, n: usize, m: usize, tm: usize, lo: bool) !Launch {
         const mm = m << @intFromBool(lo);
@@ -489,27 +489,27 @@ pub const Kernels = struct {
                 return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
             }
         }.of;
-        // A weight of few rows: K split among a threadgroup's simdgroups, up to MOTE_TILE_SPLIT (8) of them, while
-        // the weight makes no more than MOTE_TILE_WIDE (1024) simdgroups in all.
+        // A weight of few rows: K split among a threadgroup's simdgroups, up to OPENMX_TILE_SPLIT (8) of them, while
+        // the weight makes no more than OPENMX_TILE_WIDE (1024) simdgroups in all.
         var split: usize = 1;
         const units = k / 32;
         if (n % 32 == 0) {
-            while (split * 2 <= num("MOTE_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("MOTE_TILE_WIDE", 1024) and units % (split * 2) == 0) split *= 2;
+            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0) split *= 2;
         }
-        // Units a step: MOTE_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
+        // Units a step: OPENMX_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
         // parts' sums fit the threadgroup's memory.
-        var ups: usize = num("MOTE_TILE_UPS", 2);
+        var ups: usize = num("OPENMX_TILE_UPS", 2);
         const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
         while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > 30 << 10)) ups /= 2;
         std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums <= 32 << 10);
-        // MOTE_TILE_REG: the operands from the lanes' registers (kernels/dense_reg.metal), for whole rows of 32
+        // OPENMX_TILE_REG: the operands from the lanes' registers (kernels/dense_reg.metal), for whole rows of 32
         // weights, steps of 4 units and 8 rows at most.
-        if (model.knob("MOTE_TILE_REG") != null and !lo and n % 32 == 0 and (units / split) % 4 == 0 and m <= 8) {
+        if (model.knob("OPENMX_TILE_REG") != null and !lo and n % 32 == 0 and (units / split) % 4 == 0 and m <= 8) {
             const reg = try self.get("dense_reg", &.{
                 .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
                 .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
                 .{ .name = "SGS", .value = @intCast(split) }, .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
-                .{ .name = "RP", .value = @intFromBool(model.knob("MOTE_TILE_RP") != null) },
+                .{ .name = "RP", .value = @intFromBool(model.knob("OPENMX_TILE_RP") != null) },
             });
             return .{ .pipeline = reg, .groups = .{ n / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
         }
@@ -519,9 +519,9 @@ pub const Kernels = struct {
             .{ .name = "TM", .value = @intCast(tm) },    .{ .name = "SGS", .value = @intCast(split) },
             .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
             .{ .name = "LO", .value = @intFromBool(lo) },
-            .{ .name = "RP", .value = @intFromBool(model.knob("MOTE_TILE_RP") != null) },
+            .{ .name = "RP", .value = @intFromBool(model.knob("OPENMX_TILE_RP") != null) },
             .{ .name = "UPS", .value = @intCast(ups) },
-            .{ .name = "DBG", .value = @intCast(num("MOTE_TILE_DBG", 0)) },
+            .{ .name = "DBG", .value = @intCast(num("OPENMX_TILE_DBG", 0)) },
             self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };

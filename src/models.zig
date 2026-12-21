@@ -1,5 +1,5 @@
 //! The model to run when none is named: the best pack already on this Mac, else one of unsloth's or ISTA-DASLab's
-//! GSQ-RCO packs, downloaded. A pack named (`mote UD-IQ2_XXS`) is the one on this Mac, or downloaded; `mote models`
+//! GSQ-RCO packs, downloaded. A pack named (`openmx UD-IQ2_XXS`) is the one on this Mac, or downloaded; `openmx models`
 //! lists them all.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -92,9 +92,10 @@ const packs = [_]Pack{
     .{ .source = &gsq_rco, .name = "GSQ-RCO-IQ3_S", .shards = &.{ 16613949728, 21760487616 } },
 };
 
-/// Where packs are kept, under the home directory: Mote's own, mlx-serve's, Hugging Face's cache, and LM Studio's.
+/// Where packs are kept, under the home directory: openmx's own, the upstream engine's (Mote), mlx-serve's, Hugging Face's
+/// cache, and LM Studio's.
 /// Not `~/Library`, `~/models`, or other volumes: opening those asks for permission.
-const places = [_][]const u8{ ".mote/models", ".mlx-serve/models", ".cache/huggingface/hub", ".lmstudio/models", ".cache/lm-studio/models" };
+const places = [_][]const u8{ ".openmx/models", ".mote/models", ".mlx-serve/models", ".cache/huggingface/hub", ".lmstudio/models", ".cache/lm-studio/models" };
 /// Directories under a place a pack may lie: Hugging Face's cache has a file four down.
 const depth = 4;
 
@@ -106,7 +107,7 @@ pub fn pick(gpa: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
     const pack = for (&packs) |*p| {
         if (std.ascii.eqlIgnoreCase(p.name, want)) break p;
     } else {
-        os.out("No pack is named {s}: `mote models` lists them.\n", .{want});
+        os.out("No pack is named {s}: `openmx models` lists them.\n", .{want});
         std.process.exit(1);
     };
     if (scan.has(pack.*)) |path| return path;
@@ -115,7 +116,7 @@ pub fn pick(gpa: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
     return fetch(gpa, scan.home, pack.*);
 }
 
-/// `mote models`: every pack, which this Mac has and which it can hold, and on a terminal one to download.
+/// `openmx models`: every pack, which this Mac has and which it can hold, and on a terminal one to download.
 pub fn list(gpa: std.mem.Allocator) !void {
     const scan = try look(gpa);
     os.out("Packs of Qwen4-35B-A3B from huggingface.co/{s} and huggingface.co/{s};\nthis Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
@@ -213,7 +214,7 @@ fn download(gpa: std.mem.Allocator, scan: *const Scan) ![]const u8 {
     os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
     const suggested = show(scan);
     if (c.isatty(0) == 0) {
-        os.out("\nName a model, or run mote in a terminal to download one.\n", .{});
+        os.out("\nName a model, or run openmx in a terminal to download one.\n", .{});
         std.process.exit(1);
     }
     return fetch(gpa, scan.home, choose(suggested) orelse std.process.exit(1));
@@ -259,11 +260,11 @@ fn ask(question: []const u8, default: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(if (answer.len == 0) default else answer, "y");
 }
 
-/// Fetches `pack` into ~/.mote/models: its vision tower, its shards and its n-gram table, a part file going on
+/// Fetches `pack` into ~/.openmx/models: its vision tower, its shards and its n-gram table, a part file going on
 /// where it stopped. The first shard's path.
 fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     const src = pack.source;
-    const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/.mote/models/{s}", .{ home, src.repo }, 0);
+    const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/.openmx/models/{s}", .{ home, src.repo }, 0);
     // The tower first, the PLE n-gram table last: the pack is found on the next start once its last shard is here.
     var files: std.ArrayList(File) = .empty;
     try files.append(gpa, .{ .name = src.tower, .bytes = src.tower_bytes });
@@ -283,7 +284,7 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     for (files.items) |file| os.makeDirs(file.path);
     var disk: Statfs = undefined;
     if ((if (builtin.os.tag == .macos) statfs(dir, &disk) else statvfs(dir, &disk)) == 0 and disk.free() < missing) {
-        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.mote/models a link to a larger disk.\n", .{ dir, disk.free() >> 30, (missing + (1 << 29)) >> 30 });
+        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.openmx/models a link to a larger disk.\n", .{ dir, disk.free() >> 30, (missing + (1 << 29)) >> 30 });
         std.process.exit(1);
     }
     for (files.items) |file| {
@@ -303,7 +304,7 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
             if (pid > 0) _ = c.waitpid(pid, &status, 0);
         }
         if (size(file.part) != file.bytes or c.rename(file.part, file.path) != 0) {
-            os.out("{s} did not arrive whole: run mote again to go on with it.\n", .{file.name});
+            os.out("{s} did not arrive whole: run openmx again to go on with it.\n", .{file.name});
             std.process.exit(1);
         }
     }

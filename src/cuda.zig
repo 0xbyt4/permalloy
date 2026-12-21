@@ -73,7 +73,7 @@ const Nvrtc = struct {
 var driver: Driver = undefined;
 var nvrtc: Nvrtc = undefined;
 var device: ?Device = null;
-/// MOTE_PROFILE: the events that time a command buffer's launches.
+/// OPENMX_PROFILE: the events that time a command buffer's launches.
 var timing: ?[2]Ptr = null;
 var init_lock: os.Mutex = .{};
 /// Bytes of device memory held through `buffer` and friends.
@@ -152,7 +152,7 @@ pub const Device = struct {
         _ = nvrtc.nvrtcVersion(&nvrtc_version[0], &nvrtc_version[1]);
         _ = std.fmt.bufPrintSentinel(&arch_flag, "--gpu-architecture=sm_{d}{d}", .{ d.major, d.minor }, 0) catch unreachable;
         findInclude();
-        if (std.c.getenv("MOTE_PROFILE") != null) {
+        if (os.setting("OPENMX_PROFILE") != null) {
             var ev: [2]Ptr = undefined;
             for (&ev) |*e| try check("event", driver.cuEventCreate(e, 0));
             timing = ev;
@@ -357,7 +357,7 @@ fn cacheDir() ?[]const u8 {
         cache_dir = "";
         return null;
     };
-    const dir = std.fmt.allocPrintSentinel(gpa, "{s}/.cache/mote", .{std.mem.span(home)}, 0) catch return null;
+    const dir = std.fmt.allocPrintSentinel(gpa, "{s}/.cache/openmx", .{std.mem.span(home)}, 0) catch return null;
     os.makeDirs(@constCast(dir));
     _ = std.c.mkdir(dir, 0o755);
     cache_dir = dir;
@@ -507,7 +507,7 @@ pub const Commands = struct {
         if (timing) |ev| _ = driver.cuEventRecord(ev[1], self.stream);
     }
 
-    /// The seconds the GPU took over the launches (MOTE_PROFILE), once `wait` has returned.
+    /// The seconds the GPU took over the launches (OPENMX_PROFILE), once `wait` has returned.
     pub fn gpuSeconds(_: Commands) f64 {
         const ev = timing orelse return 0;
         var ms: f32 = 0;

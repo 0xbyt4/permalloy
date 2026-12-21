@@ -18,7 +18,7 @@ const max_top_logprobs = 20;
 /// that a request never needs more of them at once than are kept.
 const images_kept = 32;
 /// The 400s of a request with images, the same on both endpoints.
-const no_tower = "images need the model's vision tower: start mote with --mmproj";
+const no_tower = "images need the model's vision tower: start openmx with --mmproj";
 const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const collision = "two pictures of this request share an image id: send them in separate requests";
@@ -206,7 +206,7 @@ pub const Server = struct {
             var body: std.ArrayList(u8) = .empty;
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
             http.jsonString(a, &body, self.model_name) catch return;
-            body.appendSlice(a, ",\"object\":\"model\",\"owned_by\":\"mote\"}]}") catch return;
+            body.appendSlice(a, ",\"object\":\"model\",\"owned_by\":\"openmx\"}]}") catch return;
             return conn.respond(200, "application/json", body.items);
         }
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
@@ -398,8 +398,8 @@ pub const Server = struct {
             if (v != .integer or v.integer < 0 or v.integer >= vocab) return fail(conn, a, 400, null, "`" ++ name ++ "` must be a token id");
             to.* = @intCast(v.integer);
         };
-        // MOTE_DRY (bench): multiplier,base,allowed,open,close for the requests that set no `dry_multiplier`.
-        if (field(root, "dry_multiplier") == null) if (model.knob("MOTE_DRY")) |text| {
+        // OPENMX_DRY (bench): multiplier,base,allowed,open,close for the requests that set no `dry_multiplier`.
+        if (field(root, "dry_multiplier") == null) if (model.knob("OPENMX_DRY")) |text| {
             var it = std.mem.splitScalar(u8, std.mem.span(text), ',');
             dry.multiplier = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
             dry.base = std.fmt.parseFloat(f32, it.next() orelse "1.75") catch 1.75;
@@ -679,7 +679,7 @@ pub const Run = struct {
         return token;
     }
 
-    /// MOTE_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
+    /// OPENMX_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
     /// 0/1> <picked id> <log-sum-exp> <id:logit of the 32 best, best first>`, the logits as the sampler saw them.
     fn candLog(r: *Run) void {
         var buf: [1024]u8 = undefined;
@@ -690,7 +690,7 @@ pub const Run = struct {
         });
     }
 
-    /// MOTE_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
+    /// OPENMX_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
     /// <stood 0/1> <the repeat the draft goes on with, in tokens>`, p the row's distribution as `speculate` used it, q
     /// the draft's. Over many rows the share that stood must match the mean of sum min(p, q) under the exact rule.
     fn pqLog(r: *Run, token: u32) void {

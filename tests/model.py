@@ -1,6 +1,6 @@
 """Mega test 2: Mote against mlx-serve serving the same GGUF, under teacher forcing.
 
-    python3 -I tests/model.py <mote binary> <model.gguf> <mlx-serve port> <text file>
+    python3 -I tests/model.py <openmx binary> <model.gguf> <mlx-serve port> <text file>
 
 mlx-serve continues a prompt greedily and reports its top 5 log-probabilities per token; Mote then reads the prompt
 plus that continuation and must rank and weigh the same tokens. Exact equality is not the bar: the two differ in

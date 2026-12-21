@@ -2,6 +2,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// An environment setting: `name` (OPENMX_...), or else the same setting under its older MOTE_ prefix, which stays
+/// accepted so that scripts written for the upstream engine still work.
+pub fn setting(comptime name: [:0]const u8) ?[*:0]const u8 {
+    const prefix = "OPENMX_";
+    comptime if (!std.mem.startsWith(u8, name, prefix)) @compileError("a setting's name starts with OPENMX_: " ++ name);
+    return std.c.getenv(name) orelse std.c.getenv("MOTE_" ++ name[prefix.len..]);
+}
+
 /// Formatted write to stdout.
 pub fn out(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
@@ -214,3 +222,19 @@ const Pool = struct {
 };
 
 var pool: Pool = .{};
+
+test "a setting is read under its OPENMX_ name first, else under its older MOTE_ name" {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = c.unsetenv("OPENMX_SETTING_TEST");
+    _ = c.unsetenv("MOTE_SETTING_TEST");
+    try std.testing.expect(setting("OPENMX_SETTING_TEST") == null);
+    _ = c.setenv("MOTE_SETTING_TEST", "old", 1);
+    try std.testing.expectEqualStrings("old", std.mem.span(setting("OPENMX_SETTING_TEST").?));
+    _ = c.setenv("OPENMX_SETTING_TEST", "new", 1);
+    try std.testing.expectEqualStrings("new", std.mem.span(setting("OPENMX_SETTING_TEST").?));
+    _ = c.unsetenv("OPENMX_SETTING_TEST");
+    _ = c.unsetenv("MOTE_SETTING_TEST");
+}

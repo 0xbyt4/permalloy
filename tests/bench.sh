@@ -3,8 +3,8 @@
 #
 #   tests/bench.sh <model.gguf> [engine...] [-- llmprobe options]
 #
-# Engines: mote, mote-plain (no MTP), mlx-serve (no MTP), mlx-serve-mtp, and mlx-serve on the MLX pack MLX_PACK
-# names: mlx-pack (no MTP), mlx-pack-mtp. Default: mote mlx-serve. Nothing is saved or uploaded.
+# Engines: openmx, openmx-plain (no MTP), mlx-serve (no MTP), mlx-serve-mtp, and mlx-serve on the MLX pack MLX_PACK
+# names: mlx-pack (no MTP), mlx-pack-mtp. Default: openmx mlx-serve. Nothing is saved or uploaded.
 # LLMPROBE and MLX_SERVE name the two tools when they are not in their usual places.
 set -eu
 cd "$(dirname "$0")/.."
@@ -21,14 +21,14 @@ oracle=${MLX_SERVE:-$HOME/code/mlx-serve/zig-out/bin/mlx-serve}
 port=8795
 
 ./build.sh release
-for engine in ${engines:- mote mlx-serve}; do
+for engine in ${engines:- openmx mlx-serve}; do
     case $engine in
-    mote) ./mote "$model" --no-agent --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mote-plain) ./mote "$model" --no-agent --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
-    mlx-pack-mtp) "$oracle" --model "$MLX_PACK" --port $port >/tmp/mote-bench-$engine.log 2>&1 & ;;
+    openmx) ./out/openmx "$model" --no-agent --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    openmx-plain) ./out/openmx "$model" --no-agent --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    mlx-pack-mtp) "$oracle" --model "$MLX_PACK" --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
     *) echo "unknown engine: $engine" && exit 1 ;;
     esac
     server=$!

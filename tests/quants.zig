@@ -1,5 +1,5 @@
 //! Mega test 1: every ggml type through every shape kernel against the CPU reference, on the ggml-checked fixtures
-//! and (MOTE_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
+//! and (OPENMX_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
 //! Run with `./build.sh test`.
 const std = @import("std");
 const mote = @import("mote");
@@ -571,7 +571,7 @@ test "dense_tile over a wide round's rows leaves each row's outputs as one row's
 }
 
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
-    const path = std.mem.span(std.c.getenv("MOTE_TEST_GGUF") orelse return error.SkipZigTest);
+    const path = std.mem.span(mote.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();

@@ -66,7 +66,7 @@ kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x 
     GG_STAGE
     const uint z = threadgroup_position_in_grid.z;
 #if PICKS && defined(PICK_SKIP)
-    // A pick the router left out (MOTE_PICK_MIN): no weights read, zeros where the block's sum takes its output.
+    // A pick the router left out (OPENMX_PICK_MIN): no weights read, zeros where the block's sum takes its output.
     if (pick[z].weight == 0.0f) {
 #if ACT == 3
         const uint skip_first = (threadgroup_position_in_grid.y * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * RPT;

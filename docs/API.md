@@ -105,7 +105,7 @@ curl -s http://127.0.0.1:8080/v1/models
 ```
 
 ```json
-{"object":"list","data":[{"id":"<model name>","object":"model","owned_by":"mote"}]}
+{"object":"list","data":[{"id":"<model name>","object":"model","owned_by":"openmx"}]}
 ```
 
 - `id` is the `general.name` key of the GGUF file. If the file has no such key, `id` is the file name
@@ -419,7 +419,7 @@ Image errors (all `400`):
 
 | Message | Cause |
 |---|---|
-| `images need the model's vision tower: start mote with --mmproj` | No vision tower is loaded. |
+| `images need the model's vision tower: start openmx with --mmproj` | No vision tower is loaded. |
 | ``an image must be a base64 `data:` URL of a picture ImageIO reads`` | Not a base64 `data:` URL, bad base64, or bytes ImageIO cannot decode. |
 | `a picture may be at most 16384 pixels on a side and 67108864 pixels in all` | The picture is too large. |
 | `a request may hold at most 32 pictures` | More than 32 pictures. |

@@ -93,12 +93,14 @@ this:
 
 1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
    head agrees with the top-1 token of the file's head 0.976 of the time.
-2. The engine accepts draft tokens with a lenient rule (`MOTE_LENIENT=0.5`). Sampling then differs from
+2. The engine accepts draft tokens with a lenient rule (`OPENMX_LENIENT=0.5`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path.
 
 All other parts of the `fast` profile are exact. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
+Settings in the environment are named `OPENMX_*`. The upstream names (`MOTE_*`) still work; an `OPENMX_*`
+value wins when both are set.
 
 ## Options
 
