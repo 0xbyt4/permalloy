@@ -1,0 +1,145 @@
+"""Tests of bench.py against fake_server.py. No model and no network beyond 127.0.0.1.
+
+python3 -I bench/test_bench.py
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+bench = load("bench")
+fake = load("fake_server")
+
+
+def run(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = bench.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class BenchTest(unittest.TestCase):
+    def setUp(self):
+        self.server = fake.serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_rates_match_the_server(self):
+        code, out, err = run(["--url", self.url, "--runs", "2", "--long-records", "300", "--tag", "t"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["model"], "fake-model")
+        self.assertEqual(set(result["workloads"]), {"prose", "code", "copy", "long"})
+        for name, w in result["workloads"].items():
+            for r in w["runs"]:
+                self.assertEqual(r["cached_tokens"], 0, name)
+                self.assertEqual(r["completion_tokens"], 40, name)
+                # Sleep overshoot and HTTP overhead only make the server look slower, never faster.
+                self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
+                self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
+        long_run = result["workloads"]["long"]["runs"][0]
+        self.assertGreater(long_run["prompt_tokens"], 5000)
+        self.assertLess(long_run["prompt_tok_s"], 4000 * 1.05)
+        self.assertGreater(long_run["prompt_tok_s"], 4000 * 0.6)
+        copy_run = result["workloads"]["copy"]["runs"][0]
+        self.assertEqual(copy_run["tool_calls"], 1)
+        self.assertEqual(copy_run["finish_reason"], "tool_calls")
+
+    def test_requests_are_fixed_and_uncached(self):
+        code, _, err = run(["--url", self.url, "--runs", "2", "--workloads", "prose", "--warmup", "0", "--tag", "x"])
+        self.assertEqual(code, 0, err)
+        bodies = self.server.requests
+        self.assertEqual(len(bodies), 4)
+        self.assertTrue(all(b["seed"] == 1 and b["stream"] and b["temperature"] == 0.0 for b in bodies))
+        self.assertEqual([b["max_tokens"] for b in bodies], [1, 512, 1, 512])
+        systems = [b["messages"][0]["content"] for b in bodies]
+        self.assertEqual(len(set(systems)), 4)
+        self.assertEqual([b["messages"][1:] for b in bodies[1:]], [bodies[0]["messages"][1:]] * 3)
+        self.assertNotIn("chat_template_kwargs", bodies[0])
+
+    def test_same_tag_same_requests(self):
+        run(["--url", self.url, "--runs", "1", "--workloads", "long", "--warmup", "0", "--tag", "same"])
+        first = list(self.server.requests)
+        self.server.requests.clear()
+        self.server.seen.clear()
+        run(["--url", self.url, "--runs", "1", "--workloads", "long", "--warmup", "0", "--tag", "same"])
+        self.assertEqual(first, self.server.requests)
+
+    def test_thinking_switch(self):
+        code, _, err = run(["--url", self.url, "--runs", "1", "--workloads", "prose", "--thinking", "off"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(all(b["chat_template_kwargs"] == {"enable_thinking": False} for b in self.server.requests))
+
+    def test_out_file_and_v1_url(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.json")
+            code, out, err = run(["--url", self.url + "/v1", "--runs", "1", "--workloads", "code", "--out", path])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "")
+            with open(path) as f:
+                self.assertEqual(json.load(f)["workloads"]["code"]["summary"]["completion_tokens"]["median"], 40)
+
+    def test_unknown_workload(self):
+        code, _, err = run(["--url", self.url, "--workloads", "prose,poetry"])
+        self.assertEqual(code, 2)
+        self.assertIn("poetry", err)
+
+
+class EdgeTest(unittest.TestCase):
+    def test_no_usage_gives_null_rates(self):
+        server = fake.serve(reply_tokens=5, no_usage=True)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m"])
+            self.assertEqual(code, 0, err)
+            r = json.loads(out)["workloads"]["prose"]["runs"][0]
+            self.assertIsNone(r["prompt_tok_s"])
+            self.assertIsNone(r["generate_tok_s"])
+            self.assertIn("no usage", err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_api_key(self):
+        server = fake.serve(reply_tokens=3, key="test-key")
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, _, err = run(["--url", url, "--runs", "1", "--workloads", "prose"])
+            self.assertEqual(code, 1)
+            self.assertIn("401", err)
+            os.environ["BENCH_TEST_KEY"] = "test-key"
+            try:
+                code, _, err = run(["--url", url, "--runs", "1", "--workloads", "prose", "--api-key-env", "BENCH_TEST_KEY"])
+            finally:
+                del os.environ["BENCH_TEST_KEY"]
+            self.assertEqual(code, 0, err)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_no_server(self):
+        code, _, err = run(["--url", "http://127.0.0.1:9", "--runs", "1", "--model", "m", "--timeout", "5"])
+        self.assertEqual(code, 1)
+        self.assertIn("error", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
