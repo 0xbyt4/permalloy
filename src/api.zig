@@ -226,6 +226,10 @@ pub const Server = struct {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.tokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
+        if (std.mem.eql(u8, req.path, "/detokenize")) {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            return self.detokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+        }
         fail(conn, a, 404, null, "no such endpoint");
     }
 
@@ -488,6 +492,16 @@ pub const Server = struct {
         for (ids.items, 0..) |t, i| try out.print(a, "{s}{d}", .{ if (i > 0) "," else "", t });
         try out.appendSlice(a, "]}");
         conn.respond(200, "application/json", out.items);
+    }
+
+    /// llama-server's `POST /detokenize`: `tokens`, a list of ids, as their text, control tokens written out. A client
+    /// of `/completion`, which streams ids only, reads its reply with it.
+    fn detokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
+        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        switch (try detokenized(a, root, self.tok.tokens)) {
+            .ok => |out| conn.respond(200, "application/json", out),
+            .bad => |text| fail(conn, a, 400, null, text),
+        }
     }
 
     /// Puts each image's tokens where `ids` has its `<|image_pad|>`: `images` are the prompt's, in order, as their
@@ -1073,6 +1087,42 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     if (code) |c| http.jsonString(a, &body, c) catch return else body.appendSlice(a, "null") catch return;
     body.appendSlice(a, "}}") catch return;
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
+}
+
+/// The `/detokenize` reply for `root`: `{"content":...}`, the text of `tokens` (`vocab` holds each id's bytes).
+fn detokenized(a: std.mem.Allocator, root: Value, vocab: []const []const u8) !union(enum) { ok: []const u8, bad: []const u8 } {
+    const list = field(root, "tokens") orelse return .{ .bad = "`tokens` is required" };
+    if (list != .array) return .{ .bad = "`tokens` must be a list of token ids" };
+    var text: std.ArrayList(u8) = .empty;
+    for (list.array.items, 0..) |v, i| {
+        if (v != .integer or v.integer < 0 or v.integer >= vocab.len) {
+            return .{ .bad = try std.fmt.allocPrint(a, "`tokens[{d}]` is not a token id below {d}", .{ i, vocab.len }) };
+        }
+        try text.appendSlice(a, vocab[@intCast(v.integer)]);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "{\"content\":");
+    try http.jsonString(a, &out, text.items);
+    try out.append(a, '}');
+    return .{ .ok = out.items };
+}
+
+test "/detokenize writes the ids' text out whole, and refuses what is not an id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = [_][]const u8{ "Hel", "lo", "<|im_end|>", "\n", "\xc3", "\xa9" };
+    const parse = struct {
+        fn f(al: std.mem.Allocator, text: []const u8) !Value {
+            return std.json.parseFromSliceLeaky(Value, al, text, .{});
+        }
+    }.f;
+    // A character split over two ids comes out whole once both are in.
+    const ok = try detokenized(a, try parse(a, "{\"tokens\":[0,1,2,3,4,5]}"), &vocab);
+    try std.testing.expectEqualStrings("{\"content\":\"Hello<|im_end|>\\n\u{e9}\"}", ok.ok);
+    try std.testing.expectEqualStrings("{\"content\":\"\"}", (try detokenized(a, try parse(a, "{\"tokens\":[]}"), &vocab)).ok);
+    for ([_][]const u8{ "{}", "{\"tokens\":3}", "{\"tokens\":[6]}", "{\"tokens\":[-1]}", "{\"tokens\":[\"a\"]}", "[]" }) |body|
+        try std.testing.expect((try detokenized(a, try parse(a, body), &vocab)) == .bad);
 }
 
 /// A `/completion` body with `n` pictures.
