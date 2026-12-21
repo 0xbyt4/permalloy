@@ -1,7 +1,7 @@
 //! openmx: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
 const std = @import("std");
 /// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how openmx
-/// runs (OPENMX_ROWS, OPENMX_SKIP, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
+/// runs (OPENMX_ROWS, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
 /// the bench build's root.
 pub const mote_bench = false;
 pub const gguf = @import("gguf.zig");
