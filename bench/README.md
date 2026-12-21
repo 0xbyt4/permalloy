@@ -80,7 +80,8 @@ Limits of the method:
 ## Result
 
 The JSON result has the settings at the top and one entry per workload. Each workload has a list of runs
-and a summary with the median, minimum and maximum of each rate.
+and a summary with the median, minimum and maximum of the two rates, the time to first output and the
+reply length. The summary rounds every value to two decimals.
 
 ```json
 {
@@ -110,7 +111,9 @@ and a summary with the median, minimum and maximum of each rate.
       ],
       "summary": {
         "prompt_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
-        "generate_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"}
+        "generate_tok_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
+        "first_output_s": {"median": "<float>", "min": "<float>", "max": "<float>"},
+        "completion_tokens": {"median": "<float>", "min": "<int>", "max": "<int>"}
       }
     }
   }
