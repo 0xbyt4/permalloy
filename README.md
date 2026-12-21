@@ -103,10 +103,13 @@ this:
 2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
-4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), in forwards of 3 rows or more,
-   three large weights (`attn_qkv_gate`, `attn_q.` and the output head) run on the `dense_tile` kernel. This
-   kernel rounds the activations to 16-bit halfs. The kernel's own source note gives a KL divergence of 0.004
-   from the reference for the output head's logits. We did not measure this separately.
+4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
+   weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
+   these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
+   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.7 GB of
+   memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
+   on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
+   divergence of 1.3e-3 over 643 rows.
 
 The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
@@ -176,7 +179,7 @@ measure them again on the release build and give these conditions with each numb
   depends on the prompt length: a short prompt pays a fixed cost for each forward, a long one does not.
 - Memory footprint: the context size (`--ctx`), the number of slots (`--slots`), the profile, the quant of
   the weights, whether the vision tower is loaded, and the counter that was read (footprint or resident
-  size). The `fast` profile keeps a repacked output head, and the context and slots set the size of the
+  size). The `fast` profile keeps a repacked output head and packed copies of the large weights, and the context and slots set the size of the
   caches.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation

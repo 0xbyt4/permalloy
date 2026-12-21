@@ -43,12 +43,15 @@ pub fn fast() bool {
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1.
+/// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1.
 pub const speed_profile = struct {
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
     pub const tile_min: usize = 3;
+    /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
+    /// and for a system whose Metal does not read them.
+    pub const mx = "auto";
     pub const rows: u8 = 6;
     pub const chain: f32 = 0.65;
     /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
@@ -122,6 +125,7 @@ pub const Tuning = struct {
     force_count: usize = 0,
     tile: ?[]const u8 = null,
     tile_min: usize = 1,
+    mx: ?[]const u8 = null,
     wide: usize = 0,
     repack: ?[]const u8 = null,
     copy_max: usize = 0,
@@ -142,6 +146,7 @@ pub const Tuning = struct {
             t.force_count = 1;
             t.tile = speed_profile.tile;
             t.tile_min = speed_profile.tile_min;
+            t.mx = speed_profile.mx;
             t.wide = speed_profile.wide;
             t.repack = speed_profile.repack;
         }
@@ -165,6 +170,7 @@ pub const Tuning = struct {
         }
         if (knob("OPENMX_TILE")) |v| t.tile = std.mem.span(v);
         if (knob("OPENMX_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
         if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -1233,6 +1239,8 @@ pub const Model = struct {
     windows: []Window,
     /// OPENMX_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
     repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
+    /// The weights that run packed (`mxTakes`); null: none.
+    mx: ?[]const u8 = null,
     /// The weights packed for the matrix units (`mxOf`), by where the file's stand, and their bytes
     /// and the time it took, the kernels' compiling included.
     mx_packed: std.AutoHashMapUnmanaged(HalfKey, Buf) = .empty,
@@ -1501,6 +1509,7 @@ pub const Model = struct {
         md.force_count = tuning.force_count;
         md.tile = tuning.tile;
         md.tile_min = tuning.tile_min;
+        md.mx = tuning.mx;
         md.wide = tuning.wide;
         if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
         if (knob("OPENMX_MOE_SMALL_TILE")) |v| {
@@ -1539,6 +1548,8 @@ pub const Model = struct {
         // Before the context is fitted: what it takes is not free.
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
+        try md.packWeights();
+        loadPhase("pack for the matrix units", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
@@ -1805,9 +1816,10 @@ pub const Model = struct {
     /// The fewest rows of a forward in which a packed weight took less time than the file's (OPENMX_AB in the running
     /// model, on 20 cores with matrix units), by parts of leaves; the others stay as they are.
     const mx_from = [_]struct { part: []const u8, rows: usize }{
-        .{ .part = "attn_qkv_gate", .rows = 1 }, .{ .part = "hc_", .rows = 3 },     .{ .part = "shexp", .rows = 3 },
-        .{ .part = "attn_q.", .rows = 3 },       .{ .part = "attn_output", .rows = 3 }, .{ .part = "output.weight", .rows = 3 },
-        .{ .part = "ssm_out", .rows = 4 },
+        .{ .part = "attn_qkv_gate", .rows = 1 }, .{ .part = "shexp", .rows = 2 },
+        .{ .part = "ssm_out", .rows = 2 },       .{ .part = "attn_q.", .rows = 2 },
+        .{ .part = "attn_output", .rows = 2 },   .{ .part = "output.weight", .rows = 2 },
+        .{ .part = "hc_", .rows = 3 },
     };
 
     /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "auto": by `mx_from`; "all": every
@@ -1823,11 +1835,31 @@ pub const Model = struct {
         return false;
     }
 
-    /// `wt` as the matrix units read it (kernels/mx_walk.h), packed the first time a program asks for it, or null where
+    /// Packs at load every weight that a forward of some rows runs packed, so that no request waits for it and the
+    /// context is fitted to the memory left.
+    fn packWeights(md: *Model) !void {
+        const list = md.mx orelse return;
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or isParam(name, t) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+            const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
+            if (mxTakes(list, leaf, max_rows)) _ = try md.mxOf(try md.weight(name), max_rows);
+        }
+        md.packReport(0);
+    }
+
+    fn packReport(md: *const Model, before: usize) void {
+        if (md.mx_bytes == before) return;
+        std.debug.print("packed {d} weights for the matrix units: {d:.0} MB beside the model's, {d:.2} s\n", .{ md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
+    }
+
+    /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
     fn mxOf(md: *Model, wt: Weight, m: usize) !?Weight {
-        const list = std.mem.span(knob("OPENMX_MX") orelse return null);
+        // An OPENMX_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return null;
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
@@ -1846,7 +1878,6 @@ pub const Model = struct {
             gop.value_ptr.* = buf;
             md.mx_bytes += size;
             md.mx_seconds += metal.hostSeconds() - start;
-            if (clock.on) std.debug.print("timing packed {s}: {d} weights, {d:.1} MB, {d:.3} s so far\n", .{ wt.leaf, md.mx_packed.count(), @as(f64, @floatFromInt(md.mx_bytes)) / 1e6, md.mx_seconds });
         }
         var out = wt;
         out.buf = gop.value_ptr.*;
@@ -2886,6 +2917,8 @@ pub const Model = struct {
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
         const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const packed_before = md.mx_bytes;
+        defer md.packReport(packed_before);
         var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
@@ -3752,6 +3785,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expect(plain.gpu_chain);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
+    try std.testing.expectEqualStrings(speed_profile.mx, plain.mx.?);
     // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
     try std.testing.expectEqual(@as(usize, 0), plain.copy_max);
 
@@ -3809,8 +3843,8 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 1));
-    try std.testing.expect(!Model.mxTakes("auto", "ssm_out.weight", 3));
-    try std.testing.expect(Model.mxTakes("auto", "ssm_out.weight", 4));
+    try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 2));
+    try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 3));
     try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
     try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
     try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));

@@ -190,7 +190,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     }
     model.Model.loadPhase("vision tower", &phase);
     if (model.fast()) {
-        std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
+        std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows for the weights not packed, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
             model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
     } else std.debug.print("profile exact\n", .{});
