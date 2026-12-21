@@ -120,7 +120,7 @@ pub const Device = struct {
             if (resident != null) {
                 msg(void, resident, "requestResidency", .{});
                 if (@import("model.zig").knob("OPENMX_SET_ON_QUEUE") != null) msg(void, queue, "addResidencySet:", .{resident});
-                (try std.Thread.spawn(.{}, stayResident, .{})).detach();
+                if (@import("model.zig").knob("OPENMX_ASK_ONCE") == null) (try std.Thread.spawn(.{}, stayResident, .{})).detach();
             }
         };
         return .{ .dev = dev, .queue = queue };
@@ -345,6 +345,11 @@ pub const Commands = struct {
         msg(void, self.enc, "setBuffer:offset:atIndex:", .{ b.id, offset, index });
     }
 
+    /// The buffer already at `index`, from another offset.
+    pub fn setOffset(self: Commands, offset: usize, index: usize) void {
+        msg(void, self.enc, "setBufferOffset:atIndex:", .{ offset, index });
+    }
+
     pub fn setBytes(self: Commands, bytes: []const u8, index: usize) void {
         msg(void, self.enc, "setBytes:length:atIndex:", .{ bytes.ptr, bytes.len, index });
     }
@@ -355,6 +360,11 @@ pub const Commands = struct {
             Size{ .w = groups[0], .h = groups[1], .d = groups[2] },
             Size{ .w = group[0], .h = group[1], .d = group[2] },
         });
+    }
+
+    /// `dispatch` with the threadgroups the GPU finds in `b` at `offset` (three u32) once it gets there.
+    pub fn dispatchFrom(self: Commands, b: Buffer, offset: usize, group: [3]usize) void {
+        msg(void, self.enc, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", .{ b.id, offset, Size{ .w = group[0], .h = group[1], .d = group[2] } });
     }
 
     /// In a `concurrent` encoder: the dispatches after this one wait for those before it and see their writes.
