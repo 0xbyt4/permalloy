@@ -1,5 +1,5 @@
 #!/bin/sh
-# Mega test 2: Mote against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
+# Mega test 2: openmx against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
 # vision tower beside the pack, if there is one, against transformers' own (tests/vision.py).
 #
 #   tests/model.sh <model.gguf> [mlx-serve binary]

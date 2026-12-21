@@ -1,8 +1,8 @@
-"""Mega test 3: the chat endpoint end to end, against a running Mote.
+"""Mega test 3: the chat endpoint end to end, against a running openmx server.
 
     python3 -I tests/api.py <port> <context tokens the server was started with> <the server's log>
 
-A second Mote started with --no-mtp listens on the next port.
+A second openmx server started with --no-mtp listens on the next port.
 """
 
 import base64

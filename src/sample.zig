@@ -46,7 +46,7 @@ pub const max_cands = 64;
 /// A step of the sampler chain, as llama.cpp's `samplers` names them.
 pub const Stage = enum { top_k, top_p, min_p, temperature };
 
-/// Mote's own order: top-k, then the temperature, then top-p over what top-k kept.
+/// openmx's own order: top-k, then the temperature, then top-p over what top-k kept.
 pub const mote_order = [_]Stage{ .top_k, .temperature, .top_p };
 
 pub const Sampler = struct {
@@ -410,7 +410,7 @@ test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's
     try std.testing.expectEqual(@as(usize, 3), s.cut(&cands, null).n);
 }
 
-test "Mote's order: top-k, the temperature, then top-p over what top-k kept" {
+test "openmx's order: top-k, the temperature, then top-p over what top-k kept" {
     const cands = testCands(64, 1);
     var s = Sampler{ .temperature = 0.5, .top_k = 20, .top_p = 0.95, .rng = .init(1) };
     // At temperature 0.5 the steps are two logits apart: two tokens hold 0.95 of the 20's mass.

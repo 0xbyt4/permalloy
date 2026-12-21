@@ -1,4 +1,4 @@
-//! The few OS services Mote needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
+//! The few OS services openmx needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -90,7 +90,7 @@ pub fn makeDirs(path: [:0]u8) void {
 }
 
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
-/// puts `bin/mote` beside `libexec/mote`, and `kernels/` is beside the binary, not the link.
+/// puts `bin/openmx` beside `libexec/openmx`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
     if (builtin.os.tag == .macos) {
         var n: u32 = buf.len;

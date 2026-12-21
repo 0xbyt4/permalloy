@@ -3,7 +3,7 @@
     python -I tests/vision.py <openmx binary> <mmproj.gguf>      with torch, transformers (qwen4_exp) and pillow
 
 Pictures made here go through `openmx tower` and through `Qwen4ExpVisionModel` holding the mmproj's tensors (as
-`openmx weights` decodes them), fed by the release's image processor within Mote's pixel bounds. Every row of every
+`openmx weights` decodes them), fed by the release's image processor within openmx's pixel bounds. Every row of every
 picture must point the way the reference's does: a cosine of 0.99 at least. They cover a picture taken as it is,
 one enlarged, one shrunk, and one under the least size.
 """
