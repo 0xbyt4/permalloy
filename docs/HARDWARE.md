@@ -36,7 +36,7 @@ Caching, no matrix units).
 | The GPU core count comes from the IOKit registry (`AGXAccelerator`, `gpu-core-count`). If the registry does not say, the count is 0. The decode attention then uses the minimum of 2 splits a KV head. | src/metal.zig:143-153, src/model.zig:1702-1703 | Fewer cores give fewer splits (clamped to 2..64) | verified on M5 Pro only |
 | Weights are memory-mapped and wrapped as no-copy Metal buffers. Windows are cut to `maxBufferLength`, rounded down to the page size, which is read at run time. | src/gguf.zig:169, src/gguf.zig:286, src/model.zig:1129-1130, src/metal.zig:192-196 | Same | verified on M5 Pro only |
 | The SIMD width is 32. | src/kernels.zig:16 | Same on all Apple GPUs (assumption of the code) | verified on M5 Pro only |
-| The CPU thread pool starts up to 15 workers (CPU count, at most 16, less the caller). | src/os.zig:157-161 | Fewer cores give fewer workers | verified on M5 Pro only |
+| CPU work that runs in parallel goes through GCD's `dispatch_apply`, which spreads it over the CPUs that macOS gives it. | src/os.zig:155-159 | Fewer cores give fewer parallel workers | verified on M5 Pro only |
 
 ### Kernel choice by GPU generation
 
@@ -84,7 +84,7 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 ## How to check a new Mac
 
 1. Run the kernel tests. They use synthetic weights and need no model file:
-   `OPENMX_KERNELS=$PWD/kernels zig test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
+   `OPENMX_KERNELS=$PWD/kernels zig test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O ReleaseFast -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO`
 2. Run the engine's `models` command with input from `/dev/null` (for example `out/openmx models </dev/null`). It
    prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
    command goes on to offer a download of more than 15 GB; the redirect skips that question.
