@@ -241,9 +241,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
     "completion_tokens": 120,
     "total_tokens": 151,
     "prompt_tokens_details": {"cached_tokens": 0}
-  }
+  },
+  "timings": {"cache_n": 0, "prompt_n": 31, "prompt_ms": 20.000, "prompt_per_second": 1550.000,
+              "predicted_n": 121, "predicted_ms": 1100.000, "predicted_per_second": 110.000}
 }
 ```
+
+(The numbers in this example are made up to show the shape.)
 
 - `id` is `chatcmpl-` and a request counter in hexadecimal. The counter starts again at each server start.
 - `reasoning_content` is there only when the thought is not empty.
@@ -254,6 +258,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `draft_n`, `draft_n_accepted`, `draft_repeat_n` and `draft_repeat_n_accepted` are not OpenAI fields. They
   are in `usage` only when the reply checked at least one draft. They mean the same as in the `timings` of
   [`/completion`](#post-completion). `draft_n_accepted / draft_n` is the share of drafts that the model kept.
+- `timings` is not an OpenAI field. It is the `timings` object of [`/completion`](#post-completion), with the
+  same fields and the same clock: `predicted_ms` starts after the prompt has run, so it does not count the
+  prompt, the HTTP exchange or the client. `predicted_n` counts the token that ended the reply, so it can be
+  one more than `completion_tokens`.
 
 `finish_reason`:
 
@@ -283,7 +291,7 @@ The events come in this order:
 4. One chunk per tool call, with `"delta":{"tool_calls":[{...}]}`. Each tool call comes whole in one chunk,
    with `index`, `id`, `type`, `function.name` and the complete `function.arguments`. The server does not
    stream the arguments in parts.
-5. A last chunk with `"delta":{}` and `finish_reason` set.
+5. A last chunk with `"delta":{}` and `finish_reason` set. It also has `timings` (see above), after `choices`.
 6. With `include_usage`: a chunk with `"choices":[]` and `usage`.
 7. `data: [DONE]`.
 
