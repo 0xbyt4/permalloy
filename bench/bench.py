@@ -1396,8 +1396,14 @@ def main(argv=None):
         results = {}
         for name in chosen:
             runs = []
+            w = all_workloads[name]
+            if args.warmup and w["extra"].get("tools") and not (w.get("agent") or w.get("turns")):
+                # The tools' block stands ahead of the tag, so a server's cache keeps it. Were it read by run 0's
+                # prompt-only request and not by the full one, the reply's time would come out too short.
+                client.stream_chat(
+                    request_body(w, tag_for(args.tag, name, "warmup", "probe"), args.model, args.seed, 1, sampling(args), args.thinking)
+                )
             for run in range(args.runs):
-                w = all_workloads[name]
                 if w.get("agent"):
                     r = measure_agent(client, w, run, args, log)
                     log(

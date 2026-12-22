@@ -24,7 +24,7 @@ const usage =
     \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--port N] [--slots N]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
     \\         --slots: conversations the API keeps, each a whole context's memory: 1 to 4, 4 unless given
-    \\         --no-warm: no sweep of the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
+    \\         --no-warm: no sweep of the n-gram table into the file cache after the load, which a machine with room for it does (or OPENMX_NO_WARM set)
     \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
     \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
     \\                       under exact, drafts copied from the text may fill up to 8 rows; 1: no drafting, as --no-mtp
@@ -387,7 +387,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
         const left = ids.items.len - at;
         const n = if (left > printed) @min(rows, md.chunk_rows, left - printed) else if (chunks) 1 else @min(rows, left);
         t0 = os.nowNs();
-        try md.forward(&st, ids.items[at..][0..n], 0, false);
+        try md.forward(&st, ids.items[at..][0..n], 0, left <= printed);
         std.debug.print("forward {d} rows: {d:.1} ms\n", .{ n, os.msSince(t0) });
         if (left <= printed) for (0..n) |m| {
             if (drafts) {

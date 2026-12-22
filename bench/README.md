@@ -15,8 +15,9 @@ other engines on the same prompts. It needs only Python 3 and its standard libra
 
 3. Read the progress lines on standard error. Read the full result in `result.json`.
 
-The tool sends 2 requests per run of most workloads, 3 per run of `agent`, 3 runs per workload and 1 warm-up
-request: 40 requests with the defaults. It runs one request at a time.
+The tool sends 2 requests per run of most workloads, 3 per run of `agent`, 3 runs per workload, 1 warm-up
+request, and 1 ahead of `copy` and of `mixed` so that the tools' block is in the cache for all their runs: 42 requests
+with the defaults. It runs one request at a time.
 
 Useful options (run `--help` for all of them):
 
