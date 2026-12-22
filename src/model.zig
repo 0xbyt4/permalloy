@@ -235,6 +235,8 @@ pub const Trial = struct {
     /// The variants' logits, `max_rows` rows each: compared once all have run, for the GPU not to idle ahead of one.
     got: []f32 = &.{},
     samples: std.ArrayList(Sample) = .empty,
+    /// Pairs left out: a buffer of one of the two forwards had no GPU stamps.
+    lost: usize = 0,
     /// Rows of logits compared, and those not the same bits; the widest gap; the sum of the rows' KL from the plain
     /// forward's distribution, and the rows whose best token is another one.
     compared: []u64,
@@ -336,6 +338,26 @@ pub const Trial = struct {
         return .{ .kl = kl, .same_best = ia == ib };
     }
 
+    /// Adds a pass of `ms` GPU time, or counts it as lost where its buffers had no stamps.
+    fn keep(samples: anytype, gpa: std.mem.Allocator, lost: *usize, ms: ?f64, blank: anytype) !void {
+        var s = blank;
+        s.ms = ms orelse {
+            lost.* += 1;
+            return;
+        };
+        try samples.append(gpa, s);
+    }
+
+    /// The plain pass's time for the samples from `from` on, which are lost with it where it had none.
+    fn pair(samples: anytype, from: usize, lost: *usize, base: ?f64) void {
+        if (base) |ms| {
+            for (samples.items[from..]) |*s| s.base = ms;
+        } else {
+            lost.* += samples.items.len - from;
+            samples.shrinkRetainingCapacity(from);
+        }
+    }
+
     /// The mean of the middle 80% of `x` (sorted in place) and its standard error.
     fn middle(x: []f64) [2]f64 {
         std.mem.sort(f64, x, {}, std.sort.asc(f64));
@@ -352,6 +374,7 @@ pub const Trial = struct {
 
     /// Every forward since the load, by variant and rows.
     fn report(t: *Trial, gpa: std.mem.Allocator) !void {
+        if (t.lost > 0) std.debug.print("ab: {d} pairs left out, without GPU stamps\n", .{t.lost});
         for (t.variants, 0..) |set, v| {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
@@ -468,6 +491,8 @@ pub const HeadTrial = struct {
     variants: []const []const Trial.Setting,
     programs: [][Program.count]?[]const Step,
     samples: std.ArrayList(Sample) = .empty,
+    /// As `Trial.lost`.
+    lost: usize = 0,
     /// The passes just run, the plain one first; `waits`: the trunk has not run since.
     dists: []Dist,
     waits: bool = false,
@@ -546,6 +571,7 @@ pub const HeadTrial = struct {
     fn report(t: *HeadTrial, gpa: std.mem.Allocator) !void {
         const n = t.stood[0][0].items.len;
         if (n < 5) return;
+        if (t.lost > 0) std.debug.print("headab: {d} pairs left out, without GPU stamps\n", .{t.lost});
         std.debug.print("headab 0: {d} passes, a draft stands {d:.4} exact, {d:.4} lenient\n", .{ n, mean(t.stood[0][0].items)[0], mean(t.stood[1][0].items)[0] });
         for (t.variants, 0..) |set, v| {
             var base: std.ArrayList(f64) = .empty;
@@ -672,6 +698,8 @@ pub const Clock = struct {
     const names = [_][]const u8{ "decode", "prefill", "mtp-head", "wide" };
     on: bool = false,
     forwards: [4]u64 = @splat(0),
+    /// Forwards in none of the numbers by kind but the time ahead of the encoding: a buffer had no GPU stamps.
+    unstamped: [4]u64 = @splat(0),
     rows: [4]u64 = @splat(0),
     prep_ns: [4]u64 = @splat(0),
     ngrams_ns: [4]u64 = @splat(0),
@@ -1944,7 +1972,7 @@ pub const Model = struct {
     step_trial: ?StepTrial = null,
     /// OPENMX_HEAD_AB (`HeadTrial`).
     head_trial: ?HeadTrial = null,
-    last_gpu: f64 = 0,
+    last_gpu: ?f64 = null,
     last_run: f64 = 0,
     pq_log: bool = false,
     short_check: bool = false,
@@ -3400,6 +3428,7 @@ pub const Model = struct {
         const names = Clock.names;
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
+            if (t.unstamped[k] > 0) std.debug.print("timing {s}: {d} forwards left out, without GPU stamps\n", .{ name, t.unstamped[k] });
             if (n == 0) continue;
             std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each, {d:.0} of them behind a barrier\n", .{
                 name,                n,                  per(t.rows[k], n),  ms(t.prep_ns[k], n),  ms(t.ngrams_ns[k], n),   ms(t.embd_ns[k], n),   ms(t.encode_ns[k], n),
@@ -3670,29 +3699,36 @@ pub const Model = struct {
             md.stageAhead(st, drawn[k].id);
             if (drawn[k].more == 0) break;
         }
-        if (clock.on) {
+        if (clock.on) timing: {
             const t_end = os.nowNs();
             const woke = metal.hostSeconds();
             if (polled) for (passes[0..made]) |p| try p.spin();
             const kind = Clock.kind(.chain_short);
+            var stamps: [slots - 1]metal.Times = undefined;
+            var gpu: f64 = 0;
+            for (passes[0..made], stamps[0..made]) |p, *t| {
+                t.* = p.times() orelse {
+                    clock.unstamped[kind] += made;
+                    break :timing;
+                };
+                gpu += t.gpu();
+            }
             clock.forwards[kind] += made;
             clock.rows[kind] += made;
             clock.encode_ns[kind] += t_commit - t_draft;
             clock.wait_ns[kind] += t_end - t_commit;
             clock.run_ns[kind] += t_end - t_draft;
             clock.cmdbufs[kind] += picks.len;
-            var gpu: f64 = 0;
-            for (passes[0..made]) |p| gpu += p.gpuSeconds();
             clock.gpu_ns[kind] += @intFromFloat(gpu * 1e9);
-            for (passes[0..made], clock.link_ns[0..made], clock.links[0..made]) |p, *ns, *count| {
-                ns.* += @intFromFloat(p.gpuSeconds() * 1e9);
+            for (stamps[0..made], clock.link_ns[0..made], clock.links[0..made]) |t, *ns, *count| {
+                ns.* += @intFromFloat(t.gpu() * 1e9);
                 count.* += 1;
             }
-            const first = passes[0].times();
+            const first = stamps[0];
             clock.sched_ns[kind] += @intFromFloat(@max(0, first.gpu_start - committed) * 1e9);
             clock.driver_ns[kind] += @intFromFloat(@max(0, first.gpu_start - first.kernel_start) * 1e9);
-            clock.wake_ns[kind] += @intFromFloat(@max(0, woke - passes[made - 1].times().gpu_end) * 1e9);
-            for (1..made) |k| clock.between_ns[kind] += @intFromFloat(@max(0, passes[k].times().gpu_start - passes[k - 1].times().gpu_end) * 1e9);
+            clock.wake_ns[kind] += @intFromFloat(@max(0, woke - stamps[made - 1].gpu_end) * 1e9);
+            for (1..made) |k| clock.between_ns[kind] += @intFromFloat(@max(0, stamps[k].gpu_start - stamps[k - 1].gpu_end) * 1e9);
             const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
             if (extra > 1_000_000) clock.slow[kind] += 1;
             clock.worst_ns[kind] = @max(clock.worst_ns[kind], extra);
@@ -3721,7 +3757,7 @@ pub const Model = struct {
         const keep = md.head_keep;
         const from = t.samples.items.len;
         errdefer t.samples.shrinkRetainingCapacity(from);
-        var base: f64 = 0;
+        var base: ?f64 = null;
         // A pass ahead of the timed ones, for the first of them to follow one as the others do.
         for (0..order.len + 1) |i| {
             const v = if (i == 0) 0 else order[i - 1];
@@ -3749,9 +3785,9 @@ pub const Model = struct {
                 }
             };
             t.dists[v] = HeadTrial.cut(md.shortRow(st), Place{ .md = md, .st = st }, Place.id, false);
-            if (v == 0) base = md.last_gpu else try t.samples.append(md.gpa, .{ .variant = v - 1, .base = 0, .ms = md.last_gpu });
+            if (v == 0) base = md.last_gpu else try Trial.keep(&t.samples, md.gpa, &t.lost, md.last_gpu, HeadTrial.Sample{ .variant = v - 1, .base = 0, .ms = 0 });
         }
-        for (t.samples.items[from..]) |*x| x.base = base;
+        Trial.pair(&t.samples, from, &t.lost, base);
         t.waits = true;
     }
 
@@ -4090,7 +4126,7 @@ pub const Model = struct {
         if (t.got.len == 0) t.got = try md.gpa.alloc(f32, t.variants.len * most);
         const total = t.variants.len + 1;
         const base = t.samples.items.len;
-        var gpu: f64 = 0;
+        var gpu: ?f64 = null;
         var wall: f64 = 0;
         // The plain forward first, for its logits, then all of them for their times. In an order drawn anew: a forward's
         // time depends on the one before it, by up to 0.3 ms.
@@ -4125,13 +4161,11 @@ pub const Model = struct {
                 wall = md.last_run;
             } else {
                 @memcpy(t.got[(v - 1) * most ..][0..size], got);
-                try t.samples.append(md.gpa, .{ .rows = n, .variant = v - 1, .base = 0, .ms = md.last_gpu, .base_wall = 0, .wall = md.last_run });
+                try Trial.keep(&t.samples, md.gpa, &t.lost, md.last_gpu, Trial.Sample{ .rows = n, .variant = v - 1, .base = 0, .ms = 0, .base_wall = 0, .wall = md.last_run });
             }
         }
-        for (t.samples.items[base..]) |*s| {
-            s.base = gpu;
-            s.base_wall = wall;
-        }
+        for (t.samples.items[base..]) |*s| s.base_wall = wall;
+        Trial.pair(&t.samples, base, &t.lost, gpu);
         for (0..t.variants.len) |v| for (0..read) |r| {
             const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
             const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
@@ -4495,8 +4529,10 @@ pub const Model = struct {
                 cmds.commit();
                 try cmds.wait();
                 const timing = try tables[@backingInt(which)].getOrPutValue(md.gpa, step.name, .{});
-                timing.value_ptr.seconds += cmds.gpuSeconds();
-                timing.value_ptr.calls += 1;
+                if (cmds.gpuSeconds()) |sec| {
+                    timing.value_ptr.seconds += sec;
+                    timing.value_ptr.calls += 1;
+                }
                 cmds = md.dev.concurrent();
                 bound = .{};
             }
@@ -4546,16 +4582,29 @@ pub const Model = struct {
         const woke = metal.hostSeconds();
         const t_end = os.nowNs();
         md.last_run = @as(f64, @floatFromInt(t_end - t0)) / 1e6;
-        if (counted != null) {
-            // The times are there with the status.
-            if (clock.on or md.trial != null or md.head_trial != null) try cmds.spin();
+        // In the order of their commits; the times are read behind the status, which a poll does not wait for.
+        const parts = [_]?metal.Commands{ first, most, trunk, cmds };
+        var stamps: [parts.len]?metal.Times = @splat(null);
+        md.last_gpu = null;
+        if (clock.on or md.trial != null or md.head_trial != null) {
+            for (parts) |part| if (part) |p| try p.spin();
+            md.last_gpu = for (parts, &stamps) |part, *t| {
+                const p = part orelse continue;
+                t.* = p.times() orelse break null;
+            } else blk: {
+                var sum: f64 = 0;
+                for (stamps) |t| if (t) |x| {
+                    sum += x.gpu() * 1e3;
+                };
+                break :blk sum;
+            };
         }
-        md.last_gpu = cmds.gpuSeconds() * 1e3;
-        if (first) |f| md.last_gpu += f.gpuSeconds() * 1e3;
-        if (most) |f| md.last_gpu += f.gpuSeconds() * 1e3;
-        if (trunk) |f| md.last_gpu += f.gpuSeconds() * 1e3;
-        if (clock.on) {
+        if (clock.on) timing: {
             const k = Clock.kind(which);
+            const gpu = (md.last_gpu orelse {
+                clock.unstamped[k] += 1;
+                break :timing;
+            }) / 1e3;
             clock.forwards[k] += 1;
             clock.rows[k] += n;
             clock.encode_ns[k] += t_commit - t0;
@@ -4564,10 +4613,6 @@ pub const Model = struct {
             clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(most != null)) + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
             clock.dispatches[k] += dispatched;
             clock.barriers[k] += barriers;
-            var gpu = cmds.gpuSeconds();
-            if (first) |f| gpu += f.gpuSeconds();
-            if (most) |f| gpu += f.gpuSeconds();
-            if (trunk) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
             if (which == .wide) {
                 const w = &clock.wide[WideStats.bucket(out)];
@@ -4576,10 +4621,10 @@ pub const Model = struct {
                 w.out += out;
                 w.run_ns += t_end - t0;
                 w.gpu_ns += @intFromFloat(gpu * 1e9);
-                if (trunk != null) w.readout_ns += @intFromFloat(cmds.gpuSeconds() * 1e9);
+                if (trunk != null) w.readout_ns += @intFromFloat(stamps[3].?.gpu() * 1e9);
             }
-            const last = cmds.times();
-            const head = if (first) |f| f.times() else last;
+            const last = stamps[3].?;
+            const head = stamps[0] orelse last;
             const ns = struct {
                 fn of(sec: f64) u64 {
                     return if (sec > 0) @intFromFloat(sec * 1e9) else 0;
@@ -4589,9 +4634,9 @@ pub const Model = struct {
             clock.driver_ns[k] += ns(head.gpu_start - head.kernel_start);
             if (first != null) {
                 var end = head.gpu_end;
-                if (most) |f| {
-                    clock.between_ns[k] += ns(f.times().gpu_start - end);
-                    end = f.times().gpu_end;
+                if (stamps[1]) |t| {
+                    clock.between_ns[k] += ns(t.gpu_start - end);
+                    end = t.gpu_end;
                 }
                 clock.between_ns[k] += ns(last.gpu_start - end);
             }
@@ -4636,7 +4681,7 @@ pub const Model = struct {
             }
             cmds.commit();
             try cmds.wait();
-            t.* = cmds.gpuSeconds() * 1e3;
+            t.* = (cmds.gpuSeconds() orelse return std.debug.print("timing reference: left out, without GPU stamps\n", .{})) * 1e3;
         }
         var sorted = times;
         std.mem.sort(f64, &sorted, {}, std.sort.asc(f64));
@@ -5161,6 +5206,24 @@ test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
     try std.testing.expect(Model.ownWeight("1", "output.weight"));
     try std.testing.expect(Model.ownWeight("hc_,shexp", "hc_ffn_up.weight"));
     try std.testing.expect(!Model.ownWeight("hc_,shexp", "output.weight"));
+}
+
+test "a trial leaves out the pairs of which either forward had no GPU stamps, and counts them" {
+    const gpa = std.testing.allocator;
+    var samples: std.ArrayList(HeadTrial.Sample) = .empty;
+    defer samples.deinit(gpa);
+    var lost: usize = 0;
+    const blank = HeadTrial.Sample{ .variant = 0, .base = 0, .ms = 0 };
+    // A variant without stamps: the other one's pair stays.
+    try Trial.keep(&samples, gpa, &lost, 1.5, blank);
+    try Trial.keep(&samples, gpa, &lost, null, blank);
+    Trial.pair(&samples, 0, &lost, 1.25);
+    // The plain pass without them: both pairs go, the ones before stay.
+    try Trial.keep(&samples, gpa, &lost, 1.5, blank);
+    try Trial.keep(&samples, gpa, &lost, 1.5, blank);
+    Trial.pair(&samples, 1, &lost, null);
+    try std.testing.expectEqual(3, lost);
+    try std.testing.expectEqualSlices(HeadTrial.Sample, &.{.{ .variant = 0, .base = 1.25, .ms = 1.5 }}, samples.items);
 }
 
 test "OPENMX_AB's divergence: none for a shifted row, the closed form for two tokens" {
