@@ -12,7 +12,7 @@ run's: how often the pick changes, how far the pick's log-probability moves, and
 over the tokens both top 5 lists hold. Its ids file holds token ids separated by spaces (from the server's
 `POST /tokenize`). It loads the model once per run, one run at a time.
 
-`pq` reads a server log written with OPENMX_PQLOG=1 (bench build) and computes, for each verified draft, the
+`pq` reads a server log written with OPENMX_PQLOG=1 (bench build, `--profile fast --accept 0.5`) and computes, for each verified draft, the
 distribution the lenient acceptance rule actually draws from against the model's own (`sample.zig`
 `speculateAt`), and their total variation distance. The exact rule gives 0, and so do copied drafts, which fast
 holds to the exact rule. No model run is needed beyond the one
@@ -32,9 +32,10 @@ import os
 import subprocess
 import sys
 
-# The fast profile's lossy settings as bench knobs (src/model.zig speed_profile; docs/TUNING.md).
+# The lenient rule of `--accept 0.5`, and the repeat from which the fast profile holds a draft to the exact rule.
 LENIENT = 0.5
 REPEAT_RUN = 16
+# The fast profile's lossy settings as bench knobs (src/model.zig speed_profile; docs/TUNING.md).
 NUMERIC = [
     ("output head q4_1", {"OPENMX_REPACK": "out=q4_1"}),
     ("dense tiles from 3 rows", {"OPENMX_TILE": "attn_qkv_gate,attn_q.,output.weight", "OPENMX_TILE_MIN": "3"}),

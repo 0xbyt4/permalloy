@@ -5,7 +5,7 @@ const Pick = @import("model.zig").Pick;
 const isImage = @import("model.zig").isImage;
 const knob = @import("model.zig").knob;
 const fast = @import("model.zig").fast;
-const speed_lenient = @import("model.zig").speed_profile.lenient;
+const model = @import("model.zig");
 const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
 /// The bench build's OPENMX_LENIENT, OPENMX_LENIENT_REPEAT and OPENMX_LENIENT_TV, read once: null where the knob is
@@ -53,11 +53,11 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
-/// OPENMX_LENIENT (bench): the share of q a draft is held to in `speculate`, 1 where it is exact; the `fast` profile's
-/// is `model.speed_profile.lenient`.
+/// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or OPENMX_LENIENT (bench) where
+/// that is set.
 fn lenient() f32 {
     readKnobs();
-    return lenient_knob orelse if (fast()) speed_lenient else 1;
+    return lenient_knob orelse model.accept;
 }
 
 /// Candidates read back per token: the widest top-k there is.
@@ -683,37 +683,40 @@ test "the share of q: lenient for a draft that repeats nothing or little, all of
     try std.testing.expectEqual(@as(f32, 1), share(33));
 }
 
-test "the fast profile holds a draft to half of q, and to all of q once it goes on with a repeat of 16 tokens" {
-    const model = @import("model.zig");
-    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read };
+test "both profiles hold a draft to all of q; with --accept fast to that share, and to all of q once it goes on with a repeat of 16 tokens" {
+    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read, model.accept };
     defer {
         model.profile = before[0];
         lenient_knob = before[1];
         repeat_run_knob = before[2];
         knobs_read = before[3];
+        model.accept = before[4];
     }
     knobs_read = true;
     lenient_knob = null;
     repeat_run_knob = null;
-    model.profile = .fast;
-    try std.testing.expectEqual(@as(f32, 0.5), share(0));
-    try std.testing.expectEqual(@as(f32, 0.5), share(15));
+    for ([_]model.Profile{ .exact, .fast }) |p| {
+        model.profile = p;
+        try std.testing.expectEqual(@as(f32, 1), share(0));
+    }
+    model.accept = 0.7;
+    try std.testing.expectEqual(@as(f32, 0.7), share(0));
+    try std.testing.expectEqual(@as(f32, 0.7), share(15));
     try std.testing.expectEqual(@as(f32, 1), share(16));
-    model.profile = .exact;
-    try std.testing.expectEqual(@as(f32, 1), share(0));
 }
 
-test "a lenient knob that is set wins over the fast profile" {
-    const model = @import("model.zig");
-    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read };
+test "a lenient knob that is set wins over --accept, and a repeat knob over the fast profile" {
+    const before = .{ model.profile, lenient_knob, repeat_run_knob, knobs_read, model.accept };
     defer {
         model.profile = before[0];
         lenient_knob = before[1];
         repeat_run_knob = before[2];
         knobs_read = before[3];
+        model.accept = before[4];
     }
     knobs_read = true;
     model.profile = .fast;
+    model.accept = 0.5;
     lenient_knob = 1;
     repeat_run_knob = null;
     try std.testing.expectEqual(@as(f32, 1), share(0));
