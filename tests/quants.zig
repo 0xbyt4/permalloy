@@ -219,6 +219,50 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
     }
 }
 
+test "matvec reads the staged IQ grids as halfs without changing a weight: every entry of each grid equals the dequant kernel's, bit for bit" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(29);
+    const rng = prng.random();
+    const k = 512;
+    const n = 64;
+    const m = 8;
+    // Random blocks, 8192 lookups at 4 weights an entry (4096 at 8): several of each entry of the largest grid.
+    inline for ([_]GgmlType{ .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        const bytes = w.bytes()[0 .. kernels.rowBytes(ty, k) * n];
+        rng.bytes(bytes);
+        var at: usize = 0;
+        while (at < bytes.len) : (at += ty.blockBytes()) std.mem.writeInt(u16, bytes[at..][0..2], @bitCast(@as(f16, 0.0371)), .little);
+        const want = try g.dev.buffer(k * n * 4);
+        defer want.deinit();
+        try g.run(try g.ks.dequant(ty, k * n), &.{ w, want }, &.{ 0, 0 });
+        const x = try g.dev.buffer(m * k * 4);
+        defer x.deinit();
+        const o = try g.dev.buffer(m * n * 4);
+        defer o.deinit();
+        // An activation row of one 1 among zeros leaves that weight of each row.
+        var first: usize = 0;
+        while (first < k) : (first += m) {
+            const xv = x.as(f32)[0 .. m * k];
+            @memset(xv, 0);
+            for (0..m) |mi| xv[mi * k + first + mi] = 1;
+            try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, o }, &.{ 0, 0, 0 });
+            for (0..m) |mi| for (0..n) |r| {
+                const got = o.as(f32)[mi * n + r];
+                const ref = want.as(f32)[r * k + first + mi];
+                if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(ref))) {
+                    std.debug.print("{s} row {d} weight {d}: matvec {d} dequant {d}\n", .{ @tagName(ty), r, first + mi, got, ref });
+                    return error.TestUnexpectedResult;
+                }
+            };
+        }
+    }
+}
+
 test "qgemm equals a CPU dot product: every type, ragged rows and outputs, each activation" {
     const pool = metal.Pool.open();
     defer pool.close();
