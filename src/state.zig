@@ -1000,17 +1000,15 @@ pub const Slot = struct {
         const reused = if (!periodic and near >= 2) for (self.marks.items, 0..) |old, i| {
             if (!old.periodic) break self.marks.orderedRemove(i).state;
         } else null else null;
-        const m = Mark{ .pos = pos, .periodic = periodic, .state = reused orelse .{
-            .gdn = try md.dev.buffer(md.hp.gdnState()),
-            .hist = try md.dev.buffer(md.hp.histBytes()),
-        } };
+        const m = Mark{ .pos = pos, .periodic = periodic, .state = reused orelse try .init(md) };
+        errdefer m.state.deinit();
         if (state) |from| md.copyRecurrent(m.state, from) else try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
     }
 
     /// Keeps the recurrent state after the tokens the slot holds, a reply's: the oldest of two such marks gives its
     /// memory to this one.
-    pub fn markReply(self: *Slot, md: *model.Model) !void {
+    pub fn markReply(self: *Slot, md: anytype) !void {
         const pos = self.st.ids.items.len;
         var replies: usize = 0;
         for (self.marks.items) |m| replies += @intFromBool(m.reply);
@@ -1018,10 +1016,8 @@ pub const Slot = struct {
             if (m.reply) break self.marks.orderedRemove(i).state;
         } else null else null;
         // Periodic: the prompt-end marks' reuse in `mark` leaves it be.
-        const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = reused orelse .{
-            .gdn = try md.dev.buffer(md.hp.gdnState()),
-            .hist = try md.dev.buffer(md.hp.histBytes()),
-        } };
+        const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = reused orelse try .init(md) };
+        errdefer m.state.deinit();
         try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
         self.reply_mark = pos;
@@ -1033,8 +1029,7 @@ pub const Slot = struct {
     fn forkFrom(self: *Slot, md: *model.Model, from: *const Slot, keep: usize) !void {
         self.rewind(md, 0);
         for (self.marks.items) |m| {
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         self.marks.clearRetainingCapacity();
         // Tokens past a wide round's saved state are not settled yet.
@@ -1042,10 +1037,8 @@ pub const Slot = struct {
         var last: ?Mark = null;
         for (from.marks.items) |m| {
             if (m.pos > limit) break;
-            const copy = Mark{ .pos = m.pos, .periodic = m.periodic, .reply = m.reply, .state = .{
-                .gdn = try md.dev.buffer(md.hp.gdnState()),
-                .hist = try md.dev.buffer(md.hp.histBytes()),
-            } };
+            const copy = Mark{ .pos = m.pos, .periodic = m.periodic, .reply = m.reply, .state = try .init(md) };
+            errdefer copy.state.deinit();
             md.copyRecurrent(copy.state, m.state);
             try self.marks.append(gpa, copy);
             last = copy;
@@ -1059,8 +1052,7 @@ pub const Slot = struct {
     /// Back to no tokens and no marks, whatever the slot held.
     fn clear(self: *Slot, md: *model.Model) !void {
         for (self.marks.items) |m| {
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         self.marks.clearRetainingCapacity();
         self.wide_from = null;
@@ -1080,8 +1072,7 @@ pub const Slot = struct {
         self.dropPending(md);
         while (self.marks.items.len > 0 and self.marks.getLast().pos > keep) {
             const m = self.marks.pop().?;
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         if (self.st.ids.items.len <= keep) return;
         const m = self.marks.getLastOrNull();
@@ -2228,6 +2219,35 @@ fn forgetModel() !model.Model {
     return md;
 }
 
+test "a mark whose state cannot be copied leaves nothing behind: its memory is let go and the slot has no such mark" {
+    const Failing = struct {
+        dev: @import("gpu.zig").Device,
+        hp: struct {
+            pub fn gdnState(_: @This()) usize {
+                return 32 << 20;
+            }
+            pub fn histBytes(_: @This()) usize {
+                return 32 << 20;
+            }
+        } = .{},
+        pub fn copyState(_: *@This(), _: model.Recurrent, _: *const model.State) !void {
+            return error.GpuCommandFailed;
+        }
+        pub fn copyRecurrent(_: *@This(), _: model.Recurrent, _: model.Recurrent) void {}
+    };
+    var md = Failing{ .dev = try @import("gpu.zig").Device.init() };
+    var slot = Slot{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    defer slot.marks.deinit(gpa);
+    const before = md.dev.currentAllocatedSize();
+    for (0..8) |i| {
+        try std.testing.expectError(error.GpuCommandFailed, slot.mark(&md, true, 100 + i, null));
+        try std.testing.expectError(error.GpuCommandFailed, slot.markReply(&md));
+    }
+    try std.testing.expectEqual(@as(usize, 0), slot.marks.items.len);
+    // One pair of buffers may still be on its way out, not sixteen.
+    try std.testing.expect(md.dev.currentAllocatedSize() < before + (128 << 20));
+}
+
 /// A slot holding `ids`, with marks at `marks` and its own recurrent state, each filled with a byte of its own:
 /// a mark's its position, the slot's 0xff.
 fn forgetSlot(md: *model.Model, ids: []const u32, marks: []const usize) !Slot {
@@ -2269,8 +2289,7 @@ test "forget cuts each slot holding an image id back to its last mark before the
     var cache: Cache = .{ .md = &md, .interval = 8192 };
     defer for (&cache.slots) |*s| if (s.*) |*slot| {
         for (slot.marks.items) |m| {
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         slot.marks.deinit(gpa);
         slot.st.ids.deinit(gpa);
@@ -2323,8 +2342,7 @@ test "a request that names its slot runs there: a side request that shares most 
     var cache: Cache = .{ .md = &md, .interval = 8192, .count = 2 };
     defer for (&cache.slots) |*s| if (s.*) |*slot| {
         for (slot.marks.items) |m| {
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         slot.marks.deinit(gpa);
         slot.st.ids.deinit(gpa);
@@ -2364,8 +2382,7 @@ test "a side request under a conversation's opening runs in another slot with th
     var cache: Cache = .{ .md = &md, .interval = 8192, .count = 2 };
     defer for (&cache.slots) |*s| if (s.*) |*slot| {
         for (slot.marks.items) |m| {
-            m.state.gdn.deinit();
-            m.state.hist.deinit();
+            m.state.deinit();
         }
         slot.marks.deinit(gpa);
         slot.st.ids.deinit(gpa);

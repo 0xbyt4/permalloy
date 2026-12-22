@@ -112,6 +112,7 @@ pub const Device = struct {
     pub fn init() !Device {
         const dev = MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
         const queue = msg(Id, dev, "newCommandQueue", .{}) orelse return error.NoMetalDevice;
+        if (ends == null) ends = msg(Id, dev, "newSharedEvent", .{}) orelse return error.OutOfMemory;
         if (resident == null) if (objc_getClass("MTLResidencySetDescriptor")) |class| {
             const desc = msg(Id, msg(Id, class, "alloc", .{}), "init", .{});
             defer release(desc);
@@ -278,15 +279,26 @@ pub const Device = struct {
         const cb = msg(Id, self.queue, "commandBuffer", .{});
         const enc = msg(Id, cb, "blitCommandEncoder", .{});
         msg(void, enc, sel, args);
-        msg(void, enc, "endEncoding", .{});
-        msg(void, cb, "commit", .{});
-        msg(void, cb, "waitUntilCompleted", .{});
-        if (msg(usize, cb, "status", .{}) != 4) blit_failed.store(true, .release);
+        const cmds = Commands{ .cb = cb, .enc = enc, .at = nextEnd() };
+        cmds.commit();
+        cmds.wait() catch blit_failed.store(true, .release);
     }
 
     /// Whether a `copy` or a `zero` failed since this was last asked: neither raises it itself.
     pub fn copyFailed(_: Device) bool {
         return blit_failed.swap(false, .acq_rel);
+    }
+
+    /// Whether a command buffer whose wait ran out of time is still not over.
+    pub fn stillRunning(_: Device) bool {
+        var running = false;
+        for (&outlasted) |*o| if (o.* != null) {
+            if (msg(usize, o.*, "status", .{}) >= 4) {
+                release(o.*);
+                o.* = null;
+            } else running = true;
+        };
+        return running;
     }
 
     pub fn event(self: Device) !Event {
@@ -295,13 +307,13 @@ pub const Device = struct {
 
     pub fn commands(self: Device) Commands {
         const cb = msg(Id, self.queue, "commandBuffer", .{});
-        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoder", .{}) };
+        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoder", .{}), .at = nextEnd() };
     }
 
     /// `commands` whose dispatches may run alongside each other: those that must wait call `barrier` first.
     pub fn concurrent(self: Device) Commands {
         const cb = msg(Id, self.queue, "commandBuffer", .{});
-        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) };
+        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}), .at = nextEnd() };
     }
 };
 
@@ -364,13 +376,31 @@ pub const Event = struct {
     }
 };
 
-/// One command buffer with one compute encoder: encode dispatches, then `commit` (and `wait`).
 /// `Device.copyFailed`.
 var blit_failed: std.atomic.Value(bool) = .init(false);
 
+/// How long, in seconds, the GPU may take over one command buffer before its wait ends in error.GpuTimeout: many times
+/// the longest chunk forward's, also beside other programs on the GPU and with weights still to come from the disk.
+pub const patience = 120;
+
+/// The count the GPU raises at the end of every command buffer in turn, for `Commands.wait` to sleep on: a wait for a
+/// status alone (`waitUntilCompleted`) has no limit. The buffers are committed in the order they are made in.
+var ends: Id = null;
+var ends_made: std.atomic.Value(u64) = .init(0);
+
+fn nextEnd() u64 {
+    return ends_made.fetchAdd(1, .monotonic) + 1;
+}
+
+/// The command buffers whose wait ran out of time, kept until they are over (`Device.stillRunning`).
+var outlasted: [8]Id = @splat(null);
+
+/// One command buffer with one compute encoder: encode dispatches, then `commit` (and `wait`).
 pub const Commands = struct {
     cb: Id,
     enc: Id,
+    /// Its count on `ends`.
+    at: u64,
 
     pub fn setPipeline(self: Commands, p: Pipeline) void {
         msg(void, self.enc, "setComputePipelineState:", .{p.id});
@@ -414,6 +444,13 @@ pub const Commands = struct {
 
     pub fn commit(self: Commands) void {
         msg(void, self.enc, "endEncoding", .{});
+        msg(void, self.cb, "encodeSignalEvent:value:", .{ ends, self.at });
+        msg(void, self.cb, "commit", .{});
+    }
+
+    /// `commit` of a buffer nobody waits for, which may end after one committed later.
+    pub fn commitIdle(self: Commands) void {
+        msg(void, self.enc, "endEncoding", .{});
         msg(void, self.cb, "commit", .{});
     }
 
@@ -422,6 +459,7 @@ pub const Commands = struct {
         e.last += 1;
         msg(void, self.enc, "endEncoding", .{});
         msg(void, self.cb, "encodeSignalEvent:value:", .{ e.id, e.last });
+        msg(void, self.cb, "encodeSignalEvent:value:", .{ ends, self.at });
         msg(void, self.cb, "commit", .{});
         return e.last;
     }
@@ -437,7 +475,7 @@ pub const Commands = struct {
             }
             // A buffer that failed may never count.
             if (self.over()) return self.wait();
-            if (hostSeconds() - from > limit) return error.GpuTimeout;
+            if (hostSeconds() - from > limit) return self.outlast();
         }
     }
 
@@ -462,18 +500,51 @@ pub const Commands = struct {
         try self.wait();
     }
 
+    /// Sleeps until the buffer is over; the error it ended with is raised. error.GpuTimeout: `patience` ran out.
     pub fn wait(self: Commands) !void {
-        msg(void, self.cb, "waitUntilCompleted", .{});
+        return self.waitFor(patience);
+    }
+
+    pub fn waitFor(self: Commands, limit: f64) !void {
+        const from = hostSeconds();
+        try self.sleep(limit);
+        // The status comes some 0.05 ms after the count.
+        try self.spinFrom(from, limit);
+    }
+
+    /// Sleeps until the GPU is done with the buffer: its status may come later. A buffer that fails may raise no count,
+    /// so the status is looked at ten times a second.
+    pub fn sleep(self: Commands, limit: f64) !void {
+        const from = hostSeconds();
+        while (!self.over()) {
+            if (msg(bool, ends, "waitUntilSignaledValue:timeoutMS:", .{ self.at, @as(u64, @intFromFloat(@min(100, limit * 1e3))) })) return;
+            if (hostSeconds() - from > limit) return self.outlast();
+        }
+    }
+
+    /// OPENMX_SPIN: `wait` by polling the status, not by sleeping.
+    pub fn spin(self: Commands) !void {
+        return self.spinFrom(hostSeconds(), patience);
+    }
+
+    fn spinFrom(self: Commands, from: f64, limit: f64) !void {
+        while (!self.over()) {
+            for (0..64) |_| std.atomic.spinLoopHint();
+            if (hostSeconds() - from > limit) return self.outlast();
+        }
         if (msg(usize, self.cb, "status", .{}) != 4) { // MTLCommandBufferStatusCompleted
             std.debug.print("command buffer: {s}\n", .{utf8(msg(Id, msg(Id, self.cb, "error", .{}), "localizedDescription", .{}))});
             return error.GpuCommandFailed;
         }
     }
 
-    /// OPENMX_SPIN: `wait` by polling the status, not by sleeping in `waitUntilCompleted`.
-    pub fn spin(self: Commands) !void {
-        while (msg(usize, self.cb, "status", .{}) < 4) std.atomic.spinLoopHint();
-        if (msg(usize, self.cb, "status", .{}) != 4) return self.wait();
+    /// The buffer is still running: kept, for the next request to know (`Device.stillRunning`).
+    fn outlast(self: Commands) error{GpuTimeout} {
+        for (&outlasted) |*o| if (o.* == null) {
+            o.* = msg(Id, self.cb, "retain", .{});
+            break;
+        };
+        return error.GpuTimeout;
     }
 
     /// When the driver took the buffer and when the GPU ran it, valid after `wait`: host seconds on `hostSeconds`'s
