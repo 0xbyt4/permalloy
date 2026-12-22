@@ -80,6 +80,7 @@ You need the bench build, Python 3 with `numpy` and `mlx`, and 32 GB of free dis
 On an M5 Pro the texts take about 25 minutes, the dump 2, the targets 2 and the training 15. The training takes 11 GB of
 memory. Do not run it beside the engine.
 
-The measured head differs from these steps in one point: its training started from the original head at 8 bits, taken from
-another pack of the same model. `--start` takes such weights (safetensors, names without the block and `.weight`). A start
-from the pack's own 4-bit head works too, but we did not measure it to the end.
+The measured head differs from these steps in one point: its training started from the same head at 8 bits, taken from
+the `mtp.*` tensors of `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (revision `b2ba2a33a33b9885ec2795ad418bcf54735499d1`,
+Apache-2.0), not from the pack's 4-bit head. `--start` takes such weights: a safetensors file with the names of the head's
+tensors in the pack, without the block and `.weight`. The tool does not convert them.
