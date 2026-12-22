@@ -14,7 +14,8 @@ You can train the head's dense weights (52 million) to the pack's own model. The
   the hash of the pack that you load, the engine does not use the file.
 - If the file is missing, damaged or made for another pack, the pack's own head runs. One line of the log tells which head runs
   and why.
-- The model still checks every draft. With `OPENMX_LENIENT=1` the output keeps the model's distribution with either head.
+- The model still checks every draft. By the exact acceptance rule, the default, the head does not change the
+  output distribution.
 
 ## What it gives
 
@@ -29,8 +30,9 @@ error over the texts.
 | 8 replies to other kinds of prompts | 172.1 tok/s | 179.8 tok/s | +4.4% ± 0.8 | 2.51 to 2.64 |
 | 12 turns of tool conversations | 224.6 tok/s | 229.6 tok/s | +2.2% ± 0.9 | 3.70 to 3.80 |
 
-A pass of the head takes the same time as before (0.39 ms of GPU). With lenient acceptance the output stays as near to the
-model's distribution as with the pack's head: 4.7 to 4.9% total variation a token with both.
+A pass of the head takes the same time as before (0.39 ms of GPU). With the lenient acceptance
+rule at 0.5 (`--accept 0.5`) the output stays as near to the model's distribution as with the pack's head: 4.7 to 4.9%
+total variation a token with both.
 
 The training texts are 185 replies of the pack itself, 233,000 tokens: prose, explanations and code in several languages.
 Nothing else was used: no text by people except the prompts, and no other model's text. The replies came from the `fast`

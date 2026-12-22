@@ -19,7 +19,7 @@ const root = @import("root");
 pub const bench = if (@hasDecl(root, "bench_build")) root.bench_build else true;
 
 /// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
-/// `fast`: `speed_profile` applied at load, which is lossy.
+/// `fast`: `speed_profile` applied at load, which is lossy. Neither changes the rule by which drafts stand (`accept`).
 pub const Profile = enum {
     exact,
     fast,
@@ -44,14 +44,25 @@ pub fn fast() bool {
     return profile == .fast;
 }
 
+/// The share of the head's chance that a draft is held to when it is checked (`sample.share`): 1 is the exact rule, by
+/// which the tokens keep their distribution, a lower one lets more drafts stand and is lossy. `--accept` sets it for
+/// the `fast` profile, before `Model.load`. Exact unless asked for: at 0.5 a reply is about a tenth faster, and was not
+/// shown harmless (docs/TUNING.md).
+pub var accept: f32 = 1;
+
+/// The share an `--accept` value gives, above 0 and at most 1; null for any other text.
+pub fn parseAccept(text: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, text) catch return null;
+    return if (v > 0 and v <= 1) v else null;
+}
+
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
-/// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
+/// OPENMX_REPACK=out=q4_1 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
 /// OPENMX_MX=auto OPENMX_ROWS=8 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
 /// OPENMX_HEAD_SCREEN=32.
 pub const speed_profile = struct {
     /// Only where a head does not run in two stages (`Model.repackSpec`).
     pub const repack = "out=q4_1";
-    pub const lenient: f32 = 0.5;
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
     pub const tile_min: usize = 3;
     /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
@@ -75,7 +86,7 @@ pub const speed_profile = struct {
     /// the draw reads these alone. A draft stands as often: on held-out drafts 24 to 256 places all gave what the
     /// whole shortlist does, 0.668 at lenient checking.
     pub const head_keep: usize = 32;
-    /// Lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
+    /// With `accept` under 1, lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
     /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
     /// the next copy about twice as often (measured on a prompt whose thoughts tend to repeat).
@@ -5223,6 +5234,12 @@ test "a run profile is named exactly: exact or fast, nothing else" {
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("Fast"));
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("speed"));
     try std.testing.expectEqual(@as(?Profile, null), Profile.parse("fast "));
+}
+
+test "a share of --accept is above 0 and at most 1; drafts are held to all of the head's chance unless it is given" {
+    try std.testing.expectEqual(@as(f32, 1), accept);
+    for ([_][]const u8{ "1", "1.0", "0.7", "0.5", "0.01" }, [_]f32{ 1, 1, 0.7, 0.5, 0.01 }) |text, v| try std.testing.expectEqual(v, parseAccept(text).?);
+    for ([_][]const u8{ "", "0", "0.0", "-0.5", "1.01", "2", "nan", "inf", "-inf", "1e-60", "0,7", "70%", "exact" }) |text| try std.testing.expectEqual(@as(?f32, null), parseAccept(text));
 }
 
 test "the profile is exact until main sets it, in both builds; the product build's default is fast" {

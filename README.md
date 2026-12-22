@@ -95,7 +95,7 @@ openmx has two profiles. Select one with `--profile`:
 | `fast` (default) | lossy | you want the measured speed |
 | `exact` | the model's own output | you need output that no speed shortcut changes |
 
-"Lossy" means that the `fast` profile changes the output distribution of the model. Four parts of it do
+"Lossy" means that the `fast` profile changes the output distribution of the model. Three parts of it do
 this:
 
 1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
@@ -105,10 +105,8 @@ this:
    agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
    the best 32 scored again. It uses the file's head for the ids of the conversation that
    are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
-2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
-   the model's own distribution.
-3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
-4. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
+2. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
+3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
    weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
    these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
    they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.7 GB of
@@ -118,7 +116,13 @@ this:
 
 The other parts of the `fast` profile change only how many drafts run and where they come from. One of them is a
 draft head trained for the pack, if its file is beside the weights ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)). The engine
-verifies every draft. All numbers in [Measurements](#measurements) use the
+verifies every draft.
+
+Both profiles accept a draft by the exact rule, so drafts do not change the output distribution. `--accept` with a value
+below 1 selects a lenient rule for the `fast` profile: more drafts stand and replies are faster, but the output
+distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
+
+All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
 Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
 them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
@@ -128,6 +132,7 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 | Option | What it does |
 |---|---|
 | `--profile exact\|fast` | the profile; `fast` unless given |
+| `--accept S` | the share of the draft head's probability that a draft is held to, above 0 and at most 1; 1 (the exact rule) unless given. Under `--profile exact` only 1 is allowed |
 | `--port N` | the API port; 8080 unless given |
 | `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
@@ -154,7 +159,8 @@ We measured openmx on one machine only:
 - Machine: M5 Pro, 48 GB, macOS 27
 - Date: 2026-12-20
 - Model: Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with the BF16 n-gram table and the vision tower
-- Profile: `fast`
+- Profile: `fast`, with the lenient acceptance rule at 0.5, which was the default at that time (now `--accept 0.5`). With
+  the exact rule, today's default, replies are slower ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance))
 
 | What | Result |
 |---|---|

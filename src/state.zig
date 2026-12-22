@@ -1825,12 +1825,13 @@ test "copied drafts past the draft rows give the same greedy tokens in fewer for
 
 test "the product and the bench build decode the same tokens in the same forwards, under both profiles" {
     // Run in both builds (`./build.sh test` runs this file under each): the digests are constants, so a build whose
-    // decode differs fails here. Greedy and drawn, the fast profile's sampling and the exact one, copied drafts on.
-    const before = model.profile;
-    defer model.profile = before;
+    // decode differs fails here. Greedy and drawn, the exact rule and a lenient one, copied drafts on.
+    const before = .{ model.profile, model.accept };
+    defer model.profile, model.accept = before;
     var digest = std.hash.Wyhash.init(0);
     for ([_]model.Profile{ .exact, .fast }) |p| for ([_]f32{ 0, 1 }) |temperature| {
         model.profile = p;
+        model.accept = if (p == .fast) 0.5 else 1;
         var fm = RH.Fake{ .slots = model.slots, .copy_max = model.slots };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = temperature, .top_k = 0, .top_p = 1, .rng = .init(5) };

@@ -45,7 +45,7 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | Variable | Default | What it does | Output | `fast` |
 |---|---|---|---|---|
 | `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx` and `out` (the output head). | lossy | `out=q4_1`, or nothing where `OPENMX_SCREEN` and `OPENMX_HEAD_SCREEN` are in effect |
-| `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. | lossy below 1 | 0.5 |
+| `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. It wins over `--accept`, the option of both builds for the `fast` profile. See [Lenient acceptance](#lenient-acceptance). | lossy below 1 | 1, or the value of `--accept` |
 | `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
 | `OPENMX_LENIENT_TV` | unset | The most that a lenient row's draw may differ from the model's own distribution (total variation distance, 0 to 1). The lenient rule moves exactly as much probability as it adds to the chance that a draft stands; this caps that added chance on every row. Unset: no cap. When set, every lenient row draws one random number, so a run is not draw for draw the same as one without it, even at a large cap. | lossy, by at most this much a row (it limits `OPENMX_LENIENT`) | unset |
 | `OPENMX_MX` | unset | Weights that run on `mx_matvec` and `mx_hc` in forwards of 1 to 8 rows, where the matrix units multiply the weight's own 4-bit to 8-bit integers. `auto`: the weights, by row count, that ran faster so on an M5 Pro. `all`: every weight outside the expert banks that has a packed layout. Else: parts of weight names, separated by commas, where the part `auto` is the `auto` list (`none`: no weight has this name, so none). The load packs a copy of each weight with the same values, beside the original: 1.7 GB for the 35B model. Needs matrix units and Metal 4.1 (macOS 27); without them the engine uses `OPENMX_TILE` and the plain matvec, without a message. | not bit-identical to `exact`: the numbers add up in another order, and an activation keeps about 22 bits. Mean KL 7e-8 from the plain matvec with `all` (592 rows of logits, no best token changed). A row's result does not depend on the number of rows as long as the same weights are packed (tests/quants.zig) | `auto` |
@@ -66,11 +66,18 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
 | `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
 
-Four parts of the `fast` profile are known to change the output distribution: the output head (in two
-stages, or repacked), half activations on dense tiles (only where weights cannot run packed), lenient acceptance and wide copy rounds.
+Three parts of the `fast` profile are known to change the output distribution: the output head (in two
+stages, or repacked), half activations on dense tiles (only where weights cannot run packed) and wide copy rounds.
 The packed weights change the logits by rounding only. The `exact` profile does not use them, because it
 promises the results of the plain matvec. The other parts change only how many drafts
 run and where they come from; the engine verifies every draft.
+
+### Lenient acceptance
+
+By default the engine accepts drafts by the exact rule. `--accept 0.5` made replies faster: 192.3 tok/s against 172.0 tok/s
+with the exact rule, on prose and code (24 replies a side, trained draft head, M5 Pro). On 121 tasks with checkable answers
+it solved 85 and the exact rule 92; on the 39 extraction tasks among them it solved 22 and the exact rule 30. This does not
+prove harm, but the lenient rule was not shown harmless, so you must ask for it.
 
 ## Bench-only variables
 

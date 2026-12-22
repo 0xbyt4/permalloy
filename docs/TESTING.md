@@ -98,7 +98,7 @@ They write their logs to `/tmp/openmx-*.log`.
 
 ## Quality cost of the fast profile
 
-`tests/quality.py` measures what the lossy parts of `--profile fast` change, against the exact model.
+`tests/quality.py` measures what the lossy parts of `--profile fast` and the lenient rule of `--accept 0.5` change, against the exact model.
 It uses the bench build (`./build.sh bench`, `out/openmx-bench`).
 `python3 -I tests/test_quality.py` tests its arithmetic without a model, and `python3 -I tests/test_draft_head.py` the
 files that `tools/draft_head.py` reads and writes.
@@ -106,7 +106,7 @@ files that `tools/draft_head.py` reads and writes.
 | Command | What it measures |
 |---|---|
 | `tests/quality.py logits out/openmx-bench <model.gguf> <ids file> [rows]` | The output head in q4_1 and the dense tiles, alone and together, against the exact model on the same tokens: how often the top token changes, how far its log-probability moves, and a lower bound of the KL divergence over the top 5. It loads the model four times, one after the other. |
-| `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `OPENMX_PQLOG=1` and `--profile fast` sampling at a temperature above 0. |
+| `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `OPENMX_PQLOG=1` and `--profile fast --accept 0.5` sampling at a temperature above 0. |
 | `tests/quality.py rules <server log>` | On the same log: the exact rule, lenient 0.5, lenient with a cap on the distance (`OPENMX_LENIENT_TV`) and lenient only for drafts that the row gives a chance of 0.1 to 0.3 or more. For each: the chance that a draft stands, the distance from the model's draw, and the tokens a forward would bring against lenient 0.5. |
 | `tests/quality.py widetwin <server log>` | Wide copy rounds against the row family: top-token changes and KL divergence per row. The log comes from the bench build run with `OPENMX_WIDE_TWIN=1`. |
 
