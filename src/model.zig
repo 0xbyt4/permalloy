@@ -46,6 +46,7 @@ pub fn fast() bool {
 /// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
 /// OPENMX_HEAD_SCREEN=32.
 pub const speed_profile = struct {
+    /// Only where a head does not run in two stages (`Model.repackSpec`).
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
@@ -1807,14 +1808,14 @@ pub const Model = struct {
         loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
         loadPhase("map and touch the weights", &phase);
-        try md.repackWeights(tuning.repack orelse "");
+        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        try md.makeHeadScreen(tuning.head_keep);
+        loadPhase("the output head at 2 bits", &phase);
+        try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         try md.loadParams();
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
-        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
-        try md.makeHeadScreen(tuning.head_keep);
-        loadPhase("the output head at 2 bits", &phase);
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
@@ -1874,6 +1875,12 @@ pub const Model = struct {
     /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
     /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
+    /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
+    /// They read few of its rows, and the rare pass over all of them runs off the file's. A list that was `set` holds.
+    fn repackSpec(list: []const u8, set: bool, staged: bool) []const u8 {
+        return if (staged and !set) "" else list;
+    }
+
     fn repackWeights(md: *Model, spec: []const u8) !void {
         const Class = struct { name: []const u8, leaves: []const []const u8 };
         const classes = [_]Class{
@@ -4376,6 +4383,12 @@ test "the profile is exact until main sets it, in both builds; the product build
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
+}
+
+test "the profile's repacked output head is not made where the heads run in two stages, a list that is set is" {
+    try std.testing.expectEqualStrings("", Model.repackSpec(speed_profile.repack, false, true));
+    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec(speed_profile.repack, false, false));
+    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec("out=q4_1", true, true));
 }
 
 test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {

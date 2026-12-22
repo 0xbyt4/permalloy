@@ -103,8 +103,8 @@ this:
    top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
    other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
    agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
-   the best 32 scored again. It uses the repacked head for the ids of the conversation that
-   are not in its shortlist, and on other systems. This does not change the output distribution.
+   the best 32 scored again. It uses the file's head for the ids of the conversation that
+   are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
 2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
@@ -184,7 +184,7 @@ measure them again on the release build and give these conditions with each numb
   depends on the prompt length: a short prompt pays a fixed cost for each forward, a long one does not.
 - Memory footprint: the context size (`--ctx`), the number of slots (`--slots`), the profile, the quant of
   the weights, whether the vision tower is loaded, and the counter that was read (footprint or resident
-  size). The `fast` profile keeps a repacked output head and packed copies of the large weights, and the context and slots set the size of the
+  size). The `fast` profile keeps a 2-bit copy of the output head (or a repacked one) and packed copies of the large weights, and the context and slots set the size of the
   caches.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
