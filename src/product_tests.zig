@@ -8,5 +8,6 @@ test {
     _ = @import("behind.zig");
     _ = @import("http.zig");
     _ = @import("vision.zig");
+    _ = @import("units.zig");
     _ = @import("repack.zig");
 }

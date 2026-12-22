@@ -2689,6 +2689,45 @@ test "a dispatch that leaves out a buffer its kernel declares, or whose threadgr
     try std.testing.expectError(error.KernelTooLarge, g.run(.{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1 << 20, 1, 1 } }, &.{ b, b }, &.{ 0, 16 }));
 }
 
+test "the trial of the matrix units: every packed type agrees with the plain kernel, and a kernel that holds its results otherwise is found" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(23);
+    const k = 1024;
+    var weights: std.ArrayList(openmx.units.Weight) = .empty;
+    defer weights.deinit(gpa);
+    defer for (weights.items) |w| gpa.free(w.data);
+    inline for (packed_types) |ty| for ([_]usize{ 260, 512 }) |rows| for ([_]bool{ false, true }) |hc| {
+        if (hc and rows != 512) continue;
+        const bytes = try gpa.alloc(u8, kernels.rowBytes(ty, k) * rows);
+        const ref = try gpa.alloc(f32, k * rows);
+        defer gpa.free(ref);
+        try makeWeight(ty, prng.random(), k, rows, bytes, ref);
+        // A hyper-connection's rank is 256: the first of the same bytes.
+        try weights.append(gpa, .{ .ty = ty, .k = if (hc) 256 else k, .rows = rows, .data = bytes, .hc = hc });
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, 4, k, true));
+
+    // Each kernel with the elements of its result read in another order: the sources are the engine's but for that.
+    for ([_]struct { file: []const u8, from: []const u8, to: []const u8, name: []const u8 }{
+        .{ .file = "mx_coarse_matvec.metal", .from = "n + 16 * j", .to = "n + 16 * (1 - j)", .name = "2 bits" },
+        .{ .file = "gemm.metal", .from = "uint(at[0])", .to = "(uint(at[0]) ^ 4)", .name = "a chunk's product" },
+        .{ .file = "mx_matvec.metal", .from = "[s.m][s.n] =", .to = "[s.m][s.n ^ 4] =", .name = "q8_0" },
+        .{ .file = "mx_hc.metal", .from = "part[sg][s.m][s.n / 4] =", .to = "part[sg][s.m][(s.n / 4) ^ 1] =", .name = "q8_0" },
+    }) |swap| {
+        const other = try Gpu.init();
+        defer other.deinit();
+        const src = try other.ks.source(swap.file);
+        try std.testing.expect(std.mem.indexOf(u8, src, swap.from) != null);
+        try other.ks.sources.put(other.arena.allocator(), swap.file, try std.mem.replaceOwned(u8, other.arena.allocator(), src, swap.from, swap.to));
+        const found = try openmx.units.differs(gpa, &other.ks, weights.items, 4, k, true);
+        try std.testing.expectEqualStrings(swap.name, found orelse "none");
+    }
+}
+
 test "a weight at 2 bits: the packed values are near the rows, and the matvec multiplies the packed values, for a run of rows too" {
     const pool = metal.Pool.open();
     defer pool.close();

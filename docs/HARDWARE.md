@@ -38,6 +38,16 @@ Caching, no matrix units).
 | The SIMD width is 32. | src/kernels.zig:16 | Same on all Apple GPUs (assumption of the code) | verified on M5 Pro only |
 | CPU work that runs in parallel goes through GCD's `dispatch_apply`, which spreads it over the CPUs that macOS gives it. | src/os.zig:155-159 | Fewer cores give fewer parallel workers | verified on M5 Pro only |
 
+### Checks at load
+
+- Each step of a forward must bind every buffer that its kernel declares. If one is missing, the load fails with
+  `KernelBufferUnbound` and prints the kernel and the index.
+- Each step's threadgroup must be within what this GPU allows for that kernel, in threads and in threadgroup memory. If
+  it is not, the load fails with `KernelTooLarge`. Two kernels have a replacement and do not fail the load: `gdn_rank`
+  (then `gdn_step`) and `draft_pick` (then the CPU draws the drafts).
+- On a GPU with matrix units, the engine runs one small product of each form that uses them and compares it with the
+  plain kernel (src/units.zig). If one differs, it prints one line and does not use the matrix units in that process.
+
 ### Kernel choice by GPU generation
 
 | Assumption | Source | M1/M2 (gen < 15) | M3/M4 (gen 15-16) | Status |
@@ -75,11 +85,11 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 ## Known risks
 
-1. The threadgroup-size check before a dispatch is a `std.debug.assert` (src/model.zig:1400). The product and
-   bench builds use `ReleaseFast`, where the check is not done. If a pipeline on another GPU allows fewer threads
-   a threadgroup than the engine asks for, the dispatch is not caught there.
+1. If a pipeline on another GPU allows fewer threads a threadgroup than the engine asks for, the load fails with a
+   message that names the kernel (see "Checks at load"). No smaller threadgroup is tried, but for the two kernels
+   named there.
 2. The comment on `dynamicCaching` says M1 and M2 have smaller static threadgroup limits (src/metal.zig:155).
-   No kernel's threadgroup memory has been checked against an M1 or M2 limit.
+   The load compares each kernel's threadgroup memory with the GPU's limit. It has not run on an M1 or M2.
 3. The tensor-op kernels on GPUs without matrix units (see "Operating system and Metal") have not run on any
    such GPU.
 

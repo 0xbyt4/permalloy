@@ -10,6 +10,7 @@ const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const Behind = @import("behind.zig").Behind;
+const units = @import("units.zig");
 const root = @import("root");
 
 /// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
@@ -1869,6 +1870,8 @@ pub const Model = struct {
             if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
         }
         const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
+        const tuning = Tuning.resolve();
+        loadPhase("open the file and the GPU", &phase);
 
         md.* = .{
             .gpa = gpa,
@@ -1887,7 +1890,7 @@ pub const Model = struct {
             .head_ctl = try dev.hostBuffer(@sizeOf(Ctl)),
             .wide_ctl = try dev.hostBuffer(@offsetOf(Ctl, "ids")),
             .inv_freq = undefined,
-            .nax = dev.matrixUnits(),
+            .nax = undefined,
             .cores = dev.cores(),
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
@@ -1895,7 +1898,16 @@ pub const Model = struct {
             .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
-        const tuning = Tuning.resolve();
+        {
+            // The trial waits for Metal's compiler, and this for the disk: side by side.
+            const trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
+            defer if (trial) |t| t.join();
+            if (trial == null) md.tryUnits(tuning);
+            try md.wrapShards();
+            loadPhase("map and touch the weights", &phase);
+        }
+        md.nax = dev.matrixUnits();
+        loadPhase("wait for the trial of the matrix units", &phase);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
             md.draft_below = tuning.draft_below orelse draft_below_default;
@@ -1967,9 +1979,7 @@ pub const Model = struct {
         md.gdn_lazy = !turnedOff("OPENMX_GDN_LAZY");
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
-        loadPhase("open the file, the GPU and the settings", &phase);
-        try md.wrapShards();
-        loadPhase("map and touch the weights", &phase);
+        loadPhase("the settings", &phase);
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
@@ -2006,6 +2016,95 @@ pub const Model = struct {
             (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         }
         return md;
+    }
+
+    const RepackClass = struct {
+        name: []const u8,
+        leaves: []const []const u8,
+
+        fn has(c: RepackClass, leaf: []const u8) bool {
+            for (c.leaves) |l| if (std.mem.eql(u8, l, leaf)) return true;
+            return false;
+        }
+    };
+    const repack_classes = [_]RepackClass{
+        .{ .name = "hcup", .leaves = &.{ "hc_attn_up.weight", "hc_ffn_up.weight" } },
+        .{ .name = "hcdown", .leaves = &.{ "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" } },
+        .{ .name = "shexp", .leaves = &.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" } },
+        .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
+        .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
+        .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
+        .{ .name = "out", .leaves = &.{"output.weight"} },
+    };
+
+    /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, and what `spec` makes of it
+    /// (`repackWeights`).
+    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, out: *[3]quants.GgmlType) []const quants.GgmlType {
+        out[0] = own;
+        var n: usize = 1;
+        if (own == .f32 and std.mem.eql(u8, leaf, "ffn_gate_inp.weight")) {
+            out[n] = .bf16;
+            n += 1;
+        }
+        var pairs = std.mem.tokenizeScalar(u8, spec, ',');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse continue;
+            for (repack_classes) |c| if (repack.makes(ty) and std.mem.eql(u8, c.name, pair[0..eq]) and c.has(leaf)) {
+                out[@min(n, out.len - 1)] = ty;
+                n = @min(n + 1, out.len);
+            };
+        }
+        return out[0..n];
+    }
+
+    /// Runs each form the matrix units are to take here once against the plain kernels, and leaves the units to the end
+    /// of the process if one gives other numbers or does not run (src/units.zig). OPENMX_NO_UNITS (bench): leaves them.
+    fn tryUnits(md: *Model, tuning: Tuning) void {
+        if (!md.dev.matrixUnits()) return;
+        const from = os.nowNs();
+        const fault = if (knob("OPENMX_NO_UNITS") != null) "OPENMX_NO_UNITS" else md.unitsDiffer(tuning) catch |e| @errorName(e);
+        if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
+        if (fault) |what| {
+            std.debug.print("matrix units: a trial against the plain kernels failed ({s}): not used, a prompt is read slower\n", .{what});
+            md.dev.leaveUnits();
+        }
+    }
+
+    /// `units.differs` for the packed forms of the weights as they will run.
+    fn unitsDiffer(md: *Model, tuning: Tuning) !?[]const u8 {
+        const gpa = md.gpa;
+        const ker = &md.ker;
+        const hp = md.hp;
+        var forms: std.ArrayList(units.Weight) = .empty;
+        defer forms.deinit(gpa);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        if (tuning.mx) |list| for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or isParam(name, t)) continue;
+            const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
+            if (!mxTakes(list, leaf, max_rows)) continue;
+            var types: [3]quants.GgmlType = undefined;
+            for (typesOf(leaf, t.ty, tuning.repack orelse "", &types)) |ty| {
+                var w = units.Weight{ .ty = ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .data = t.data, .hc = std.mem.startsWith(u8, leaf, "hc_") and std.mem.endsWith(u8, leaf, "_up.weight") };
+                if (!ker.packs(ty, w.k)) continue;
+                const group = kernels.Kernels.mxGroup(ty, w.rows);
+                for (forms.items) |f| {
+                    if (f.ty == ty and f.hc == w.hc and kernels.Kernels.mxGroup(f.ty, f.rows) == group) break;
+                } else {
+                    if (ty != t.ty) {
+                        const n = units.taken(w) * (if (w.hc) hp.hc else 1) * w.k;
+                        const floats = try arena.allocator().alloc(f32, n);
+                        try quants.dequantize(t.ty, t.data[0 .. n / t.ty.blockElems() * t.ty.blockBytes()], floats);
+                        const made = try arena.allocator().alloc(u8, n / ty.blockElems() * ty.blockBytes());
+                        repack.quantize(ty, floats, made);
+                        w.data = made;
+                    }
+                    try forms.append(gpa, w);
+                }
+            }
+        };
+        return units.differs(gpa, ker, forms.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
     }
 
     /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
@@ -2065,16 +2164,6 @@ pub const Model = struct {
     }
 
     fn repackWeights(md: *Model, spec: []const u8) !void {
-        const Class = struct { name: []const u8, leaves: []const []const u8 };
-        const classes = [_]Class{
-            .{ .name = "hcup", .leaves = &.{ "hc_attn_up.weight", "hc_ffn_up.weight" } },
-            .{ .name = "hcdown", .leaves = &.{ "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" } },
-            .{ .name = "shexp", .leaves = &.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" } },
-            .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
-            .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
-            .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
-            .{ .name = "out", .leaves = &.{"output.weight"} },
-        };
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
         var jobs: std.ArrayList(RepackJob) = .empty;
@@ -2089,17 +2178,14 @@ pub const Model = struct {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.BadRepack;
             const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse return error.BadRepack;
             if (!repack.makes(ty)) return error.BadRepack;
-            const class = for (classes) |c| {
+            const class = for (repack_classes) |c| {
                 if (std.mem.eql(u8, c.name, pair[0..eq])) break c;
             } else return error.BadRepack;
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
                 if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
                 const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
-                const hit = for (class.leaves) |l| {
-                    if (std.mem.eql(u8, l, leaf)) break true;
-                } else false;
                 const n: usize = @intCast(t.elems());
-                if (!hit or t.ty == ty or t.dims[0] % ty.blockElems() != 0 or t.dims[0] % t.ty.blockElems() != 0) continue;
+                if (!class.has(leaf) or t.ty == ty or t.dims[0] % ty.blockElems() != 0 or t.dims[0] % t.ty.blockElems() != 0) continue;
                 // A large tensor in pieces of whole blocks of both types, so that the cores share it.
                 const piece: usize = 1 << 20;
                 var from: usize = 0;
@@ -4865,6 +4951,14 @@ test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_ffn_up.weight", 1));
     try std.testing.expect(!Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 1));
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
+}
+
+test "the types a weight may run as: the file's, a router of floats as bf16, and what a list makes of it" {
+    var types: [3]quants.GgmlType = undefined;
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", &types));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {

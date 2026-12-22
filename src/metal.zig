@@ -85,6 +85,9 @@ pub const Size = extern struct { w: usize, h: usize, d: usize };
 
 pub const Macro = struct { name: []const u8, value: i64 };
 
+/// `Device.leaveUnits`.
+var units_left = false;
+
 /// Every buffer of the process, kept resident (macOS 15 on, else null). The system otherwise lets go of a buffer's
 /// memory a second or two after its last use, and the next forward waits a third of a second to get the weights'
 /// back. It lets go after GPU idle despite the standing request, so a thread asks again every second, as MLX's
@@ -161,9 +164,14 @@ pub const Device = struct {
         return self.gpuGen() >= 15;
     }
 
-    /// Whether the GPU has the matrix units the chunk family's kernels run on: generation 17 (M5) on.
+    /// Whether the kernels of the matrix units run: generation 17 (M5) on, until `leaveUnits`.
     pub fn matrixUnits(self: Device) bool {
-        return self.gpuGen() >= 17;
+        return self.gpuGen() >= 17 and !units_left;
+    }
+
+    /// No matrix units from here on, in this process (src/units.zig).
+    pub fn leaveUnits(_: Device) void {
+        units_left = true;
     }
 
     pub fn maxBufferLength(self: Device) usize {

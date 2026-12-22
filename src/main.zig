@@ -18,6 +18,7 @@ pub const model = @import("model.zig");
 pub const state = @import("state.zig");
 pub const sample = @import("sample.zig");
 pub const vision = @import("vision.zig");
+pub const units = @import("units.zig");
 const models = @import("models.zig");
 const out = os.out;
 
