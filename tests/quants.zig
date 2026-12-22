@@ -2853,7 +2853,7 @@ test "a polled command buffer's results are there at the event, and keep_awake s
         try behind.wait();
         work.keep();
         while (!work.over()) std.atomic.spinLoopHint();
-        try std.testing.expect(behind.times().gpu_start >= work.times().gpu_end);
+        try std.testing.expect(behind.times().?.gpu_start >= work.times().?.gpu_end);
         try work.close();
     }
 }
