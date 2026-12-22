@@ -23,17 +23,6 @@ pub fn writeAll(fd: c_int, bytes: []const u8) void {
     }
 }
 
-/// Fills `bytes` from `fd`: false when it ends first.
-pub fn readAll(fd: c_int, bytes: []u8) bool {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const n = std.c.read(fd, bytes.ptr + done, bytes.len - done);
-        if (n <= 0) return false;
-        done += @intCast(n);
-    }
-    return true;
-}
-
 pub fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);

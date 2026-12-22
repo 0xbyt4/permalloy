@@ -46,10 +46,6 @@ Useful options (run `--help` for all of them):
 
 All prompts are written for this tool and are in `bench.py`.
 
-With the environment variable `OPENMX_BENCH_PROMPTS` set to a JSON file (a list of `{"content": ..., "max_tokens": ...}`),
-`--workloads prompts` runs each of its prompts in turn as a workload `prompts.<index>`, the model thinking
-(`max_tokens` 1024 when not given).
-
 | Name | Request | Reply limit | What it shows |
 |---|---|---|---|
 | `prose` | A short story to write | 512 tokens | Plain text generation. |

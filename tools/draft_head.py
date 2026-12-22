@@ -80,7 +80,7 @@ class Pack:
         raise ValueError('the pack has no draft head')
 
     def fingerprint(self):
-        """src/model.zig `HeadPatch.fingerprint`"""
+        """src/model.zig `TrainedHead.fingerprint`"""
         prefix, h = self.head_prefix(), hashlib.sha256()
         for name, (dims, ty, _, _) in self.tensors.items():
             if name.startswith(prefix):
@@ -482,7 +482,7 @@ def train(a):
 # --- the file ---------------------------------------------------------------------------------------------------------
 
 def write_head(path, fingerprint, tensors):
-    """`tensors`: (name past the head's block, type id, elements, bytes). src/model.zig `HeadPatch.parse` reads it."""
+    """`tensors`: (name past the head's block, type id, elements, bytes). src/model.zig `TrainedHead.parse` reads it."""
     with open(path, 'wb') as f:
         f.write(struct.pack('<I', HEAD_MAGIC) + fingerprint + struct.pack('<I', len(tensors)))
         for name, ty, count, data in tensors:
