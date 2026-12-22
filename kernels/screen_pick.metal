@@ -1,6 +1,7 @@
 // The ids worth an exact score, from a coarse score of every id (src/model.zig `Screen`): for each row, the KEEP ids or
 // fewer with the best coarse scores. They are cut at a step of a scale of BINS steps of 1/4 below the row's maximum: the
-// lowest step with at most KEEP ids at or above it. An id under the scale has a chance of under 1e-6 of the best one's.
+// lowest step with at most KEEP ids at or above it; where the first step alone holds more, its first KEEP ids, which one
+// thread takes. An id under the scale has a chance of under 1e-6 of the best one's.
 // Places left over repeat the first id. most[M, VOCAB / 32]: the largest score of every 32 ids, by which most ids are
 // passed over unread. One threadgroup a row.
 // Macros: VOCAB, KEEP.
@@ -18,6 +19,7 @@ kernel void screen_pick(const device float *coarse [[buffer(0)]], device uint *l
     threadgroup atomic_uint bins[BINS];
     threadgroup atomic_uint got;
     threadgroup uint least;
+    threadgroup bool crowded;
     const uint threads = group_size.x;
     const device float *x = coarse + size_t(at.x) * VOCAB;
     const device float *spans = most + size_t(at.x) * SPANS;
@@ -44,12 +46,23 @@ kernel void screen_pick(const device float *coarse [[buffer(0)]], device uint *l
             held += atomic_load_explicit(&bins[b], memory_order_relaxed);
             if (held > KEEP) break;
         }
-        least = b;
+        least = max(b, 1u);
+        crowded = b == 0;
         atomic_store_explicit(&got, 0, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float under = least;
-    for (uint s = sg; s < SPANS; s += sgs) {
+    if (crowded) {
+        if (tid == 0) {
+            uint held = 0;
+            for (uint s = 0; s < SPANS && held < KEEP; s++) {
+                if ((top - spans[s]) * 4 >= under) continue;
+                for (uint i = s * SPAN; i < min(s * SPAN + SPAN, uint(VOCAB)) && held < KEEP; i++)
+                    if ((top - x[i]) * 4 < under) ids[held++] = i;
+            }
+            atomic_store_explicit(&got, held, memory_order_relaxed);
+        }
+    } else for (uint s = sg; s < SPANS; s += sgs) {
         const uint i = s * SPAN + lane;
         if ((top - spans[s]) * 4 >= under || i >= VOCAB) continue;
         if ((top - x[i]) * 4 < under) ids[atomic_fetch_add_explicit(&got, 1, memory_order_relaxed)] = i;

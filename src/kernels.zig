@@ -162,7 +162,7 @@ pub const Kernels = struct {
     }
 
     /// `file` with every `#include "x"` replaced by x's text (once per file, like `#pragma once`).
-    fn source(self: *Kernels, file: []const u8) ![]const u8 {
+    pub fn source(self: *Kernels, file: []const u8) ![]const u8 {
         if (self.sources.get(file)) |s| return s;
         var text: std.ArrayList(u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;

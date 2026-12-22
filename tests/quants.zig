@@ -54,9 +54,11 @@ const Gpu = struct {
     /// Runs one launch over `bufs` (bound in order, at `offsets`) and waits.
     fn run(g: *Gpu, l: kernels.Launch, bufs: []const metal.Buffer, offsets: []const usize) !void {
         const c = g.dev.commands();
-        for (bufs, offsets, 0..) |b, off, i| c.setBuffer(b, off, i);
-        c.launch(l);
+        var args: [31]metal.Arg = undefined;
+        for (bufs, offsets, args[0..bufs.len]) |b, off, *arg| arg.* = .{ .buf = .{ b, off } };
+        const encoded = c.launch(l, args[0..bufs.len]);
         c.commit();
+        try encoded;
         try c.wait();
     }
 };
@@ -2354,6 +2356,15 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
         const ids = kept.as(u32)[1..][0..keep];
         const at = kept.as(u32)[1 + keep ..][0..keep];
         try std.testing.expectEqual(if (held == 0) keep else held, n);
+        if (held == 0) {
+            // The first KEEP places, in order.
+            var i: usize = 0;
+            for (at[0..n]) |place| {
+                while (!counts(i, far.as(u32)) or (top - x[i]) * 8 >= 1) i += 1;
+                try std.testing.expectEqual(if (i < below) i else i - (special - start), place);
+                i += 1;
+            }
+        }
         for (ids[n..]) |id| try std.testing.expectEqual(ids[0], id);
         for (ids[0..n], at[0..n], 0..) |id, place, j| {
             // The shortlist has the specials and the conversation's ids right behind the first ones.
@@ -2429,16 +2440,22 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
         @memset(grids.as(u32), 99);
         try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &bufs, &.{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0 });
 
-        // The CPU's: the places sorted best first, the lower place on a tie, then the sampler's own `propose`.
+        // The CPU's: the places sorted best first, the lower id on a tie, then the sampler's own `propose`.
         var order: [places]u32 = undefined;
         for (&order, 0..) |*p, i| p.* = @intCast(i);
-        std.mem.sort(u32, &order, logits.as(f32), struct {
-            fn better(l: []f32, a: u32, b: u32) bool {
-                return l[a] > l[b] or (l[a] == l[b] and a < b);
+        const ids = struct {
+            logits: []const f32,
+            far: []const u32,
+            fn of(s: @This(), p: u32) u32 {
+                return if (p < below) p else if (p < below + specials) special_from + p - below else s.far[p - below - specials];
             }
-        }.better);
+            fn better(s: @This(), a: u32, b: u32) bool {
+                return s.logits[a] > s.logits[b] or (s.logits[a] == s.logits[b] and s.of(a) < s.of(b));
+            }
+        }{ .logits = logits.as(f32), .far = far.as(u32) };
+        std.mem.sort(u32, &order, ids, @TypeOf(ids).better);
         var cands: [sample.max_cands]model.Cand = undefined;
-        for (&cands, order[0..sample.max_cands]) |*c, p| c.* = .{ .id = if (p < below) p else if (p < below + specials) special_from + p - below else far.as(u32)[p - below - specials], .logit = logits.as(f32)[p] };
+        for (&cands, order[0..sample.max_cands]) |*c, p| c.* = .{ .id = ids.of(p), .logit = logits.as(f32)[p] };
         var q: sample.Proposal = .{};
         sp.propose(&cands, &q);
         const d = &drawn.as(model.Drawn)[1];
@@ -2463,14 +2480,14 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
         const want = if (p < below + specials) embd.as(u16)[p * dim ..][0..dim] else far_embd.as(u16)[(p - below - specials) * dim ..][0..dim];
         try std.testing.expectEqualSlices(u16, want, row.as(u16)[0..dim]);
 
-        // The best places alone, in the order of the shortlist, with their scores in a buffer of their own.
+        // The best places alone, in any order, as draft_screen leaves them, with their scores in a buffer of their own.
         const n = keep - trial % 7;
         var best: [keep]u32 = undefined;
         @memcpy(best[0..n], order[0..n]);
-        std.mem.sort(u32, best[0..n], {}, std.sort.asc(u32));
+        rng.shuffle(u32, best[0..n]);
         kept.as(u32)[0] = @intCast(n);
         for (best[0..n], 0..) |place, i| {
-            kept.as(u32)[1 + i] = if (place < below) place else if (place < below + specials) special_from + place - below else far.as(u32)[place - below - specials];
+            kept.as(u32)[1 + i] = ids.of(place);
             kept.as(u32)[1 + keep + i] = place;
             fine.as(f32)[i] = logits.as(f32)[place];
         }
@@ -2536,7 +2553,7 @@ test "screen_pick lists the best ids of a row down to a step of its scale, at mo
     defer for (fine) |b| b.deinit();
     const before = try gpa.alloc(f32, m * vocab);
     defer gpa.free(before);
-    // Rows of a usual spread, of few ids near the maximum, and with more than KEEP ids in the first step (none listed).
+    // Rows of a usual spread, of few ids near the maximum, and with more than KEEP ids in the first step (its first ones listed).
     for (before, 0..) |*v, i| v.* = switch (i / vocab) {
         0 => rng.floatNorm(f32) * 3,
         1 => if (i % 1000 == 7) 40 + rng.float(f32) * 8 else -100,
@@ -2568,11 +2585,15 @@ test "screen_pick lists the best ids of a row down to a step of its scale, at mo
             if (held + n > keep) break b;
             held += n;
         } else 64;
+        var first: usize = 0;
         for (x, 0..) |v, id| {
             const below = (top - v) * 4;
-            const in = below < 64 and @as(usize, @intFromFloat(below)) < least;
-            // Nothing in reach: the first id stands in the places left over.
-            try std.testing.expectEqual(in or (held == 0 and id == 0), listed[r * vocab + id]);
+            var in = below < 64 and @as(usize, @intFromFloat(below)) < @max(least, 1);
+            if (least == 0 and in) {
+                first += 1;
+                in = first <= keep;
+            }
+            try std.testing.expectEqual(in, listed[r * vocab + id]);
         }
     }
     for (fine, 0..) |b, r| for (b.as(f32), list.as(u32)[r * keep ..][0..keep]) |*v, id| {
@@ -2580,6 +2601,141 @@ test "screen_pick lists the best ids of a row down to a step of its scale, at mo
     };
     try g.run(.{ .pipeline = put, .groups = .{ keep / 64, m, 1 }, .group = .{ 64, 1, 1 } }, &.{ logits, list, fine[0], fine[1], fine[2] }, &.{ 0, 0, 0, 0, 0 });
     for (logits.as(f32), before, listed, 0..) |now, was, in, i| try std.testing.expectEqual(if (in) @as(f32, @floatFromInt(1000 * (i / vocab) + i % vocab)) else was, now);
+}
+
+test "logits that are not finite numbers: draft_screen keeps no place, draft_pick makes no draft and ends the run, screen_pick lists the first id; some among finite ones are passed over" {
+    const model = openmx.model;
+    const cands = openmx.sample.max_cands;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const below = 3200;
+    const group = 32;
+    const keep = 32;
+    const screen = try g.ks.get("draft_screen", &.{
+        .{ .name = "BELOW", .value = below }, .{ .name = "START", .value = 9024 }, .{ .name = "SPECIAL", .value = 9024 },
+        .{ .name = "GROUP", .value = group }, .{ .name = "SEEN", .value = 4 },     .{ .name = "KEEP", .value = keep },
+    });
+    const listing = try g.ks.get("screen_pick", &.{ .{ .name = "VOCAB", .value = below + group }, .{ .name = "KEEP", .value = keep } });
+    const dim = 8;
+    const steps = 5;
+    var picks: [2]metal.Pipeline = undefined;
+    for (&picks, [_]usize{ 0, keep }) |*p, n| p.* = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = cands }, .{ .name = "KEEP", .value = @intCast(n) } });
+    const Bufs = struct { scores: metal.Buffer, far: metal.Buffer, kept: metal.Buffer, most: metal.Buffer, list: metal.Buffer, fine: metal.Buffer, pick: metal.Buffer, drawn: metal.Buffer, embd: metal.Buffer, far_embd: metal.Buffer, row: metal.Buffer, plan: metal.Buffer, grids: metal.Buffer };
+    const sizes = [_]usize{ (below + group + 4) * 4, 16, (1 + 2 * keep) * 4, (below / 32 + 1) * 4, keep * 4, keep * 4, @sizeOf(model.Pick), 2 * @sizeOf(model.Drawn), (below + group) * dim * 2, 4 * dim * 2, dim * 2, steps * 12, steps * 12 };
+    var bufs: [sizes.len]metal.Buffer = undefined;
+    for (&bufs, sizes) |*b, n| b.* = try g.dev.buffer(n);
+    defer for (bufs) |b| b.deinit();
+    const b: Bufs = .{ .scores = bufs[0], .far = bufs[1], .kept = bufs[2], .most = bufs[3], .list = bufs[4], .fine = bufs[5], .pick = bufs[6], .drawn = bufs[7], .embd = bufs[8], .far_embd = bufs[9], .row = bufs[10], .plan = bufs[11], .grids = bufs[12] };
+    @memset(b.plan.as(u32), 3);
+    const o = &b.pick.as(model.Pick)[0];
+    o.* = .{ .places = below + group, .below = below, .special_from = 9024, .specials = group, .keep = cands, .stages = 4, .u = 0.5 };
+    // Every one the same; or a few of them, `at` the best of the others.
+    const at = 77;
+    for ([_]struct { all: ?f32, few: f32 }{ .{ .all = nan, .few = nan }, .{ .all = -inf, .few = -inf }, .{ .all = inf, .few = inf }, .{ .all = null, .few = inf }, .{ .all = null, .few = nan }, .{ .all = null, .few = -inf } }) |c| {
+        const x = b.scores.as(f32);
+        for (x, 0..) |*v, i| v.* = c.all orelse if (i % 50 == 3) c.few else if (i == at) 9 else @as(f32, @floatFromInt(i % 7)) * 0.1;
+        for (b.most.as(f32), 0..) |*v, s| {
+            v.* = -inf;
+            for (x[s * 32 ..][0..32]) |e| v.* = @max(v.*, e);
+        }
+        const some = c.all == null and c.few != inf;
+        // What a pass before left.
+        @memset(b.kept.as(u32), 5);
+        try g.run(.{ .pipeline = screen, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ b.scores, b.far, b.kept, b.most }, &.{ 0, 0, 0, 0 });
+        const n = b.kept.as(u32)[0];
+        try std.testing.expectEqual(some, n != 0);
+        if (some) try std.testing.expect(std.mem.indexOfScalar(u32, b.kept.as(u32)[1..][0..n], at) != null);
+        for (b.kept.as(u32)[1..][0..n]) |id| try std.testing.expect(std.math.isFinite(x[id]));
+
+        try g.run(.{ .pipeline = listing, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ b.scores, b.list, b.most }, &.{ 0, 0, 0 });
+        for (b.list.as(u32)) |id| try std.testing.expect(if (some) std.math.isFinite(x[id]) else id == 0);
+        if (some) try std.testing.expect(std.mem.indexOfScalar(u32, b.list.as(u32), at) != null);
+
+        for (b.fine.as(f32), b.kept.as(u32)[1..][0..keep]) |*v, id| v.* = x[id];
+        for (picks, [_]metal.Buffer{ b.scores, b.fine }, [_]usize{ 10, 11 }) |p, logits, args| {
+            const d = b.drawn.as(model.Drawn);
+            // The run so far, and what a run before left.
+            d[0].run = 1;
+            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .ids = @splat(4_000_000_000), .p = @splat(1) };
+            @memset(b.grids.as(u32), 99);
+            const own = [_]metal.Buffer{ logits, b.far, b.pick, b.drawn, b.drawn, b.embd, b.far_embd, b.row, b.plan, b.grids, b.kept };
+            const offs = [_]usize{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0, 0 };
+            try g.run(.{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, own[0..args], offs[0..args]);
+            if (some) {
+                try std.testing.expectEqual(@as(u32, at), d[1].ids[0]);
+                for (d[1].p[0..d[1].n]) |chance| try std.testing.expect(chance > 0 and chance <= 1);
+                continue;
+            }
+            try std.testing.expectEqual(@as(u32, 0), d[1].n);
+            try std.testing.expectEqual(@as(u32, 0), d[1].id);
+            try std.testing.expectEqual(@as(u32, 0), d[1].kept);
+            try std.testing.expectEqual(@as(u32, 0), d[1].more);
+            for (b.grids.as(u32)) |v| try std.testing.expectEqual(@as(u32, 0), v);
+        }
+    }
+}
+
+test "a dispatch that leaves out a buffer its kernel declares, or whose threadgroup the pipeline does not hold, is an error, not a run" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const b = try g.dev.buffer(4096);
+    defer b.deinit();
+    const p = try g.ks.get("keep_awake", &.{.{ .name = "ROUNDS", .value = 1 }});
+    try std.testing.expectEqual(@as(u32, 3), p.buffers);
+    try std.testing.expectEqual(@as(u32, 2), p.writes);
+    const one = kernels.Launch{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try g.run(one, &.{ b, b }, &.{ 0, 16 });
+    try std.testing.expectError(error.KernelBufferUnbound, g.run(one, &.{b}, &.{0}));
+    const c = g.dev.commands();
+    const encoded = c.launch(one, &.{ .none, .of(b) });
+    c.commit();
+    try std.testing.expectError(error.KernelBufferUnbound, encoded);
+    try std.testing.expectError(error.KernelTooLarge, g.run(.{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1 << 20, 1, 1 } }, &.{ b, b }, &.{ 0, 16 }));
+}
+
+test "the trial of the matrix units: every packed type agrees with the plain kernel, and a kernel that holds its results otherwise is found" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(23);
+    const k = 1024;
+    var weights: std.ArrayList(openmx.units.Weight) = .empty;
+    defer weights.deinit(gpa);
+    defer for (weights.items) |w| gpa.free(w.data);
+    inline for (packed_types) |ty| for ([_]usize{ 260, 512 }) |rows| for ([_]bool{ false, true }) |hc| {
+        if (hc and rows != 512) continue;
+        const bytes = try gpa.alloc(u8, kernels.rowBytes(ty, k) * rows);
+        const ref = try gpa.alloc(f32, k * rows);
+        defer gpa.free(ref);
+        try makeWeight(ty, prng.random(), k, rows, bytes, ref);
+        // A hyper-connection's rank is 256: the first of the same bytes.
+        try weights.append(gpa, .{ .ty = ty, .k = if (hc) 256 else k, .rows = rows, .data = bytes, .hc = hc });
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, 4, k, true));
+
+    // Each kernel with the elements of its result read in another order: the sources are the engine's but for that.
+    for ([_]struct { file: []const u8, from: []const u8, to: []const u8, name: []const u8 }{
+        .{ .file = "mx_coarse_matvec.metal", .from = "n + 16 * j", .to = "n + 16 * (1 - j)", .name = "2 bits" },
+        .{ .file = "gemm.metal", .from = "uint(at[0])", .to = "(uint(at[0]) ^ 4)", .name = "a chunk's product" },
+        .{ .file = "mx_matvec.metal", .from = "[s.m][s.n] =", .to = "[s.m][s.n ^ 4] =", .name = "q8_0" },
+        .{ .file = "mx_hc.metal", .from = "part[sg][s.m][s.n / 4] =", .to = "part[sg][s.m][(s.n / 4) ^ 1] =", .name = "q8_0" },
+    }) |swap| {
+        const other = try Gpu.init();
+        defer other.deinit();
+        const src = try other.ks.source(swap.file);
+        try std.testing.expect(std.mem.indexOf(u8, src, swap.from) != null);
+        try other.ks.sources.put(other.arena.allocator(), swap.file, try std.mem.replaceOwned(u8, other.arena.allocator(), src, swap.from, swap.to));
+        const found = try openmx.units.differs(gpa, &other.ks, weights.items, 4, k, true);
+        try std.testing.expectEqualStrings(swap.name, found orelse "none");
+    }
 }
 
 test "a weight at 2 bits: the packed values are near the rows, and the matvec multiplies the packed values, for a run of rows too" {

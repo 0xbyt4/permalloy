@@ -11,6 +11,7 @@ const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const Behind = @import("behind.zig").Behind;
+const units = @import("units.zig");
 const root = @import("root");
 
 /// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
@@ -106,8 +107,9 @@ pub const speed_profile = struct {
 pub const default_copy_window: usize = 8192;
 
 /// Both profiles: the end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer
-/// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1. No
-/// output effect.
+/// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1.
+/// The latter only where it was timed (matrix units and 20 cores), or with OPENMX_AWAKE set: the rounds' time is the
+/// GPU's own. No output effect.
 const wake_default = true;
 const awake_default: u32 = 30_000;
 
@@ -1517,7 +1519,24 @@ const Weight = struct {
     rows: usize,
 };
 
-pub const Cand = struct { id: u32, logit: f32 };
+pub const Cand = struct {
+    id: u32,
+    logit: f32,
+
+    /// Puts `c` where it belongs among the `n` best so far, best first, the lower id on a tie, if it is one of them.
+    fn keep(best: []Cand, n: *usize, c: Cand) void {
+        const before = struct {
+            fn f(a: Cand, b: Cand) bool {
+                return a.logit > b.logit or (a.logit == b.logit and a.id < b.id);
+            }
+        }.f;
+        if (n.* == best.len and !before(c, best[n.* - 1])) return;
+        if (n.* < best.len) n.* += 1;
+        var at = n.* - 1;
+        while (at > 0 and before(c, best[at - 1])) : (at -= 1) best[at] = best[at - 1];
+        best[at] = c;
+    }
+};
 
 const Timing = struct { seconds: f64 = 0, calls: usize = 0 };
 
@@ -1697,6 +1716,8 @@ const Awake = struct {
     marks: [2]Buf,
     to: Buf,
     turn: u1 = 0,
+    /// The last command buffer behind each mark, until its status is read.
+    last: [2]?metal.Commands = @splat(null),
 };
 
 /// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
@@ -1816,7 +1837,7 @@ pub const Model = struct {
     /// A decode forward leaves each row's update of GatedDeltaNet's state, not the state after each row (`State.log`).
     /// The outputs are the same bits. OPENMX_GDN_LAZY=0 (bench) turns it off; in a variant of OPENMX_AB, for its forward. `settle` puts a state together (`copyState`).
     gdn_lazy: bool = false,
-    settle: ?metal.Pipeline = null,
+    settle: ?kernels.Launch = null,
     settle_ctl: ?Buf = null,
     /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
     /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
@@ -2042,6 +2063,8 @@ pub const Model = struct {
             if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
         }
         const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
+        const tuning = Tuning.resolve();
+        loadPhase("open the file and the GPU", &phase);
 
         md.* = .{
             .gpa = gpa,
@@ -2060,7 +2083,7 @@ pub const Model = struct {
             .head_ctl = try dev.hostBuffer(@sizeOf(Ctl)),
             .wide_ctl = try dev.hostBuffer(@offsetOf(Ctl, "ids")),
             .inv_freq = undefined,
-            .nax = dev.matrixUnits(),
+            .nax = undefined,
             .cores = dev.cores(),
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
@@ -2068,7 +2091,16 @@ pub const Model = struct {
             .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
-        const tuning = Tuning.resolve();
+        {
+            // The trial waits for Metal's compiler, and this for the disk: side by side.
+            const trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
+            defer if (trial) |t| t.join();
+            if (trial == null) md.tryUnits(tuning);
+            try md.wrapShards();
+            loadPhase("map and touch the weights", &phase);
+        }
+        md.nax = dev.matrixUnits();
+        loadPhase("wait for the trial of the matrix units", &phase);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
             md.draft_below = tuning.draft_below orelse draft_below_default;
@@ -2141,9 +2173,7 @@ pub const Model = struct {
         md.gdn_lazy = !turnedOff("OPENMX_GDN_LAZY");
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
-        loadPhase("open the file, the GPU and the settings", &phase);
-        try md.wrapShards();
-        loadPhase("map and touch the weights", &phase);
+        loadPhase("the settings", &phase);
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
@@ -2155,11 +2185,11 @@ pub const Model = struct {
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
         md.wake = tuning.wake;
-        if (tuning.awake != 0) md.awake = .{
-            .pipeline = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }}),
-            .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) },
-            .to = try md.dev.buffer(16),
-        };
+        if (tuning.awake != 0 and ((md.nax and md.cores == 20) or knob("OPENMX_AWAKE") != null)) {
+            const p = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }});
+            try p.check(metal.Arg.mask(2), .{ 1, 1, 1 });
+            md.awake = .{ .pipeline = p, .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) }, .to = try md.dev.buffer(16) };
+        }
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
@@ -2182,6 +2212,103 @@ pub const Model = struct {
             (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         }
         return md;
+    }
+
+    const RepackClass = struct {
+        name: []const u8,
+        leaves: []const []const u8,
+
+        fn has(c: RepackClass, leaf: []const u8) bool {
+            for (c.leaves) |l| if (std.mem.eql(u8, l, leaf)) return true;
+            return false;
+        }
+    };
+    const repack_classes = [_]RepackClass{
+        .{ .name = "hcup", .leaves = &.{ "hc_attn_up.weight", "hc_ffn_up.weight" } },
+        .{ .name = "hcdown", .leaves = &.{ "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" } },
+        .{ .name = "shexp", .leaves = &.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" } },
+        .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
+        .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
+        .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
+        .{ .name = "out", .leaves = &.{"output.weight"} },
+    };
+
+    /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, what `spec` makes of it
+    /// (`repackWeights`), and where a head of its own may stand in for it (`trained`, `trainedHead`), those that run
+    /// packed of the types such a head may have.
+    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, trained: bool, out: *[6]quants.GgmlType) []const quants.GgmlType {
+        out[0] = own;
+        var n: usize = 1;
+        if (own == .f32 and std.mem.eql(u8, leaf, "ffn_gate_inp.weight")) {
+            out[n] = .bf16;
+            n += 1;
+        }
+        var pairs = std.mem.tokenizeScalar(u8, spec, ',');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse continue;
+            for (repack_classes) |c| if (repack.makes(ty) and std.mem.eql(u8, c.name, pair[0..eq]) and c.has(leaf)) {
+                // The last of a list that names a class more than once.
+                out[@min(n, 2)] = ty;
+                n = @min(n + 1, 3);
+            };
+        }
+        if (trained) for ([_]quants.GgmlType{ .q8_0, .q4_1, .bf16 }) |ty| if (std.mem.indexOfScalar(quants.GgmlType, out[0..n], ty) == null) {
+            out[n] = ty;
+            n += 1;
+        };
+        return out[0..n];
+    }
+
+    /// Runs each form the matrix units are to take here once against the plain kernels, and leaves the units to the end
+    /// of the process if one gives other numbers or does not run (src/units.zig). OPENMX_NO_UNITS (bench): leaves them.
+    fn tryUnits(md: *Model, tuning: Tuning) void {
+        if (!md.dev.matrixUnits()) return;
+        const from = os.nowNs();
+        const fault = if (knob("OPENMX_NO_UNITS") != null) "OPENMX_NO_UNITS" else md.unitsDiffer(tuning) catch |e| @errorName(e);
+        if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
+        if (fault) |what| {
+            std.debug.print("matrix units: a trial against the plain kernels failed ({s}): not used, a prompt is read slower\n", .{what});
+            md.dev.leaveUnits();
+        }
+    }
+
+    /// `units.differs` for the packed forms of the weights as they will run.
+    fn unitsDiffer(md: *Model, tuning: Tuning) !?[]const u8 {
+        const gpa = md.gpa;
+        const ker = &md.ker;
+        const hp = md.hp;
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{hp.layers});
+        var forms: std.ArrayList(units.Weight) = .empty;
+        defer forms.deinit(gpa);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        if (tuning.mx) |list| for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or isParam(name, t)) continue;
+            const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
+            if (!mxTakes(list, leaf, max_rows)) continue;
+            var types: [6]quants.GgmlType = undefined;
+            for (typesOf(leaf, t.ty, tuning.repack orelse "", tuning.head_file and hp.mtp and std.mem.startsWith(u8, name, mtp), &types)) |ty| {
+                var w = units.Weight{ .ty = ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .data = t.data, .hc = std.mem.startsWith(u8, leaf, "hc_") and std.mem.endsWith(u8, leaf, "_up.weight") };
+                if (!ker.packs(ty, w.k)) continue;
+                const group = kernels.Kernels.mxGroup(ty, w.rows);
+                for (forms.items) |f| {
+                    if (f.ty == ty and f.hc == w.hc and kernels.Kernels.mxGroup(f.ty, f.rows) == group) break;
+                } else {
+                    if (ty != t.ty) {
+                        const n = units.taken(w) * (if (w.hc) hp.hc else 1) * w.k;
+                        const floats = try arena.allocator().alloc(f32, n);
+                        try quants.dequantize(t.ty, t.data[0 .. n / t.ty.blockElems() * t.ty.blockBytes()], floats);
+                        const made = try arena.allocator().alloc(u8, n / ty.blockElems() * ty.blockBytes());
+                        repack.quantize(ty, floats, made);
+                        w.data = made;
+                    }
+                    try forms.append(gpa, w);
+                }
+            }
+        };
+        return units.differs(gpa, ker, forms.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
     }
 
     /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
@@ -2241,16 +2368,6 @@ pub const Model = struct {
     }
 
     fn repackWeights(md: *Model, spec: []const u8) !void {
-        const Class = struct { name: []const u8, leaves: []const []const u8 };
-        const classes = [_]Class{
-            .{ .name = "hcup", .leaves = &.{ "hc_attn_up.weight", "hc_ffn_up.weight" } },
-            .{ .name = "hcdown", .leaves = &.{ "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" } },
-            .{ .name = "shexp", .leaves = &.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" } },
-            .{ .name = "router", .leaves = &.{"ffn_gate_inp.weight"} },
-            .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
-            .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
-            .{ .name = "out", .leaves = &.{"output.weight"} },
-        };
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
         var jobs: std.ArrayList(RepackJob) = .empty;
@@ -2265,17 +2382,14 @@ pub const Model = struct {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.BadRepack;
             const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse return error.BadRepack;
             if (!repack.makes(ty)) return error.BadRepack;
-            const class = for (classes) |c| {
+            const class = for (repack_classes) |c| {
                 if (std.mem.eql(u8, c.name, pair[0..eq])) break c;
             } else return error.BadRepack;
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
                 if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
                 const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
-                const hit = for (class.leaves) |l| {
-                    if (std.mem.eql(u8, l, leaf)) break true;
-                } else false;
                 const n: usize = @intCast(t.elems());
-                if (!hit or t.ty == ty or t.dims[0] % ty.blockElems() != 0 or t.dims[0] % t.ty.blockElems() != 0) continue;
+                if (!class.has(leaf) or t.ty == ty or t.dims[0] % ty.blockElems() != 0 or t.dims[0] % t.ty.blockElems() != 0) continue;
                 // A large tensor in pieces of whole blocks of both types, so that the cores share it.
                 const piece: usize = 1 << 20;
                 var from: usize = 0;
@@ -2594,10 +2708,9 @@ pub const Model = struct {
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = md.dev.commands();
-            cmds.setBuffer(wt.buf, wt.off, 0);
-            cmds.setBuffer(buf, 0, 1);
-            cmds.launch(try md.ker.mxPack(wt.ty, wt.k, wt.rows));
+            const encoded = cmds.launch(try md.ker.mxPack(wt.ty, wt.k, wt.rows), &.{ .{ .buf = .{ wt.buf, wt.off } }, .of(buf) });
             cmds.commit();
+            try encoded;
             try cmds.wait();
             gop.value_ptr.* = buf;
             md.mx_bytes += size;
@@ -2652,14 +2765,12 @@ pub const Model = struct {
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = d.commands();
-            cmds.setBuffer(wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k), 0);
-            cmds.setBuffer(floats, 0, 1);
-            cmds.launch(try md.ker.dequant(wt.ty, n * wt.k));
+            const floated = cmds.launch(try md.ker.dequant(wt.ty, n * wt.k), &.{ .{ .buf = .{ wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k) } }, .of(floats) });
             cmds.barrier();
-            cmds.setBuffer(floats, 0, 0);
-            cmds.setBuffer(s.coarse, kernels.Kernels.coarseBytes(wt.k, row), 1);
-            cmds.launch(try md.ker.coarsePack(wt.k, n));
+            const coarsened = cmds.launch(try md.ker.coarsePack(wt.k, n), &.{ .of(floats), .{ .buf = .{ s.coarse, kernels.Kernels.coarseBytes(wt.k, row) } } });
             cmds.commit();
+            try floated;
+            try coarsened;
             try cmds.wait();
         }
         md.screen = s;
@@ -2725,7 +2836,14 @@ pub const Model = struct {
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
 
+        /// Every step comes through here: an error if its kernel declares a buffer that `binds` leaves out.
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
+            var bound: u32 = 0;
+            for (binds) |bind| bound |= @as(u32, 1) << @intCast(bind.index);
+            launch.pipeline.check(bound, launch.group) catch |e| {
+                std.debug.print("in the step {s}{s} of a forward of {d} rows\n", .{ b.prefix, name, b.m });
+                return e;
+            };
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
             b.halved = null;
         }
@@ -2739,7 +2857,6 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(p.id == null or group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -3039,9 +3156,10 @@ pub const Model = struct {
                 sl(8, .log, index * hp.gdnLogBytes()),
             };
             // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
-            // one. The sums go in another order, so not in the exact profile.
+            // one. The sums go in another order, so not in the exact profile. Nor where the GPU does not hold its threadgroup.
             const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
-            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
+            const ranked: ?kernels.Launch = if (rank) try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4) else null;
+            if (ranked != null and (ranked.?.pipeline.id == null or ranked.?.pipeline.holds(ranked.?.group))) try b.add("gdn_step", ranked.?, &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
@@ -3543,7 +3661,8 @@ pub const Model = struct {
         const specials = md.hp.vocab - special_from;
         var l: Links = undefined;
         l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands), mac("KEEP", md.head_keep) });
-        if (l.pick.maxThreads() < wide) return;
+        if (!l.pick.holds(.{ wide, 1, 1 })) return;
+        try l.pick.check(metal.Arg.mask(md.pickArgs()), .{ wide, 1, 1 });
         for (&l.ctl) |*c| c.* = try md.dev.hostBuffer(@sizeOf(Ctl));
         l.picks = try md.dev.hostBuffer(l.ctl.len * @sizeOf(Pick));
         l.drawn = try md.dev.hostBuffer((l.ctl.len + 1) * @sizeOf(Drawn));
@@ -3554,6 +3673,11 @@ pub const Model = struct {
         @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
         md.links = l;
         md.gpu_chain = true;
+    }
+
+    /// The buffers kernels/draft_pick.metal takes: the places a screen kept are the last.
+    fn pickArgs(md: *const Model) usize {
+        return if (md.head_keep != 0) 11 else 10;
     }
 
     /// `head_screen` for `keep` places, off `screen`'s copy.
@@ -3573,7 +3697,7 @@ pub const Model = struct {
 
     /// Whether `draftChain` can make the drafts behind the state in `st`.
     pub fn canChain(md: *const Model, st: *State) bool {
-        if (md.links == null or st.far_embd == null or md.short_check or md.profile != null) return false;
+        if (md.links == null or st.far_embd == null or (md.short_check and md.head_keep == 0) or md.profile != null) return false;
         st.seen(md);
         return md.shortFits(st);
     }
@@ -3664,18 +3788,16 @@ pub const Model = struct {
                 if (k == 0) cmds.dispatch(headGrid(step, blocks, sparse), step.launch.group) else cmds.dispatchFrom(l.grids, ((k - 1) * link_steps + i) * 12, step.launch.group);
             }
             cmds.setPipeline(l.pick);
-            cmds.setBuffer(if (md.head_keep != 0) md.head_screen.?.fine else md.scratch.logits, 0, 0);
-            if (md.head_keep != 0) cmds.setBuffer(md.head_screen.?.kept, 0, 10);
-            cmds.setBuffer(st.far, 0, 1);
-            cmds.setBuffer(l.picks, k * @sizeOf(Pick), 2);
-            cmds.setBuffer(l.drawn, (k + 1) * @sizeOf(Drawn), 3);
-            cmds.setBuffer(l.drawn, k * @sizeOf(Drawn), 4);
-            cmds.setBuffer(l.embd, 0, 5);
-            cmds.setBuffer(st.far_embd.?, 0, 6);
-            cmds.setBuffer(md.scratch.embd_rows, row_at, 7);
             const to = k * link_steps * 12;
-            cmds.setBuffer(l.plan, to, 8);
-            cmds.setBuffer(l.grids, k * link_steps * 12, 9);
+            const args = [_]metal.Arg{
+                .of(if (md.head_keep != 0) md.head_screen.?.fine else md.scratch.logits), .of(st.far),
+                .{ .buf = .{ l.picks, k * @sizeOf(Pick) } },                              .{ .buf = .{ l.drawn, (k + 1) * @sizeOf(Drawn) } },
+                .{ .buf = .{ l.drawn, k * @sizeOf(Drawn) } },                             .of(l.embd),
+                .of(st.far_embd.?),                                                       .{ .buf = .{ md.scratch.embd_rows, row_at } },
+                .{ .buf = .{ l.plan, to } },                                              .{ .buf = .{ l.grids, to } },
+                if (md.head_keep != 0) .of(md.head_screen.?.kept) else .none,
+            };
+            cmds.setArgs(args[0..md.pickArgs()]);
             cmds.barrier();
             if (k == 0) cmds.dispatch(.{ 1, 1, 1 }, .{ wide, 1, 1 }) else cmds.dispatchFrom(l.grids, (k * link_steps - 1) * 12, .{ wide, 1, 1 });
             if (k == 0) committed = metal.hostSeconds();
@@ -3738,7 +3860,37 @@ pub const Model = struct {
             clock.short_drafts += made;
         }
         if (md.head_trial != null) try md.runHeadTrial(st, token);
+        if (bench and md.short_check) try md.chainCheck(st, token, l.picks.as(Pick)[0], &drawn[1]);
         return made;
+    }
+
+    /// OPENMX_SHORTCHECK (bench) where the drafts are drawn on the GPU: what the first pass of a run left (`d`, by `o`)
+    /// against the full head's pass on the same state. Prints `chaincheck <candidates> <1 if they are the full head's best
+    /// of the shortlist's ids, best first, the lower id on a tie> <the widest gap of a chance's logarithm> <the largest
+    /// chance of one that is missing>`.
+    fn chainCheck(md: *Model, st: *State, token: u32, o: Pick, d: *const Drawn) !void {
+        const below = md.draft_below;
+        md.draft_below = 0;
+        defer md.draft_below = below;
+        if (try md.runDraft(st, token, 0)) return error.ShortlistStillOn;
+        const full = md.scratch.logits.as(f32)[0..md.hp.vocab];
+        const far = st.far.as(u32)[0..@min(st.far_n, md.draft_seen)];
+        var best: [sample_cands]Cand = undefined;
+        var n: usize = 0;
+        for (full, 0..) |v, i| {
+            const id: u32 = @intCast(i);
+            if (id < below or id >= special_from or std.mem.indexOfScalar(u32, far, id) != null) Cand.keep(&best, &n, .{ .id = id, .logit = v });
+        }
+        var same = true;
+        var worst: f64 = 0;
+        var missing: f64 = 0;
+        for (d.ids[0..d.n], d.p[0..d.n], best[0..d.n]) |id, p, want| {
+            same = same and id == want.id;
+            if (std.mem.indexOfScalar(u32, d.ids[0..d.n], want.id) == null) missing = @max(missing, d.p[0] * @exp((want.logit - full[d.ids[0]]) / o.temperature));
+            const gap = @log(@as(f64, p) / d.p[0]) - (@as(f64, full[id]) - full[d.ids[0]]) / o.temperature;
+            worst = @max(worst, @abs(gap));
+        }
+        std.debug.print("chaincheck {d} {d} {e:.2} {e:.2}\n", .{ d.n, @intFromBool(same), worst, missing });
     }
 
     /// OPENMX_HEAD_AB: the head's first pass behind `token`, plain and under each variant.
@@ -3804,6 +3956,7 @@ pub const Model = struct {
     }
 
     fn buildEach(md: *Model) !void {
+        try md.makeSettle();
         for (0..Program.count) |i| {
             const p: Program = @fromBackingInt(@intCast(i));
             if (p.drafting() and !md.hp.mtp) continue;
@@ -3843,10 +3996,11 @@ pub const Model = struct {
         for (md.dense_halfs.values()) |*h| {
             h.buf = try md.dev.buffer(h.wt.k * h.wt.rows * 2);
             const l = try md.ker.dequantHalf(h.wt.ty, h.wt.k * h.wt.rows);
-            cmds.setPipeline(l.pipeline);
-            cmds.setBuffer(h.wt.buf, h.wt.off, 0);
-            cmds.setBuffer(h.buf.?, 0, 1);
-            cmds.dispatch(l.groups, l.group);
+            // An encoder must end, whatever became of its dispatches.
+            cmds.launch(l, &.{ .{ .buf = .{ h.wt.buf, h.wt.off } }, .of(h.buf.?) }) catch |e| {
+                cmds.commit();
+                return e;
+            };
         }
         cmds.commit();
         try cmds.wait();
@@ -4253,8 +4407,9 @@ pub const Model = struct {
         if (try md.runDraft(st, token, ahead)) {
             // The shortlist's best, the lower id on a tie, as `top`: the ids rise up to the conversation's own.
             const row = md.shortRow(st);
-            // The places in the order of their ids: of those a screen kept, the first alone.
-            const sorted = if (md.head_keep != 0) 1 else md.draft_below + md.hp.vocab - special_from;
+            // The places in the order of their ids: of those a screen kept, the first alone. It keeps none of logits
+            // that are not numbers: then an id of a pass before, for the trunk to turn down.
+            const sorted = if (md.head_keep != 0) @min(row.len, 1) else md.draft_below + md.hp.vocab - special_from;
             var best: usize = 0;
             for (row[0..sorted], 0..) |v, i| if (v > row[best]) {
                 best = i;
@@ -4384,7 +4539,7 @@ pub const Model = struct {
     /// thread's work, so that the next command buffer finds the GPU awake. It starts after `cmds` by a buffer the two
     /// share; the next forward takes the other buffer, and so never waits for this work.
     fn commitAwake(md: *Model, cmds: metal.Commands, counted: bool) ?u64 {
-        const a = if (md.awake != null and !turnedOff("OPENMX_AWAKE")) &md.awake.? else {
+        const a = if (md.awakeNow()) &md.awake.? else {
             if (counted) return cmds.commitCounted(&md.done);
             cmds.commit();
             return null;
@@ -4394,12 +4549,29 @@ pub const Model = struct {
         if (!counted) cmds.commit();
         const idle = md.dev.commands();
         idle.setPipeline(a.pipeline);
-        idle.setBuffer(a.marks[a.turn], 0, 0);
-        idle.setBuffer(a.to, 0, 1);
+        idle.setArgs(&.{ .of(a.marks[a.turn]), .of(a.to) });
         idle.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         idle.commitIdle();
+        idle.keep();
+        a.last[a.turn] = idle;
         a.turn +%= 1;
         return at;
+    }
+
+    /// Whether the GPU is to be kept busy behind the next command buffer. Not where the work of two before, behind the
+    /// same mark, still runs: the command buffer would wait for it. If that work failed, never again.
+    fn awakeNow(md: *Model) bool {
+        const a = if (md.awake) |*a| a else return false;
+        if (turnedOff("OPENMX_AWAKE")) return false;
+        const last = a.last[a.turn] orelse return true;
+        if (!last.over()) return false;
+        a.last[a.turn] = null;
+        last.close() catch {
+            std.debug.print("the work that keeps the GPU awake failed: off\n", .{});
+            md.awake = null;
+            return false;
+        };
+        return true;
     }
 
     /// Every command buffer so far is over and went well, or the error: the end of a reply. Then what was picked from
@@ -4739,24 +4911,33 @@ pub const Model = struct {
         const hp = md.hp;
         const pool = metal.Pool.open();
         defer pool.close();
-        const lanes = gdnLanes(hp);
-        if (md.settle == null) md.settle = try md.ker.get("gdn_settle", &.{
-            mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("LANES", lanes), mac("LOG", gdn_log), mac("SLOT", hp.gdnState() / 4), mac("CONV", hp.gdnBytes() / 4 - hp.nv * hp.dk * hp.dk),
-        });
+        if (md.settle == null) try md.makeSettle();
         if (md.settle_ctl == null) md.settle_ctl = try md.dev.hostBuffer(16);
         md.settle_ctl.?.as(u32)[0..4].* = .{ st.base, st.cur, st.log_at, st.waiting(md.slots) };
         md.dev.publish(md.settle_ctl.?, 0, 16);
         var cmds = md.dev.concurrent();
-        cmds.setPipeline(md.settle.?);
+        const l = md.settle.?;
+        cmds.setPipeline(l.pipeline);
         for (0..hp.gdnState() / hp.gdnBytes()) |i| {
-            cmds.setBuffer(st.gdn, i * hp.gdnBytes(), 0);
-            cmds.setBuffer(st.log, i * hp.gdnLogBytes(), 1);
-            cmds.setBuffer(out, at + i * hp.gdnBytes(), 2);
-            cmds.setBuffer(md.settle_ctl.?, 0, 3);
-            cmds.dispatch(.{ hp.nv + 1, 1, 1 }, .{ hp.dk * lanes, 1, 1 });
+            const args = [settle_args]metal.Arg{ .{ .buf = .{ st.gdn, i * hp.gdnBytes() } }, .{ .buf = .{ st.log, i * hp.gdnLogBytes() } }, .{ .buf = .{ out, at + i * hp.gdnBytes() } }, .of(md.settle_ctl.?) };
+            cmds.setArgs(&args);
+            cmds.dispatch(l.groups, l.group);
         }
         cmds.commit();
         try cmds.wait();
+    }
+
+    const settle_args = 4;
+
+    fn makeSettle(md: *Model) !void {
+        const hp = md.hp;
+        const lanes = gdnLanes(hp);
+        const p = try md.ker.get("gdn_settle", &.{
+            mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("LANES", lanes), mac("LOG", gdn_log), mac("SLOT", hp.gdnState() / 4), mac("CONV", hp.gdnBytes() / 4 - hp.nv * hp.dk * hp.dk),
+        });
+        const group = [3]usize{ hp.dk * lanes, 1, 1 };
+        try p.check(metal.Arg.mask(settle_args), group);
+        md.settle = .{ .pipeline = p, .groups = .{ hp.nv + 1, 1, 1 }, .group = group };
     }
 
     /// The recurrent state a chunk forward left for its `keep` row.
@@ -5201,11 +5382,31 @@ test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
 }
 
+test "the types a weight may run as: the file's, a router of floats as bf16, what a list makes of it, and those of a trained head" {
+    var types: [6]quants.GgmlType = undefined;
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q8_0, .q4_1, .bf16 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", true, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0, .q4_1 }, Model.typesOf("ffn_gate_inp.weight", .f32, "router=q8_0", true, &types));
+}
+
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
     try std.testing.expect(!Model.ownWeight(null, "output.weight"));
     try std.testing.expect(Model.ownWeight("1", "output.weight"));
     try std.testing.expect(Model.ownWeight("hc_,shexp", "hc_ffn_up.weight"));
     try std.testing.expect(!Model.ownWeight("hc_,shexp", "output.weight"));
+}
+
+test "the best of a row's tokens: best first, the lower id on a tie, fewer than asked for where the row is short" {
+    var best: [3]Cand = undefined;
+    var n: usize = 0;
+    for ([_]f32{ 1, 5, 5, 2, 7, 5 }, 0..) |v, id| Cand.keep(&best, &n, .{ .id = @intCast(id), .logit = v });
+    try std.testing.expectEqualSlices(Cand, &.{ .{ .id = 4, .logit = 7 }, .{ .id = 1, .logit = 5 }, .{ .id = 2, .logit = 5 } }, &best);
+    n = 0;
+    Cand.keep(&best, &n, .{ .id = 9, .logit = -1 });
+    try std.testing.expectEqual(@as(usize, 1), n);
 }
 
 test "a trial leaves out the pairs of which either forward had no GPU stamps, and counts them" {

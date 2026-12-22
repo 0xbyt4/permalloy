@@ -166,10 +166,9 @@ pub const Tower = struct {
             } else {
                 const halfs = try t.dev.buffer(n * 2);
                 const cmds = t.dev.commands();
-                cmds.setBuffer(map, @intCast(ten.offset), 0);
-                cmds.setBuffer(halfs, 0, 1);
-                cmds.launch(try t.ker.dequantHalf(ten.ty, n));
+                const encoded = cmds.launch(try t.ker.dequantHalf(ten.ty, n), &.{ .{ .buf = .{ map, @intCast(ten.offset) } }, .of(halfs) });
                 cmds.commit();
+                try encoded;
                 try cmds.wait();
                 try t.weights.put(gpa, name, .{ .buf = halfs, .off = 0, .k = @intCast(ten.dims[0]), .n = n / @as(usize, @intCast(ten.dims[0])) });
             }
@@ -265,16 +264,11 @@ pub const Tower = struct {
         const head = [_]kernels.Macro{ .{ .name = "HEADS", .value = @intCast(t.heads) }, .{ .name = "HD", .value = @intCast(t.dim / t.heads) } };
         try t.norm(cmds, block, "ln1", w);
         try t.linear(cmds, block, "attn_qkv", w.h, w.qkv, .bias, true, 4);
-        cmds.setPipeline(try t.ker.get("vis_rope", &head));
-        cmds.setBuffer(w.qkv, 0, 0);
-        cmds.setBuffer(w.heads, 0, 1);
-        cmds.setBytes(std.mem.asBytes(&w.grid), 2);
-        cmds.dispatch(.{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .{ 64, 1, 1 });
-        cmds.setPipeline(try t.ker.get("vis_attn", &(head ++ [_]kernels.Macro{ .{ .name = "TM", .value = attn_rows }, .{ .name = "TN", .value = attn_keys }, .{ .name = "SGS", .value = attn_simdgroups } })));
-        cmds.setBuffer(w.heads, 0, 0);
-        cmds.setBuffer(w.h, 0, 1);
-        cmds.setBytes(std.mem.asBytes(&w.grid), 2);
-        cmds.dispatch(.{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .{ 32 * attn_simdgroups, 1, 1 });
+        const grid: metal.Arg = .{ .bytes = std.mem.asBytes(&w.grid) };
+        const rope = try t.ker.get("vis_rope", &head);
+        try cmds.launch(kernels.Launch{ .pipeline = rope, .groups = .{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .group = .{ 64, 1, 1 } }, &.{ .of(w.qkv), .of(w.heads), grid });
+        const attn = try t.ker.get("vis_attn", &(head ++ [_]kernels.Macro{ .{ .name = "TM", .value = attn_rows }, .{ .name = "TN", .value = attn_keys }, .{ .name = "SGS", .value = attn_simdgroups } }));
+        try cmds.launch(kernels.Launch{ .pipeline = attn, .groups = .{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .group = .{ 32 * attn_simdgroups, 1, 1 } }, &.{ .of(w.heads), .of(w.h), grid });
         try t.linear(cmds, block, "attn_out", w.h, w.x, .bias_add, false, 4);
         try t.norm(cmds, block, "ln2", w);
         try t.linear(cmds, block, "ffn_up", w.h, w.hidden, .gelu, true, 4);
@@ -286,10 +280,10 @@ pub const Tower = struct {
         return t.weights.get(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ block, leaf })) orelse error.MissingTensor;
     }
 
-    /// The 1-D tensor `block``leaf` at buffer `index`.
-    fn param(t: *const Tower, cmds: metal.Commands, block: []const u8, leaf: []const u8, index: usize) !void {
+    /// The 1-D tensor `block``leaf`.
+    fn param(t: *const Tower, block: []const u8, leaf: []const u8) !metal.Arg {
         var buf: [48]u8 = undefined;
-        cmds.setBuffer(t.params, t.param_at.get(try std.fmt.bufPrint(&buf, "{s}{s}", .{ block, leaf })) orelse return error.MissingTensor, index);
+        return .{ .buf = .{ t.params, t.param_at.get(try std.fmt.bufPrint(&buf, "{s}{s}", .{ block, leaf })) orelse return error.MissingTensor } };
     }
 
     /// out = act(in w^T + b) for the linear `block``leaf`, `per` rows a token (kernels/gemm.metal).
@@ -297,22 +291,13 @@ pub const Tower = struct {
         const w = try t.weight(block, leaf);
         var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
         l.groups[1] = std.math.divCeil(usize, t.ctl.as(model.Ctl)[0].n * per, kernels.gemmRows(w.k)) catch unreachable;
-        cmds.setBuffer(in, 0, 0);
-        cmds.setBuffer(w.buf, w.off, 1);
-        cmds.setBuffer(out, 0, 2);
-        try t.param(cmds, block, leaf ++ ".bias", 3);
-        cmds.setBuffer(t.ctl, 0, 4);
-        cmds.launch(l);
+        try cmds.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
     }
 
     /// h = the layer norm `block``leaf` of the streams, as halfs (kernels/vis_norm.metal).
     fn norm(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
-        cmds.setPipeline(try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }}));
-        cmds.setBuffer(w.x, 0, 0);
-        try t.param(cmds, block, leaf ++ ".weight", 1);
-        try t.param(cmds, block, leaf ++ ".bias", 2);
-        cmds.setBuffer(w.h, 0, 3);
-        cmds.dispatch(.{ w.grid.rows, 1, 1 }, .{ t.dim / 4, 1, 1 });
+        const p = try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }});
+        try cmds.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
     }
 };
 
