@@ -2112,7 +2112,7 @@ pub const Model = struct {
         .{ .part = "attn_qkv_gate", .rows = 2 }, .{ .part = "shexp", .rows = 2 },
         .{ .part = "ssm_out", .rows = 2 },       .{ .part = "attn_q.", .rows = 2 },
         .{ .part = "attn_output", .rows = 2 },   .{ .part = "output.weight", .rows = 2 },
-        .{ .part = "hc_", .rows = 3 },           .{ .part = "eh_proj", .rows = 1 },
+        .{ .part = "hc_", .rows = 2 },           .{ .part = "eh_proj", .rows = 1 },
     };
 
     /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "all": every weight; else parts of
@@ -4500,16 +4500,16 @@ test "steps that write other parts of one buffer run side by side, and what read
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 2));
-    try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 2));
+    try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 1));
     try std.testing.expect(Model.mxTakes("auto", "nextn.eh_proj.weight", 1));
-    try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 3));
+    try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 2));
     try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
     try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
     try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));
     try std.testing.expect(!Model.mxTakes("hc_,shexp", "ssm_out.weight", 1));
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_ffn_up.weight", 1));
     try std.testing.expect(!Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 1));
-    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 3));
+    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
