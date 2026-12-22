@@ -310,6 +310,132 @@ pub const Trial = struct {
     }
 };
 
+/// OPENMX_HEAD_AB (bench): the first pass of each run of drafts (`Model.draftChain`) also runs plain and under other
+/// settings (as OPENMX_AB's), in a random order, once the run is made. The trunk's next forward then says what each
+/// pass's draft was worth: the chance that a draft drawn from its distribution stands. Both sides are cut as a request
+/// with top_p 0.95, top_k 20 and temperature 1 cuts them.
+pub const HeadTrial = struct {
+    const top_k = 20;
+    const top_p = 0.95;
+    /// What a sampler leaves of a row, best first.
+    const Dist = struct {
+        n: usize = 0,
+        ids: [top_k]u32 = undefined,
+        p: [top_k]f64 = undefined,
+
+        /// The chance that a draft drawn from `q` stands against `p`: held to `share` of q (1: exact sampling).
+        fn stands(q: *const Dist, p: *const Dist, share: f64) f64 {
+            var sum: f64 = 0;
+            for (q.ids[0..q.n], q.p[0..q.n]) |id, qi| for (p.ids[0..p.n], p.p[0..p.n]) |other, pi| {
+                if (id == other) sum += @min(qi, pi / share);
+            };
+            return sum;
+        }
+    };
+    const Sample = struct { variant: usize, base: f64, ms: f64 };
+
+    variants: []const []const Trial.Setting,
+    programs: [][Program.count]?[]const Step,
+    samples: std.ArrayList(Sample) = .empty,
+    /// The passes just run, the plain one first; `waits`: the trunk has not run since.
+    dists: []Dist,
+    waits: bool = false,
+    turn: usize = 0,
+    /// Of each pass against the trunk: the chance that its draft stands under exact and under lenient (0.5) checking, and
+    /// that less the plain pass's.
+    stood: [2][]std.ArrayList(f64),
+
+    fn init(gpa: std.mem.Allocator, text: []const u8) !HeadTrial {
+        const variants = try Trial.parse(gpa, text);
+        const t = HeadTrial{
+            .variants = variants,
+            .programs = try gpa.alloc([Program.count]?[]const Step, variants.len),
+            .dists = try gpa.alloc(Dist, variants.len + 1),
+            .stood = .{ try gpa.alloc(std.ArrayList(f64), variants.len + 1), try gpa.alloc(std.ArrayList(f64), variants.len + 1) },
+        };
+        @memset(t.programs, @splat(null));
+        for (t.stood) |lists| @memset(lists, .empty);
+        return t;
+    }
+
+    /// What top_p, top_k and temperature 1 leave of `row`; `id(context, place)` names a place. `whole`: top_p takes its
+    /// share of the row's mass, as the trunk's sampler does, else of the `top_k` best's, as `draft_pick` does.
+    fn cut(row: []const f32, context: anytype, comptime id: anytype, whole: bool) Dist {
+        var places: [top_k]usize = undefined;
+        var n: usize = 0;
+        for (row, 0..) |v, i| {
+            if (n == top_k and !(v > row[places[n - 1]])) continue;
+            var at = if (n < top_k) n else n - 1;
+            while (at > 0 and row[places[at - 1]] < v) : (at -= 1) places[at] = places[at - 1];
+            places[at] = i;
+            if (n < top_k) n += 1;
+        }
+        const top: f64 = row[places[0]];
+        var total: f64 = 0;
+        if (whole) {
+            for (row) |v| total += @exp(v - top);
+        } else for (places[0..n]) |i| {
+            total += @exp(row[i] - top);
+        }
+        var d = Dist{};
+        var mass: f64 = 0;
+        while (d.n < n and mass < top_p * total) : (d.n += 1) {
+            d.ids[d.n] = id(context, places[d.n]);
+            d.p[d.n] = @exp(row[places[d.n]] - top);
+            mass += d.p[d.n];
+        }
+        for (d.p[0..d.n]) |*v| v.* /= mass;
+        return d;
+    }
+
+    fn sameId(_: void, i: usize) u32 {
+        return @intCast(i);
+    }
+
+    /// The trunk's row for the token the passes ran behind.
+    fn settle(t: *HeadTrial, gpa: std.mem.Allocator, row: []const f32) !void {
+        t.waits = false;
+        const p = cut(row, {}, sameId, true);
+        for (t.stood, [_]f64{ 1, 0.5 }) |lists, share| {
+            const plain = t.dists[0].stands(&p, share);
+            for (lists, t.dists, 0..) |*list, *q, v| try list.append(gpa, q.stands(&p, share) - if (v == 0) 0 else plain);
+        }
+    }
+
+    fn mean(x: []const f64) [2]f64 {
+        const n: f64 = @floatFromInt(x.len);
+        var sum: f64 = 0;
+        for (x) |v| sum += v;
+        var sq: f64 = 0;
+        for (x) |v| sq += (v - sum / n) * (v - sum / n);
+        return .{ sum / n, @sqrt(sq) / n };
+    }
+
+    /// Every pass since the load, by variant.
+    fn report(t: *HeadTrial, gpa: std.mem.Allocator) !void {
+        const n = t.stood[0][0].items.len;
+        if (n < 5) return;
+        std.debug.print("headab 0: {d} passes, a draft stands {d:.4} exact, {d:.4} lenient\n", .{ n, mean(t.stood[0][0].items)[0], mean(t.stood[1][0].items)[0] });
+        for (t.variants, 0..) |set, v| {
+            var base: std.ArrayList(f64) = .empty;
+            defer base.deinit(gpa);
+            var diff: std.ArrayList(f64) = .empty;
+            defer diff.deinit(gpa);
+            for (t.samples.items) |s| if (s.variant == v) {
+                try base.append(gpa, s.base);
+                try diff.append(gpa, s.ms - s.base);
+            };
+            const b = Trial.middle(base.items);
+            const d = Trial.middle(diff.items);
+            const e = mean(t.stood[0][v + 1].items);
+            const l = mean(t.stood[1][v + 1].items);
+            std.debug.print("headab {d}:", .{v + 1});
+            for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
+            std.debug.print(" | gpu ms {d:.4} {d:.4} (se {d:.4}) | stands exact {d:.4} (se {d:.4}) lenient {d:.4} (se {d:.4})\n", .{ b[0], d[0], d[1], e[0], e[1], l[0], l[1] });
+        }
+    }
+};
+
 const Buf = metal.Buffer;
 /// The most candidates a draft reads (sample.max_cands, which imports this file).
 const sample_cands = 64;
@@ -1487,6 +1613,8 @@ pub const Model = struct {
     twin: bool = false,
     /// OPENMX_AB (`Trial`), and the last forward's GPU time and its time from the first encode to the wake, in ms.
     trial: ?Trial = null,
+    /// OPENMX_HEAD_AB (`HeadTrial`).
+    head_trial: ?HeadTrial = null,
     last_gpu: f64 = 0,
     last_run: f64 = 0,
     pq_log: bool = false,
@@ -1600,6 +1728,7 @@ pub const Model = struct {
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
         if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
+        if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
         md.pq_log = knob("OPENMX_PQLOG") != null;
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
         md.cand_log = knob("OPENMX_CANDLOG") != null;
@@ -1943,19 +2072,22 @@ pub const Model = struct {
         .{ .part = "attn_qkv_gate", .rows = 2 }, .{ .part = "shexp", .rows = 2 },
         .{ .part = "ssm_out", .rows = 2 },       .{ .part = "attn_q.", .rows = 2 },
         .{ .part = "attn_output", .rows = 2 },   .{ .part = "output.weight", .rows = 2 },
-        .{ .part = "hc_", .rows = 3 },
+        .{ .part = "hc_", .rows = 3 },           .{ .part = "eh_proj", .rows = 1 },
     };
 
-    /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "auto": by `mx_from`; "all": every
-    /// weight; else parts of leaves, separated by commas.
+    /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "all": every weight; else parts of
+    /// leaves, separated by commas, where the part "auto" is `mx_from`.
     fn mxTakes(list: []const u8, leaf: []const u8, m: usize) bool {
         if (std.mem.eql(u8, list, "all")) return true;
-        if (std.mem.eql(u8, list, "auto")) {
-            for (mx_from) |f| if (std.mem.indexOf(u8, leaf, f.part) != null) return m >= f.rows;
-            return false;
-        }
         var it = std.mem.tokenizeScalar(u8, list, ',');
-        while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, "auto")) {
+                for (mx_from) |f| if (std.mem.indexOf(u8, leaf, f.part) != null) {
+                    if (m >= f.rows) return true;
+                    break;
+                };
+            } else if (std.mem.indexOf(u8, leaf, part) != null) return true;
+        }
         return false;
     }
 
@@ -2128,6 +2260,8 @@ pub const Model = struct {
         halved: ?usize = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
+        /// Experts a row's block runs, the best by the router (OPENMX_HEAD_PICKS; else all it picks).
+        picks: usize,
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
 
@@ -2234,7 +2368,7 @@ pub const Model = struct {
                 .act = o.act,
                 .hc = hp.hc,
                 .low = hp.low,
-                .picks = if (o.picks) hp.picks else 0,
+                .picks = if (o.picks) b.picks else 0,
                 .own_rows = o.own_rows,
                 .pair = o.pair != null,
                 .list = o.list,
@@ -2399,7 +2533,7 @@ pub const Model = struct {
             try b.kernel("hc", &.{
                 mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
                 mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
-                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks),
+                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", b.picks),
             }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
@@ -2520,8 +2654,8 @@ pub const Model = struct {
             // beside the router, its second beside the banks' gate and up (0.03 to 0.04 ms less a forward of 1 to 4 rows
             // than beside the picks; none of the other places did better at 2 rows and more).
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
-            const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
-            try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
+            const parts: usize = if (hp.experts == 256 and b.picks <= 8) 1 else wide / hp.experts;
+            try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", b.picks), mac("DIM", hp.dim), mac("PARTS", parts), mac("PICK_MIN", md.pick_min), mac("PICK_NORM", @intFromBool(md.pick_norm)) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
                 fx(0, s.route), fx(1, s.pick), fx(2, s.x), try b.param(3, "ffn_gate_inp_shexp.weight"), fx(4, s.shared_gate),
             });
             if (md.share) |counts| if (b.m >= 2 and b.m <= slots) {
@@ -2787,6 +2921,7 @@ pub const Model = struct {
         // The bench build's check of the GPU's speed (a slow period shows apart from code changes).
         if (bench) md.reference() catch {};
         if (md.trial) |*trial| trial.report(md.gpa) catch {};
+        if (md.head_trial) |*trial| trial.report(md.gpa) catch {};
         const names = Clock.names;
         for (names, 0..) |name, k| {
             const n = t.forwards[k];
@@ -3068,7 +3203,53 @@ pub const Model = struct {
             clock.drafts += made;
             clock.short_drafts += made;
         }
+        if (md.head_trial != null) try md.runHeadTrial(st, token);
         return made;
+    }
+
+    /// OPENMX_HEAD_AB: the head's first pass behind `token`, plain and under each variant.
+    fn runHeadTrial(md: *Model, st: *State, token: u32) !void {
+        const t = &md.head_trial.?;
+        const timed = clock.on;
+        clock.on = false;
+        defer clock.on = timed;
+        const order = try md.gpa.alloc(usize, t.variants.len + 1);
+        defer md.gpa.free(order);
+        for (order, 0..) |*o, i| o.* = i;
+        var prng = std.Random.DefaultPrng.init(t.turn);
+        prng.random().shuffle(usize, order);
+        t.turn += 1;
+        const below = md.draft_below;
+        const from = t.samples.items.len;
+        errdefer t.samples.shrinkRetainingCapacity(from);
+        var base: f64 = 0;
+        // A pass ahead of the timed ones, for the first of them to follow one as the others do.
+        for (0..order.len + 1) |i| {
+            const v = if (i == 0) 0 else order[i - 1];
+            if (v != 0) {
+                Trial.active = t.variants[v - 1];
+                std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
+                if (knob("OPENMX_DRAFT_SHORT")) |text| md.draft_below = @min(below, std.fmt.parseInt(usize, std.mem.span(text), 10) catch below);
+            }
+            defer if (v != 0) {
+                md.draft_below = below;
+                std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
+                Trial.active = null;
+            };
+            if (!try md.runDraft(st, token, 0)) return error.ShortlistOff;
+            if (i == 0) continue;
+            const Place = struct {
+                md: *const Model,
+                st: *const State,
+                fn id(p: @This(), at: usize) u32 {
+                    return p.md.shortId(p.st, at);
+                }
+            };
+            t.dists[v] = HeadTrial.cut(md.shortRow(st), Place{ .md = md, .st = st }, Place.id, false);
+            if (v == 0) base = md.last_gpu else try t.samples.append(md.gpa, .{ .variant = v - 1, .base = 0, .ms = md.last_gpu });
+        }
+        for (t.samples.items[from..]) |*x| x.base = base;
+        t.waits = true;
     }
 
     /// Every program, built twice: once to list the kernels, which are then compiled side by side, and once with them.
@@ -3173,7 +3354,7 @@ pub const Model = struct {
         const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         const packed_before = md.mx_bytes;
         defer md.packReport(packed_before);
-        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
+        var b = Builder{ .md = md, .picks = md.hp.picks, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
@@ -3181,6 +3362,7 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             if (which == .draft_short or which == .chain_short) b.short = md.draft_below;
+            if (knob("OPENMX_HEAD_PICKS")) |v| b.picks = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks, 1, hp.picks);
             try b.head(true, if (which == .draft or which == .draft_short) sl(2, .hist, last) else fx(2, s.h));
             markWaits(b.steps.items);
             md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
@@ -3340,6 +3522,9 @@ pub const Model = struct {
         }
         if (md.trial != null and ids.len <= md.slots) try md.runTrial(which, st, pos, ids.len);
         try md.run(which, st, pos, ids.len, logits, out);
+        if (md.head_trial) |*t| if (t.waits) {
+            if (ids.len <= md.slots and logits) try t.settle(md.gpa, md.scratch.logits.as(f32)[0..hp.vocab]) else t.waits = false;
+        };
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
         if (!md.gdn_lazy) return;
@@ -3664,8 +3849,8 @@ pub const Model = struct {
                 bound = .{};
             }
             wait = wait or step.wait;
-            if (skip) |list| if (!which.drafting() and skipped(list, step.name)) continue;
-            if (nowait) |list| if (!which.drafting() and (std.mem.eql(u8, list, "1") or skipped(list, step.name))) {
+            if (skip) |list| if ((!which.drafting() or Trial.active != null) and skipped(list, step.name)) continue;
+            if (nowait) |list| if ((!which.drafting() or Trial.active != null) and (std.mem.eql(u8, list, "1") or skipped(list, step.name))) {
                 wait = false;
             };
             var groups = step.launch.groups;
@@ -3785,7 +3970,7 @@ pub const Model = struct {
     /// QoS class. A slow period (clocks, heat, another GPU client) shows here, apart from any change to the code.
     fn reference(md: *Model) !void {
         const steps = md.reference_steps orelse blk: {
-            var b = Builder{ .md = md, .m = 1, .slots = 1, .ctl = md.ctl };
+            var b = Builder{ .md = md, .picks = md.hp.picks, .m = 1, .slots = 1, .ctl = md.ctl };
             try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), md.scratch.x, md.scratch.logits, .{});
             md.reference_steps = try b.steps.toOwnedSlice(md.gpa);
             break :blk md.reference_steps.?;
@@ -4184,11 +4369,15 @@ test "OPENMX_TWICE names leaves by parts of their names, and one layer's when th
 test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 2));
     try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 2));
+    try std.testing.expect(Model.mxTakes("auto", "nextn.eh_proj.weight", 1));
     try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 3));
     try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
     try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
     try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));
     try std.testing.expect(!Model.mxTakes("hc_,shexp", "ssm_out.weight", 1));
+    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_ffn_up.weight", 1));
+    try std.testing.expect(!Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 1));
+    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 3));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
@@ -4205,6 +4394,23 @@ test "OPENMX_AB's divergence: none for a shifted row, the closed form for two to
     // p = (1/2, 1/2), q = (3/4, 1/4).
     const far = Trial.divergence(&.{ 0, 0 }, &.{ @log(3.0), 0 });
     try std.testing.expectApproxEqAbs(0.5 * @log(4.0 / 3.0), far.kl, 1e-6);
+}
+
+test "OPENMX_HEAD_AB's price of a draft: what top_p and top_k leave of a row, and the chance that a draw from one row stands against another" {
+    // Shares 0.6, 0.3 and 0.1 (e^-20 beside them): the third is past the 0.95.
+    const row = [_]f32{ @log(3.0), -20, @log(6.0), 0 };
+    const p = HeadTrial.cut(&row, {}, HeadTrial.sameId, true);
+    try std.testing.expectEqual(@as(usize, 3), p.n);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 3 }, p.ids[0..3]);
+    try std.testing.expectApproxEqAbs(0.6, p.p[0], 1e-6);
+    try std.testing.expectApproxEqAbs(1.0, p.stands(&p, 1), 1e-9);
+    const sure = HeadTrial.cut(&.{ 0, 30, 0, 0 }, {}, HeadTrial.sameId, false);
+    try std.testing.expectEqual(@as(usize, 1), sure.n);
+    try std.testing.expectEqual(@as(f64, 0), sure.stands(&p, 1));
+    // All on id 3, which p gives 0.1: it stands 0.1 of the time, and twice that when held to half of q.
+    const third = HeadTrial.cut(&.{ 0, 0, 0, 30 }, {}, HeadTrial.sameId, false);
+    try std.testing.expectApproxEqAbs(0.1, third.stands(&p, 1), 1e-6);
+    try std.testing.expectApproxEqAbs(0.2, third.stands(&p, 0.5), 1e-6);
 }
 
 test "OPENMX_AB's variants, and their settings ahead of the environment's while one is active" {
