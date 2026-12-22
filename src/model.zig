@@ -474,6 +474,10 @@ pub const max_chunk_rows = 8192;
 const min_chunk_rows = 512;
 /// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
+/// The rest of a prompt that forwards of up to `slots` rows read sooner than a chunk forward does on matrix units, whose
+/// time hardly depends on its rows while they are few: on an M5 Pro 16 rows take 42 ms and 66, 24 rows 62 and 72, 32 rows 82
+/// and 79.
+const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
@@ -1140,6 +1144,8 @@ const Step = struct {
     past: usize = 0,
     /// It reads the n-gram rows the host stages (`Model.startNgrams`).
     staged: bool = false,
+    /// The output head of a forward of a few rows: left out when the forward is not asked for its logits.
+    head: bool = false,
     /// It writes other bytes than the steps it stands with do, where they write the same buffer.
     apart: bool = false,
 
@@ -1535,6 +1541,9 @@ pub const Model = struct {
     table_fd: std.c.fd_t = -1,
     readers: usize = os.max_readers,
     table_seen: []u32 = &.{},
+    /// The most tokens a prompt may be short of its end to be read by forwards of up to `slots` rows and not by a
+    /// chunk (`state.Slot.prefill`).
+    read_rows: usize = 0,
     embd: gguf.Tensor,
     scratch: Scratch,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
@@ -1771,6 +1780,7 @@ pub const Model = struct {
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
         md.table_fd = std.c.open(md.file.paths[table.shard], .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        md.read_rows = @max(md.slots, if (knob("OPENMX_READ_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (md.nax) @as(usize, short_read) else 0);
         md.table_seen = try gpa.alloc(u32, os.seenWords(table.data.len));
         @memset(md.table_seen, 0);
         // Where the table has room beside the weights, `warmTable` brings the whole of it in, and its rows are copies
@@ -2830,6 +2840,9 @@ pub const Model = struct {
                 for (b.steps.items[rest..]) |*step| step.when = .screened;
             };
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+            if (add_y and b.prefix.len == 0) for (b.steps.items[from..]) |*step| {
+                step.head = true;
+            };
         }
 
         /// The logits off the hidden states in the scratch's `x`, in two stages (`Screen`).
@@ -3540,8 +3553,8 @@ pub const Model = struct {
         return md.programs[@intFromEnum(which)].?;
     }
 
-    /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
-    /// ids, row i's logits are then readable through `top`; of more, the last row's as row 0 if `logits`. A forward
+    /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. With `logits`,
+    /// of up to `max_rows` ids row i's logits are then readable through `top`; of more, the last row's as row 0. A forward
     /// of more can leave the recurrent state as it stood ahead of row `keep` in the scratch's `kept_gdn` and
     /// `kept_hist` (0: no): within a block of `gdn_block` rows, at the cost of a block more of the recurrence.
     pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize, logits: bool) !void {
@@ -3970,6 +3983,7 @@ pub const Model = struct {
                 wait = false;
             };
             var groups = step.launch.groups;
+            if (step.head and !logits) continue;
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when == .whole or step.when == .screened) {
@@ -4003,7 +4017,7 @@ pub const Model = struct {
             }
         }
         // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
-        const out_rows: usize = if (which == .wide) out else if (which.chunked()) @intFromBool(logits) else n;
+        const out_rows: usize = if (!logits) 0 else if (which == .wide) out else if (which.chunked()) 1 else n;
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         md.waitNgrams(which);
