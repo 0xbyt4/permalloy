@@ -1,6 +1,8 @@
 // The places of the MTP head's shortlist worth an exact score, from a coarse score of each (src/model.zig `HeadScreen`):
 // the KEEP best or fewer, cut at a step of a scale of BINS steps of 1/8 below the maximum: the lowest step with at most
-// KEEP places at or above it. One threadgroup.
+// KEEP places at or above it. Where the first step alone holds more, its first KEEP places: one thread takes them, so
+// that the draft does not hang on which thread is first. None where the largest score is not a finite number. One
+// threadgroup.
 // The coarse scores: ids 0 to BELOW, then GROUP ids from START on, of which those from SPECIAL on count, then the SEEN
 // ids of `far`, 0 where there is none. most: the largest score of every 32 of the first BELOW, by which most of those
 // are passed over unread.
@@ -27,6 +29,7 @@ kernel void draft_screen(const device float *coarse [[buffer(0)]], const device 
     threadgroup atomic_uint bins[BINS];
     threadgroup atomic_uint got;
     threadgroup uint least;
+    threadgroup bool crowded;
     const uint threads = group_size.x;
     float best = -INFINITY;
     for (uint i = tid; i < SPANS; i += threads) best = max(best, most[i]);
@@ -53,6 +56,7 @@ kernel void draft_screen(const device float *coarse [[buffer(0)]], const device 
             if (held > KEEP) break;
         }
         least = max(b, 1u);
+        crowded = b == 0;
         atomic_store_explicit(&got, 0, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -60,12 +64,25 @@ kernel void draft_screen(const device float *coarse [[buffer(0)]], const device 
         const uint at = atomic_fetch_add_explicit(&got, 1, memory_order_relaxed); \
         if (at < KEEP) { out.ids[at] = id; out.places[at] = place; } \
     }
-    for (uint s = sg; s < SPANS; s += sgs) {
-        if (STEP(most[s]) >= least) continue;
-        const uint i = s * 32 + lane;
-        TAKE(i, i, i)
+#define TAKE_REST(i) TAKE(i, i < OWN ? START + i - BELOW : far[i - OWN], i - (SPECIAL - START))
+    if (crowded) {
+        if (tid == 0) {
+            uint held = 0;
+            for (uint s = 0; s < SPANS && held < KEEP; s++) {
+                if (STEP(most[s]) >= 1) continue;
+                for (uint i = s * 32; i < s * 32 + 32; i++) TAKE(i, i, i)
+                held = atomic_load_explicit(&got, memory_order_relaxed);
+            }
+            for (uint i = BELOW + SPECIAL - START; i < PLACES; i++) if (i < OWN || far[i - OWN] != 0) TAKE_REST(i)
+        }
+    } else {
+        for (uint s = sg; s < SPANS; s += sgs) {
+            if (STEP(most[s]) >= least) continue;
+            const uint i = s * 32 + lane;
+            TAKE(i, i, i)
+        }
+        REST(i) TAKE_REST(i)
     }
-    REST(i) TAKE(i, i < OWN ? START + i - BELOW : far[i - OWN], i - (SPECIAL - START))
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     const uint n = min(atomic_load_explicit(&got, memory_order_relaxed), uint(KEEP));
     if (tid == 0) out.n = n;

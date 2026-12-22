@@ -5,6 +5,7 @@ pub const Id = backend.Id;
 pub const Macro = backend.Macro;
 pub const Device = backend.Device;
 pub const Buffer = backend.Buffer;
+pub const Arg = backend.Arg;
 pub const Pipeline = backend.Pipeline;
 pub const Commands = backend.Commands;
 pub const Times = backend.Times;

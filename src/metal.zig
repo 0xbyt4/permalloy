@@ -85,6 +85,9 @@ pub const Size = extern struct { w: usize, h: usize, d: usize };
 
 pub const Macro = struct { name: []const u8, value: i64 };
 
+/// `Device.leaveUnits`.
+var units_left = false;
+
 /// Every buffer of the process, kept resident (macOS 15 on, else null). The system otherwise lets go of a buffer's
 /// memory a second or two after its last use, and the next forward waits a third of a second to get the weights'
 /// back. It lets go after GPU idle despite the standing request, so a thread asks again every second, as MLX's
@@ -162,9 +165,14 @@ pub const Device = struct {
         return self.gpuGen() >= 15;
     }
 
-    /// Whether the GPU has the matrix units the chunk family's kernels run on: generation 17 (M5) on.
+    /// Whether the kernels of the matrix units run: generation 17 (M5) on, until `leaveUnits`.
     pub fn matrixUnits(self: Device) bool {
-        return self.gpuGen() >= 17;
+        return self.gpuGen() >= 17 and !units_left;
+    }
+
+    /// No matrix units from here on, in this process (src/units.zig).
+    pub fn leaveUnits(_: Device) void {
+        units_left = true;
     }
 
     pub fn maxBufferLength(self: Device) usize {
@@ -251,14 +259,18 @@ pub const Device = struct {
             std.debug.print("pipeline {s}: {s}\n", .{ function, utf8(msg(Id, err, "localizedDescription", .{})) });
             return error.PipelineFailed;
         };
-        var writes: u32 = 0;
+        var out = Pipeline{ .id = p, .name = function };
         const bindings = msg(Id, info, "bindings", .{});
         for (0..msg(usize, bindings, "count", .{})) |i| {
             const b = msg(Id, bindings, "objectAtIndex:", .{i});
             // MTLBindingTypeBuffer, and an access other than MTLBindingAccessReadOnly: a `device` (not `const`) buffer.
-            if (msg(isize, b, "type", .{}) == 0 and msg(isize, b, "access", .{}) != 0) writes |= @as(u32, 1) << @intCast(msg(usize, b, "index", .{}));
+            if (msg(isize, b, "type", .{}) != 0) continue;
+            const bit = @as(u32, 1) << @intCast(msg(usize, b, "index", .{}));
+            out.buffers |= bit;
+            if (msg(isize, b, "access", .{}) != 0) out.writes |= bit;
         }
-        return .{ .id = p, .writes = writes };
+        out.fits = msg(usize, p, "staticThreadgroupMemoryLength", .{}) <= msg(usize, self.dev, "maxThreadgroupMemoryLength", .{});
+        return out;
     }
 
     /// `len` bytes of `to` at `to_at` = those of `from` at `from_at` (elsewhere, if in one buffer), on the GPU: tens
@@ -351,11 +363,52 @@ pub const Buffer = struct {
 
 pub const Pipeline = struct {
     id: Id,
-    /// The buffer indices its function may write, a bit each.
+    /// Its function.
+    name: []const u8 = "",
+    /// The buffer indices its function declares, a bit each, and those it may write.
+    buffers: u32 = 0,
     writes: u32 = 0,
+    /// Whether its threadgroup memory is within the GPU's.
+    fits: bool = true,
 
-    pub fn maxThreads(self: Pipeline) usize {
-        return msg(usize, self.id, "maxTotalThreadsPerThreadgroup", .{});
+    /// Whether this GPU runs it in threadgroups of `group` threads: the limit falls with the registers it takes, and
+    /// differs between GPUs.
+    pub fn holds(self: Pipeline, group: [3]usize) bool {
+        return self.fits and group[0] * group[1] * group[2] <= msg(usize, self.id, "maxTotalThreadsPerThreadgroup", .{});
+    }
+
+    /// An error unless `bound` (a bit an index) has every buffer the function declares, and this GPU holds its
+    /// threadgroups of `group` threads. An index left out is no error to Metal: the dispatch takes the buffer that an
+    /// earlier one left there, and writes it if it is one the function writes. A pipeline only listed
+    /// (`kernels.Kernels.list`) passes.
+    pub fn check(self: Pipeline, bound: u32, group: [3]usize) !void {
+        if (self.id == null) return;
+        const left = self.buffers & ~bound;
+        if (left != 0) {
+            std.debug.print("kernel {s}: no buffer is bound at index {d}\n", .{ self.name, @ctz(left) });
+            return error.KernelBufferUnbound;
+        }
+        if (!self.holds(group)) {
+            std.debug.print("kernel {s}: this GPU does not hold its threadgroups of {d} x {d} x {d}\n", .{ self.name, group[0], group[1], group[2] });
+            return error.KernelTooLarge;
+        }
+    }
+};
+
+/// What a dispatch binds at an index: a buffer from an offset on, or bytes copied into the command buffer.
+pub const Arg = union(enum) {
+    buf: struct { Buffer, usize },
+    bytes: []const u8,
+    /// Nothing: the kernel has no buffer there.
+    none,
+
+    pub fn of(b: Buffer) Arg {
+        return .{ .buf = .{ b, 0 } };
+    }
+
+    /// The indices that `n` arguments take from 0 on, a bit each.
+    pub fn mask(n: usize) u32 {
+        return @intCast((@as(u64, 1) << @intCast(n)) - 1);
     }
 };
 
@@ -437,9 +490,24 @@ pub const Commands = struct {
         msg(void, self.enc, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
     }
 
-    pub fn launch(self: Commands, l: anytype) void {
+    /// `args` at the indices from 0 on, and `l` (`kernels.Launch`) over them, checked (`Pipeline.check`).
+    pub fn launch(self: Commands, l: anytype, args: []const Arg) !void {
+        var bound: u32 = 0;
+        for (args, 0..) |arg, i| if (arg != .none) {
+            bound |= @as(u32, 1) << @intCast(i);
+        };
+        try l.pipeline.check(bound, l.group);
         self.setPipeline(l.pipeline);
+        self.setArgs(args);
         self.dispatch(l.groups, l.group);
+    }
+
+    pub fn setArgs(self: Commands, args: []const Arg) void {
+        for (args, 0..) |arg, i| switch (arg) {
+            .buf => |b| self.setBuffer(b[0], b[1], i),
+            .bytes => |b| self.setBytes(b, i),
+            .none => {},
+        };
     }
 
     pub fn commit(self: Commands) void {
