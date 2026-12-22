@@ -5,7 +5,9 @@
 // dispatches' grids: those of `plan`, or none where the run of drafts ends here. One threadgroup.
 // The best are found without a round for each: the places within a window below the maximum, the narrowest that holds
 // `keep` of them, are gathered, and each counts those ahead of it. A window with over ROOM places (a flat row) gives
-// way to a narrower one: then fewer than `keep` may be found, which is still a distribution to draw from.
+// way to a narrower one: then fewer than `keep` may be found, which is still a distribution to draw from. Equal logits
+// stand by their ids, not by their places, which draft_screen fills in no order.
+// Where the largest logit is not a finite number there is nothing to draw: `Drawn.n` is 0 and the run ends.
 // KEEP (else 0): the logits are the exact ones of the places kernels/draft_screen.metal kept, at most KEEP.
 // Macros: DIM (the embedding's halfwords a token), STEPS (a pass's dispatches), CANDS (`Drawn`'s room).
 #include "model.h"
@@ -49,8 +51,10 @@ struct Kept {
     uint places[KEEP];
 };
 #define PLACES screened.n
+#define ID(q) screened.ids[q]
 #else
 #define PLACES o.places
+#define ID(q) ((q) < o.below ? (q) : (q) < o.below + o.specials ? o.special_from + (q) - o.below : far[(q) - o.below - o.specials])
 #endif
 
 kernel void draft_pick(const device float *logits [[buffer(0)]], const device uint *far [[buffer(1)]],
@@ -90,7 +94,7 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
         if (lane == 0) part_n[sg * WINDOWS + w] = c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint keep = min(min(o.keep, uint(CANDS)), places);
+    const uint keep = isfinite(top) ? min(min(o.keep, uint(CANDS)), places) : 0;
     uint window = 0;
     for (uint w = 0; w < WINDOWS; w++) {
         const uint c = simd_sum(lane < sgs ? part_n[lane * WINDOWS + w] : 0);
@@ -108,13 +112,21 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
     const uint count = min(atomic_load_explicit(&got, memory_order_relaxed), uint(ROOM));
     const uint n = min(count, keep);
     for (uint c = tid; c < count; c += threads) {
-        // Best first, the lower place on a tie.
+        // Best first, the lower id on a tie.
         uint ahead = 0;
-        for (uint j = 0; j < count; j++) ahead += got_v[j] > got_v[c] || (got_v[j] == got_v[c] && got_i[j] < got_i[c]);
+        for (uint j = 0; j < count; j++) ahead += got_v[j] > got_v[c] || (got_v[j] == got_v[c] && ID(got_i[j]) < ID(got_i[c]));
         if (ahead < n) { list[ahead] = got_v[c]; place[ahead] = got_i[c]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
+    if (tid == 0 && n == 0) {
+        out.id = 0;
+        out.n = 0;
+        out.p[0] = 0;
+        out.run = 0;
+        out.kept = 0;
+        out.more = more = 0;
+        chosen = 0;
+    } else if (tid == 0) {
         float t = 1;
         uint kept = n;
         for (uint s = 0; s < 4; s++) {
@@ -143,11 +155,7 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
         for (uint i = 0; i < kept; i++) {
             const float p = exp((list[i] - list[0]) / t) / total;
             const uint q = place[i];
-#if KEEP
-            out.ids[i] = screened.ids[q];
-#else
-            out.ids[i] = q < o.below ? q : q < o.below + o.specials ? o.special_from + q - o.below : far[q - o.below - o.specials];
-#endif
+            out.ids[i] = ID(q);
             out.p[i] = p;
             if (done || p <= 0) continue;
             won = i;

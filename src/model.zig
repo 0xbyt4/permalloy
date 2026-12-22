@@ -3975,8 +3975,9 @@ pub const Model = struct {
         if (try md.runDraft(st, token, ahead)) {
             // The shortlist's best, the lower id on a tie, as `top`: the ids rise up to the conversation's own.
             const row = md.shortRow(st);
-            // The places in the order of their ids: of those a screen kept, the first alone.
-            const sorted = if (md.head_keep != 0) 1 else md.draft_below + md.hp.vocab - special_from;
+            // The places in the order of their ids: of those a screen kept, the first alone. It keeps none of logits
+            // that are not numbers: then an id of a pass before, for the trunk to turn down.
+            const sorted = if (md.head_keep != 0) @min(row.len, 1) else md.draft_below + md.hp.vocab - special_from;
             var best: usize = 0;
             for (row[0..sorted], 0..) |v, i| if (v > row[best]) {
                 best = i;
