@@ -2152,9 +2152,10 @@ pub const Model = struct {
         .{ .name = "out", .leaves = &.{"output.weight"} },
     };
 
-    /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, and what `spec` makes of it
-    /// (`repackWeights`).
-    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, out: *[3]quants.GgmlType) []const quants.GgmlType {
+    /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, what `spec` makes of it
+    /// (`repackWeights`), and where a head of its own may stand in for it (`trained`, `trainedHead`), those that run
+    /// packed of the types such a head may have.
+    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, trained: bool, out: *[6]quants.GgmlType) []const quants.GgmlType {
         out[0] = own;
         var n: usize = 1;
         if (own == .f32 and std.mem.eql(u8, leaf, "ffn_gate_inp.weight")) {
@@ -2166,10 +2167,15 @@ pub const Model = struct {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
             const ty = std.meta.stringToEnum(quants.GgmlType, pair[eq + 1 ..]) orelse continue;
             for (repack_classes) |c| if (repack.makes(ty) and std.mem.eql(u8, c.name, pair[0..eq]) and c.has(leaf)) {
-                out[@min(n, out.len - 1)] = ty;
-                n = @min(n + 1, out.len);
+                // The last of a list that names a class more than once.
+                out[@min(n, 2)] = ty;
+                n = @min(n + 1, 3);
             };
         }
+        if (trained) for ([_]quants.GgmlType{ .q8_0, .q4_1, .bf16 }) |ty| if (std.mem.indexOfScalar(quants.GgmlType, out[0..n], ty) == null) {
+            out[n] = ty;
+            n += 1;
+        };
         return out[0..n];
     }
 
@@ -2191,6 +2197,8 @@ pub const Model = struct {
         const gpa = md.gpa;
         const ker = &md.ker;
         const hp = md.hp;
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{hp.layers});
         var forms: std.ArrayList(units.Weight) = .empty;
         defer forms.deinit(gpa);
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -2199,8 +2207,8 @@ pub const Model = struct {
             if (t.n_dims != 2 or isParam(name, t)) continue;
             const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
             if (!mxTakes(list, leaf, max_rows)) continue;
-            var types: [3]quants.GgmlType = undefined;
-            for (typesOf(leaf, t.ty, tuning.repack orelse "", &types)) |ty| {
+            var types: [6]quants.GgmlType = undefined;
+            for (typesOf(leaf, t.ty, tuning.repack orelse "", tuning.head_file and hp.mtp and std.mem.startsWith(u8, name, mtp), &types)) |ty| {
                 var w = units.Weight{ .ty = ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .data = t.data, .hc = std.mem.startsWith(u8, leaf, "hc_") and std.mem.endsWith(u8, leaf, "_up.weight") };
                 if (!ker.packs(ty, w.k)) continue;
                 const group = kernels.Kernels.mxGroup(ty, w.rows);
@@ -5265,12 +5273,14 @@ test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
 }
 
-test "the types a weight may run as: the file's, a router of floats as bf16, and what a list makes of it" {
-    var types: [3]quants.GgmlType = undefined;
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", &types));
+test "the types a weight may run as: the file's, a router of floats as bf16, what a list makes of it, and those of a trained head" {
+    var types: [6]quants.GgmlType = undefined;
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q8_0, .q4_1, .bf16 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", true, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0, .q4_1 }, Model.typesOf("ffn_gate_inp.weight", .f32, "router=q8_0", true, &types));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
