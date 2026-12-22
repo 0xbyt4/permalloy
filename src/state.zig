@@ -12,6 +12,7 @@
 //! then taking the last token too.
 const std = @import("std");
 const model = @import("model.zig");
+const os = @import("os.zig");
 const sample = @import("sample.zig");
 
 const gpa = std.heap.page_allocator;
@@ -291,7 +292,7 @@ pub const Slot = struct {
         if (md.copy_resume) self.resumeCopy(st.ids.items, token, copy[0..most_copied], &match);
         const found = match.n;
         self.bucket = match.bucket;
-        const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, md.ctx - st.ids.items.len);
+        const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, st.end(md) - st.ids.items.len);
         if (again != 0) return self.runAgain(md, token, again, copy[0..found], match.run, room);
         if (self.wideOut(md, found, 0)) |out| return self.wideRound(md, token, 0, copy[0 .. out - 1], match.run);
         const no_copy = !md.copy_drafts;
@@ -445,7 +446,7 @@ pub const Slot = struct {
     /// copied are each verified whatever they are, so the sampling stays exact.
     fn wideOut(self: *const Slot, md: anytype, found: usize, again: usize) ?usize {
         if (md.wide == 0 or !md.copy_drafts) return null;
-        const most = @min(found + 1, md.wide, md.ctx - self.st.ids.items.len);
+        const most = @min(found + 1, md.wide, self.st.end(md) - self.st.ids.items.len);
         if (again + most <= model.max_rows) return null;
         if (self.force_wide != 0) {
             const out = @min(most, self.force_wide);
@@ -1104,7 +1105,7 @@ pub const Cache = struct {
         defer gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(1000 + 7 * i);
         for (self.slots[0..count], 0..) |*s, i| {
-            s.* = .{ .st = try model.State.init(self.md) };
+            s.* = .{ .st = try model.State.init(self.md, if (i == 0) ids.len else 2) };
             while (try s.*.?.prefill(self.md, if (i == 0) ids else ids[0..2], self.interval)) {}
             s.*.?.rewind(self.md, 0);
         }
@@ -1113,6 +1114,16 @@ pub const Cache = struct {
     /// Clears the slots a request ended in an error in (`Slot.spoiled`). Nothing of that request may still run.
     pub fn mend(self: *Cache) !void {
         for (&self.slots) |*s| if (s.*) |*slot| if (slot.spoiled) try slot.clear(self.md);
+    }
+
+    /// Lets go of what slot `at` holds and of the memory it took for it.
+    pub fn erase(self: *Cache, at: usize) !void {
+        if (at >= self.count) return;
+        const slot = if (self.slots[at]) |*s| s else return;
+        errdefer slot.spoiled = true;
+        try slot.clear(self.md);
+        slot.used = 0;
+        try slot.st.setRoom(self.md, 0);
     }
 
     /// Cuts every slot back to before its first token of id `id`: an image whose rows the model no longer keeps. A
@@ -1129,7 +1140,10 @@ pub const Cache = struct {
     /// conversation but would cut away most of it (a subagent or a title request under the same system prompt and
     /// tools) runs in the slot unused longest instead, with the shared part copied there: the conversation stays
     /// whole for its next turn. `want` (a request's `id_slot`) names the slot instead, if there is such a one.
-    pub fn acquire(self: *Cache, prompt: []const u32, want: ?usize) !*Slot {
+    /// The slot gets room for the prompt and a reply of `reply` tokens before any of it runs, so nothing grows, stalls
+    /// or runs out of memory in the middle of a reply. Without that memory: error.NoRoomInMemory, and the slot keeps
+    /// what the prompt shares with it.
+    pub fn acquire(self: *Cache, prompt: []const u32, want: ?usize, reply: usize) !*Slot {
         var shared: [4]usize = undefined;
         var best: usize = 0;
         var oldest: usize = 0;
@@ -1152,8 +1166,19 @@ pub const Cache = struct {
             at = other.?;
             fork = true;
         }
-        if (self.slots[at] == null) self.slots[at] = .{ .st = try model.State.init(self.md) };
+        // A round may run past the reply's last token: a wide one's rows, and the forward sent ahead of it.
+        const need = prompt.len +| reply +| 4 * model.max_wide;
+        if (self.slots[at] == null) self.slots[at] = .{ .st = model.State.init(self.md, need) catch return error.NoRoomInMemory };
         const slot = &self.slots[at].?;
+        {
+            errdefer slot.spoiled = true;
+            slot.rewind(self.md, if (fork) 0 else @min(shared[at], prompt.len - 1));
+            if (slot.spoiled or self.md.dev.copyFailed()) return error.GpuCommandFailed;
+        }
+        const clock = os.nowNs();
+        const had = slot.st.room;
+        slot.st.setRoom(self.md, need) catch |e| return if (e == error.OutOfMemory) error.NoRoomInMemory else e;
+        if (slot.st.room != had) std.debug.print("conversation {d}: room for {d} tokens, before {d} ({d} held, {d:.0} ms)\n", .{ at, slot.st.room.?, had.?, slot.st.ids.items.len, os.msSince(clock) });
         errdefer slot.spoiled = true;
         if (fork) try slot.forkFrom(self.md, &self.slots[best].?, @min(shared[best], prompt.len - 1));
         self.clock += 1;
@@ -2359,7 +2384,7 @@ test "a request that names its slot runs there: a side request that shares most 
     const s = &cache.slots;
 
     // Named: the review runs in slot 1, and the conversation keeps its tokens, its marks and its state.
-    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1));
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1, 0));
     try std.testing.expectEqual(@as(usize, 0), s[1].?.st.ids.items.len);
     try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
     try expectMarks(&s[0].?, &.{ 4, 8, 16 });
@@ -2367,10 +2392,66 @@ test "a request that names its slot runs there: a side request that shares most 
 
     // A slot there is none of: the server picks, as for a request that names none. It takes the slot that shares
     // the most, the conversation's, and cuts it back to its mark at 8: what naming the slot is for.
-    try std.testing.expectEqual(&s[0].?, try cache.acquire(&side, 2));
+    try std.testing.expectEqual(&s[0].?, try cache.acquire(&side, 2, 0));
     try std.testing.expectEqualSlices(u32, talk[0..8], s[0].?.st.ids.items);
     try expectMarks(&s[0].?, &.{ 4, 8 });
     try expectRecurrent(&s[0].?.st, &md, 8, 8);
+}
+
+test "a slot grows and shrinks with its conversation and keeps its bytes, also when it cannot grow" {
+    var md = try forgetModel();
+    md.hp.mtp = false;
+    md.hp.kv = 1;
+    md.hp.hd = 2;
+    md.hp.idx_dim = 2;
+    md.hp.compress = 4;
+    md.room_step = 16;
+    md.room_slack = 32;
+    var st: model.State = .{ .gdn = undefined, .hist = undefined, .far = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .room = 16 };
+    // 4 bytes a token, or a block of 4, each byte its token's or block's place.
+    inline for (.{ &st.kv_k, &st.kv_v, &st.idx_k, &st.idx_b }, .{ 16, 16, 16, 4 }) |b, n| {
+        b.* = try md.dev.buffer(n * 4);
+        for (b.bytes(), 0..) |*x, i| x.* = @intCast(i / 4);
+    }
+    defer {
+        inline for (.{ st.kv_k, st.kv_v, st.idx_k, st.idx_b }) |b| b.deinit();
+        st.ids.deinit(gpa);
+    }
+    for (0..10) |i| try st.ids.append(gpa, @intCast(i));
+    const holds = struct {
+        fn check(x: *const model.State, room: usize) !void {
+            try std.testing.expectEqual(@as(?usize, room), x.room);
+            inline for (.{ x.kv_k, x.kv_v, x.idx_k, x.idx_b }, .{ 10, 10, 10, 2 }) |b, n| {
+                for (b.bytes()[0 .. n * 4], 0..) |got, i| try std.testing.expectEqual(@as(u8, @intCast(i / 4)), got);
+            }
+        }
+    }.check;
+    try st.setRoom(&md, 16);
+    try holds(&st, 16);
+    // Whole steps, and at most the context (64).
+    try st.setRoom(&md, 17);
+    try holds(&st, 32);
+    try st.setRoom(&md, std.math.maxInt(usize));
+    try holds(&st, 64);
+    try std.testing.expectEqual(@as(usize, 64 * 4), st.kv_k.bytes().len);
+    // Less room is kept until it is worth giving back, and never less than what the slot holds.
+    try st.setRoom(&md, 40);
+    try holds(&st, 64);
+    try st.setRoom(&md, 0);
+    try holds(&st, 16);
+    try std.testing.expectEqual(@as(usize, 16 * 4), st.kv_k.bytes().len);
+    try std.testing.expectEqual(@as(usize, 4 * 4), st.idx_b.bytes().len);
+    // A size no device gives: the state stays as it was, and can grow later.
+    md.ctx = 1 << 50;
+    try std.testing.expectError(error.OutOfMemory, st.setRoom(&md, 1 << 49));
+    try holds(&st, 16);
+    try st.setRoom(&md, 33);
+    try holds(&st, 48);
+    // An empty slot (`Cache.erase`) keeps one step.
+    st.ids.clearRetainingCapacity();
+    try st.setRoom(&md, 0);
+    try std.testing.expectEqual(@as(?usize, 16), st.room);
+    try std.testing.expectEqual(@as(usize, 16 * 4), st.kv_k.bytes().len);
 }
 
 test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {
@@ -2416,7 +2497,7 @@ test "a side request under a conversation's opening runs in another slot with th
     };
     const s = &cache.slots;
 
-    const got = try cache.acquire(&side, null);
+    const got = try cache.acquire(&side, null, 0);
     try std.testing.expectEqual(&s[1].?, got);
     // The conversation: untouched.
     try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
@@ -2434,13 +2515,13 @@ test "a side request under a conversation's opening runs in another slot with th
 
     // The conversation's next turn resumes from all it held.
     const next = talk ++ [_]u32{ 41, 42 };
-    try std.testing.expectEqual(&s[0].?, try cache.acquire(&next, null));
+    try std.testing.expectEqual(&s[0].?, try cache.acquire(&next, null, 0));
     try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
     try expectMarks(&s[0].?, &.{ 4, 8, 16, 32 });
 
     // A request that cuts away less than half of a slot still resumes there (a retry, an edited last turn).
     const retry = talk[0..30].* ++ [_]u32{ 80, 81 };
-    try std.testing.expectEqual(&s[0].?, try cache.acquire(&retry, null));
+    try std.testing.expectEqual(&s[0].?, try cache.acquire(&retry, null, 0));
     try std.testing.expectEqualSlices(u32, talk[0..16], s[0].?.st.ids.items);
 }
 

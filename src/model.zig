@@ -114,6 +114,9 @@ pub const speed_profile = struct {
     pub const head_file = true;
 };
 
+/// `Model.room_step`: 8,192 tokens are 0.25 GB of Qwen4 35B-A3B's histories.
+pub const default_room_step: usize = 8192;
+
 /// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
 pub const default_copy_window: usize = 8192;
 
@@ -1139,10 +1142,12 @@ pub const State = struct {
     far_upto: usize = 0,
     /// The token embedding's rows of `far`'s ids, for the drafts the GPU draws itself (`Model.gpu_chain`).
     far_embd: ?Buf = null,
+    /// The tokens the per-token histories (`kv_k`, `kv_v`, `idx_k`, `idx_b`) have room for; null: `Model.ctx`.
+    room: ?usize = null,
     /// One past the places in the conversation of the last ids that joined `far` (0: none).
     far_new: [far_news]usize = @splat(0),
 
-    /// What `init` allocates.
+    /// What `init` allocates, and `setRoom` once the conversation fills the context.
     pub fn bytes(md: *const Model) usize {
         const hp = md.hp;
         return md.slots * (hp.gdnState() + hp.histBytes()) + logBytes(md) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2 + @max(md.draft_seen, 1) * (4 + farRow(md));
@@ -1189,16 +1194,20 @@ pub const State = struct {
         self.last_n = 0;
     }
 
-    pub fn init(md: *const Model) !State {
+    /// The per-token histories start with room for `tokens` tokens (`setRoom`), or for the context where a slot is
+    /// not to grow (`Model.room_step` 0).
+    pub fn init(md: *const Model, tokens: usize) !State {
         const hp = md.hp;
+        const n = roomFor(md, tokens);
         return .{
+            .room = if (md.room_step == 0) null else n,
             .log = if (md.gdn_lazy) try md.dev.buffer(logBytes(md)) else .{ .id = null },
             .gdn = try md.dev.buffer(md.slots * hp.gdnState()),
             .hist = try md.dev.buffer(md.slots * hp.histBytes()),
-            .kv_k = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
-            .kv_v = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
-            .idx_k = try md.dev.buffer(md.ctx * hp.idxStride() * 2),
-            .idx_b = try md.dev.buffer(md.ctx / hp.compress * hp.idxStride() * 2),
+            .kv_k = try md.dev.buffer(n * hp.kvStride() * 2),
+            .kv_v = try md.dev.buffer(n * hp.kvStride() * 2),
+            .idx_k = try md.dev.buffer(n * hp.idxStride() * 2),
+            .idx_b = try md.dev.buffer(n / hp.compress * hp.idxStride() * 2),
             .far = far: {
                 const list = try md.dev.buffer(@max(md.draft_seen, 1) * 4);
                 md.dev.zero(list, @max(md.draft_seen, 1) * 4);
@@ -1206,6 +1215,53 @@ pub const State = struct {
             },
             .far_embd = if (md.gpu_chain) try md.dev.buffer(@max(md.draft_seen, 1) * farRow(md)) else null,
         };
+    }
+
+    /// The room a slot takes for `tokens` tokens: whole steps of `Model.room_step`, one at least, at most the context.
+    fn roomFor(md: *const Model, tokens: usize) usize {
+        if (md.room_step == 0 or tokens >= md.ctx) return md.ctx;
+        return @min(md.ctx, std.mem.alignForward(usize, @max(tokens, 1), md.room_step));
+    }
+
+    /// The tokens the state may hold: no forward goes past them.
+    pub fn end(self: *const State, md: anytype) usize {
+        return self.room orelse md.ctx;
+    }
+
+    /// Makes room for `tokens` tokens, and gives back what is `Model.room_slack` or more over it. The histories lie a
+    /// token after another, so a longer or shorter buffer begins with the same bytes: what the state holds is copied
+    /// on the GPU, a buffer at a time, each old one let go before the next is made. No forward may run on this state.
+    /// On an error the state holds what it held, in the room it had.
+    pub fn setRoom(self: *State, md: *const Model, tokens: usize) !void {
+        const had = self.room orelse return;
+        const want = roomFor(md, @max(tokens, self.ids.items.len));
+        if (want == had or (want < had and had - want < md.room_slack)) return;
+        // The smaller of the two holds while some buffers are of the one and some of the other.
+        if (want < had) self.room = want;
+        const hp = md.hp;
+        const held = self.ids.items.len;
+        const each = [_]struct { buf: *Buf, unit: usize, per: usize }{
+            .{ .buf = &self.kv_k, .unit = hp.kvStride() * 2, .per = 1 },
+            .{ .buf = &self.kv_v, .unit = hp.kvStride() * 2, .per = 1 },
+            .{ .buf = &self.idx_k, .unit = hp.idxStride() * 2, .per = 1 },
+            .{ .buf = &self.idx_b, .unit = hp.idxStride() * 2, .per = hp.compress },
+        };
+        for (each, 0..) |b, i| {
+            // OPENMX_ROOM_MOST (bench): no memory for more room than that, found out with half of the buffers grown.
+            if (knob("OPENMX_ROOM_MOST")) |v| if (i == 2 and want > (std.fmt.parseInt(usize, std.mem.span(v), 10) catch want)) return error.OutOfMemory;
+            const new = try md.dev.buffer(want / b.per * b.unit);
+            const len = held / b.per * b.unit;
+            if (len > 0) {
+                md.dev.copy(new, 0, b.buf.*, 0, len);
+                if (md.dev.copyFailed()) {
+                    new.deinit();
+                    return error.GpuCommandFailed;
+                }
+            }
+            b.buf.deinit();
+            b.buf.* = new;
+        }
+        self.room = want;
     }
 
     /// Brings `far` up to the conversation as it stands. A conversation cut back since is read from its start: an
@@ -1935,6 +1991,11 @@ pub const Model = struct {
     /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
     /// so `draft_below` can be lower for the same drafts. OPENMX_DRAFT_SEEN=<n> sets it.
     draft_seen: usize = 0,
+    /// The steps in tokens in which a conversation's per-token histories grow (`State.setRoom`; 0: every slot has the
+    /// whole context's from the load on), and the room over the need that a slot keeps rather than give back.
+    /// OPENMX_ROOM_STEP (bench).
+    room_step: usize = default_room_step,
+    room_slack: usize = 4 * default_room_step,
     /// With `draft_seen`: the head drafts over every id once more than this many ids were new to the conversation
     /// in its last `short_window` tokens (`far_news` or more: never). OPENMX_SEEN_FAR=<n> sets it.
     seen_far: usize = short_far,
@@ -2144,6 +2205,11 @@ pub const Model = struct {
             md.seen_far = tuning.seen_far;
             if (md.draft_below >= special_from) md.draft_below = 0;
             if (md.draft_below == 0) md.draft_seen = 0;
+        }
+        if (knob("OPENMX_ROOM_STEP")) |v| {
+            const step = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_room_step;
+            md.room_step = std.mem.alignForward(usize, step, hp.compress);
+            md.room_slack = 4 * md.room_step;
         }
         md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
         md.spin = knob("OPENMX_SPIN") != null;
@@ -4184,7 +4250,7 @@ pub const Model = struct {
         const hp = md.hp;
         const pos = st.ids.items.len;
         std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len);
-        if (pos + ids.len > md.ctx) return error.ContextFull;
+        if (pos + ids.len > st.end(md)) return error.ContextFull;
         const t_fwd = os.nowNs();
         var which = Program.of(ids.len, md.slots);
         const small_cap: usize = if (md.nax) nax_small_chunk_rows else small_chunk_rows;
