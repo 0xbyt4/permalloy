@@ -45,7 +45,7 @@ Caching, no matrix units).
 | Plain matvecs: without Dynamic Caching, K-quant weights use the coalesced 16-lanes-a-block kernel and wide batches split rows across the grid, because of L1 thrash and register spills (code comment). | src/kernels.zig:158-163 | Coalesced and split paths | Same paths as M5, except the matrix-unit rules below | verified on M5 Pro only |
 | Activation rows of the column-major matvec walk: 1 with matrix units, else 2. | src/kernels.zig:172 | 2 | 2 | verified on M5 Pro only |
 | Split of K across simdgroups for low-N, high-K matvecs and 1 weight row a simdgroup: matrix units only. | src/kernels.zig:174-185 | Off | Off | verified on M5 Pro only |
-| MoE matvec that reads an expert once for all tokens that picked it (`matvec_share`): Dynamic Caching only. The engine does not use it; only the kernel tests run it. | src/kernels.zig:149-152 | Off | Off in the engine | verified on M5 Pro only |
+| MoE matvec that reads an expert once for every two tokens that picked it (`matvec_share`, `OPENMX_BANK_SHARE`): Dynamic Caching only. | src/kernels.zig:199 | Off | Off by default | verified on M5 Pro only |
 | Hyper-connection read packs wide K-quant units: Dynamic Caching only. | src/kernels.zig:231-234 | Off (UNIT32 slices) | On | verified on M5 Pro only |
 | Dequantize threadgroup size: 1024 threads on M3/M4 for non-coalesced types, else 256. | src/kernels.zig:390 | 256 | 1024 or 256 | verified on M5 Pro only |
 | The conv step runs inside the matvec for small forwards: Dynamic Caching only. | src/model.zig:1620 | Off | On | verified on M5 Pro only |
