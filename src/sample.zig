@@ -167,12 +167,14 @@ pub const Sampler = struct {
         return last;
     }
 
-    /// The chain as kernels/draft_pick.metal takes it, null where a draft's logits are changed first (a bias, a
-    /// penalty), the draw is none (temperature 0) or the chain is longer than its four stages.
+    /// The chain as kernels/draft_pick.metal takes it, null where the draw is none (temperature 0) or the chain is longer
+    /// than its four stages. Bans and a slight penalty are not in it: the drafts are drawn as if there were none, which
+    /// `speculate` allows for (q is what they were drawn from, and a banned draft has no chance under p), and which costs
+    /// the few drafts that fall for it. Any other bias or penalty is left to the CPU.
     pub fn forGpu(self: *const Sampler) ?Pick {
-        const p = self.penalty;
-        if (self.temperature <= 0 or self.order.len > 4 or self.bias.len != 0) return null;
-        if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return null;
+        if (self.temperature <= 0 or self.order.len > 4) return null;
+        for (self.bias) |b| if (!std.math.isNegativeInf(b.by)) return null;
+        if (self.penalty.active() and !self.penalty.slight()) return null;
         var stages: u32 = 0;
         for (self.order, 0..) |stage, i| stages |= @as(u32, switch (stage) {
             .top_k => 1,
@@ -317,7 +319,26 @@ pub const Bias = struct { id: u32, by: f32 };
 
 /// llama.cpp's penalties sampler: over the last `last_n` tokens, each one's logit is divided by `repeat` (multiplied
 /// where not positive), less `frequency` per time it occurs and `presence` once.
-pub const Penalty = struct { last_n: usize = 0, repeat: f32 = 1, frequency: f32 = 0, presence: f32 = 0 };
+pub const Penalty = struct {
+    last_n: usize = 0,
+    repeat: f32 = 1,
+    frequency: f32 = 0,
+    presence: f32 = 0,
+
+    pub fn active(p: Penalty) bool {
+        return p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+    }
+
+    /// Whether the best of a row are still among the ids the two-stage head lists (`model.Model.screen`) once the
+    /// penalty has run. It only lowers scores, of 1024 ids at the most, each by 2 at the most. The list reaches 16
+    /// below the row's best, so it still reaches 14 below the best that is left, however much of the mass the lowered
+    /// ids held; and where it ends at its 2048 ids, over 1000 of them are not lowered. A repeat penalty takes a share
+    /// of the score, which has no such bound.
+    pub fn slight(p: Penalty) bool {
+        return p.repeat == 1 and p.frequency >= 0 and p.presence >= 0 and p.last_n <= 1024 and
+            p.presence + p.frequency * @as(f32, @floatFromInt(p.last_n)) <= 2;
+    }
+};
 
 /// llama.cpp's DRY rule, kept to a thought's own text: the token that would go on with a repeat of `allowed` tokens
 /// or more loses `multiplier * base^(run - allowed)` of its logit, `run` being the longest earlier run of tokens

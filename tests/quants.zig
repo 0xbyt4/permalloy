@@ -2603,6 +2603,59 @@ test "screen_pick lists the best ids of a row down to a step of its scale, at mo
     for (logits.as(f32), before, listed, 0..) |now, was, in, i| try std.testing.expectEqual(if (in) @as(f32, @floatFromInt(1000 * (i / vocab) + i % vocab)) else was, now);
 }
 
+test "screen_ban takes a request's banned ids out of every row and off their spans' maxima, so that screen_pick lists the best of the others" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(93);
+    const rng = prng.random();
+    const vocab = 50_010;
+    const keep = 256;
+    const m = 3;
+    const spans = (vocab + 31) / 32;
+    const ban = try g.ks.get("screen_ban", &.{.{ .name = "VOCAB", .value = vocab }});
+    const pick = try g.ks.get("screen_pick", &.{ .{ .name = "VOCAB", .value = vocab }, .{ .name = "KEEP", .value = keep } });
+    const logits = try g.dev.buffer(m * vocab * 4);
+    defer logits.deinit();
+    const most = try g.dev.buffer(m * spans * 4);
+    defer most.deinit();
+    const list = try g.dev.buffer(m * keep * 4);
+    defer list.deinit();
+    const banned = try g.dev.buffer(65 * 4);
+    defer banned.deinit();
+    // Two in one span, the last id (its span is a short one), and one that is not among the best anyway.
+    const ids = [_]u32{ 31_000, 31_007, vocab - 1, 12 };
+    banned.as(u32)[0] = ids.len;
+    @memcpy(banned.as(u32)[1..][0..ids.len], &ids);
+    const x = logits.as(f32);
+    for (x) |*v| v.* = rng.floatNorm(f32) * 3;
+    // The first banned id has all of the chance: every other id is off the scale below it.
+    for (0..m) |r| {
+        x[r * vocab + ids[0]] = 60;
+        x[r * vocab + ids[1]] = 58;
+        x[r * vocab + ids[2]] = 57;
+        x[r * vocab + 777] = 14;
+        for (0..spans) |s| most.as(f32)[r * spans + s] = std.mem.max(f32, x[r * vocab ..][s * 32 .. @min((s + 1) * 32, vocab)]);
+    }
+    const before = try gpa.dupe(f32, x);
+    defer gpa.free(before);
+    try g.run(.{ .pipeline = ban, .groups = .{ 1, 1, 1 }, .group = .{ m, 1, 1 } }, &.{ logits, most, banned }, &.{ 0, 0, 0 });
+    try g.run(.{ .pipeline = pick, .groups = .{ m, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ logits, list, most }, &.{ 0, 0, 0 });
+    for (0..m) |r| {
+        const row = x[r * vocab ..][0..vocab];
+        for (row, before[r * vocab ..][0..vocab], 0..) |now, was, id| {
+            const out = std.mem.findScalar(u32, &ids, @intCast(id)) != null;
+            try std.testing.expectEqual(if (out) -std.math.inf(f32) else was, now);
+        }
+        for (0..spans) |s| try std.testing.expectEqual(std.mem.max(f32, row[s * 32 .. @min((s + 1) * 32, vocab)]), most.as(f32)[r * spans + s]);
+        // The scale starts at the best of the others now: it is listed, and so is every id within 4 of it.
+        const listed = list.as(u32)[r * keep ..][0..keep];
+        for (ids) |id| try std.testing.expect(std.mem.findScalar(u32, listed, id) == null);
+        for (row, 0..) |v, id| if (v > 10) try std.testing.expect(std.mem.findScalar(u32, listed, @intCast(id)) != null);
+    }
+}
+
 test "logits that are not finite numbers: draft_screen keeps no place, draft_pick makes no draft and ends the run, screen_pick lists the first id; some among finite ones are passed over" {
     const model = openmx.model;
     const cands = openmx.sample.max_cands;
