@@ -406,14 +406,14 @@ fn testFile(kv: []const struct { []const u8, i32 }, tensors: []const TestTensor,
     try W.int(&b, u64, kv.len);
     for (kv) |e| {
         try W.str(&b, e[0]);
-        try W.int(&b, u32, @intFromEnum(ValueType.i32));
+        try W.int(&b, u32, @backingInt(ValueType.i32));
         try W.int(&b, i32, e[1]);
     }
     for (tensors) |t| {
         try W.str(&b, t.name);
         try W.int(&b, u32, @intCast(t.dims.len));
         for (t.dims) |d| try W.int(&b, u64, d);
-        try W.int(&b, u32, @intFromEnum(GgmlType.f32));
+        try W.int(&b, u32, @backingInt(GgmlType.f32));
         try W.int(&b, u64, t.offset);
     }
     while (b.items.len % 32 != 0) try b.append(gpa, 0);
@@ -479,7 +479,7 @@ test "mutated and cut files parse or fail with an error, and their arrays read o
         }
         fn key(list: *std.ArrayList(u8), k: []const u8, t: ValueType) !void {
             try str(list, k);
-            try int(list, u32, @intFromEnum(t));
+            try int(list, u32, @backingInt(t));
         }
     };
     try seed.appendSlice(gpa, "GGUF");
@@ -491,15 +491,15 @@ test "mutated and cut files parse or fail with an error, and their arrays read o
     try W.key(&seed, "big", .u64);
     try W.int(&seed, u64, std.math.maxInt(u64));
     try W.key(&seed, "ints", .array);
-    try W.int(&seed, u32, @intFromEnum(ValueType.i32));
+    try W.int(&seed, u32, @backingInt(ValueType.i32));
     try W.int(&seed, u64, 3);
     for ([_]i32{ 4, -1, 7 }) |v| try W.int(&seed, i32, v);
     try W.key(&seed, "floats", .array);
-    try W.int(&seed, u32, @intFromEnum(ValueType.f32));
+    try W.int(&seed, u32, @backingInt(ValueType.f32));
     try W.int(&seed, u64, 2);
     for ([_]f32{ 0.5, 2 }) |v| try W.int(&seed, u32, @bitCast(v));
     try W.key(&seed, "words", .array);
-    try W.int(&seed, u32, @intFromEnum(ValueType.string));
+    try W.int(&seed, u32, @backingInt(ValueType.string));
     try W.int(&seed, u64, 2);
     try W.str(&seed, "<a>");
     try W.str(&seed, "b");
@@ -510,7 +510,7 @@ test "mutated and cut files parse or fail with an error, and their arrays read o
         try W.int(&seed, u32, 2);
         try W.int(&seed, u64, 32);
         try W.int(&seed, u64, 2);
-        try W.int(&seed, u32, @intFromEnum(GgmlType.q8_0));
+        try W.int(&seed, u32, @backingInt(GgmlType.q8_0));
         try W.int(&seed, u64, i * 68);
     }
     while (seed.items.len % 32 != 0) try seed.append(gpa, 0);

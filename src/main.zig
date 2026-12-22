@@ -11,6 +11,7 @@ pub const kernels = @import("kernels.zig");
 pub const os = @import("os.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const chat = @import("chat.zig");
+pub const behind = @import("behind.zig");
 pub const http = @import("http.zig");
 pub const api = @import("api.zig");
 pub const model = @import("model.zig");
@@ -281,7 +282,6 @@ fn dump(gpa: std.mem.Allocator, path: []const u8) !void {
         out("] {s} shard {d} @{d} {d} bytes\n", .{ std.enums.tagName(quants.GgmlType, t.ty) orelse "?", t.shard, t.offset, t.data.len });
     }
 }
-
 
 /// Replays tests/fixtures/oracle.json (tests/gen_oracle.py): every text and conversation must tokenize to the ids
 /// the release's own tokenizer and chat encoder produce.
