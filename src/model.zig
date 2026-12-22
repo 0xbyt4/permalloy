@@ -249,6 +249,14 @@ pub const Trial = struct {
     sets: [][chains.len]u64,
     apart: [][chains.len]f64,
     turn: usize = 0,
+    /// The running reply's sampler: rows are compared as its bans leave them.
+    like: ?*const sample.Sampler = null,
+
+    /// `row` as the reply's sampler reads it.
+    fn adjusted(t: *const Trial, row: []f32) void {
+        const s = t.like orelse return;
+        for (s.bias) |b| row[b.id] += b.by;
+    }
 
     /// The sampler of the measurements, in the order its clients send and in openmx's own.
     const chains = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &sample.default_order };
@@ -334,7 +342,10 @@ pub const Trial = struct {
         }
         const shift = (@as(f64, b[ib]) + @log(zb)) - (@as(f64, a[ia]) + @log(za));
         var kl: f64 = 0;
-        for (a, b) |x, y| kl += @exp(@as(f64, x) - a[ia]) / za * (@as(f64, x) - y + shift);
+        // A banned id is out of both.
+        for (a, b) |x, y| if (!std.math.isNegativeInf(x)) {
+            kl += @exp(@as(f64, x) - a[ia]) / za * (@as(f64, x) - y + shift);
+        };
         return .{ .kl = kl, .same_best = ia == ib };
     }
 
@@ -1297,8 +1308,9 @@ const Step = struct {
     binds: []const Bind,
     /// `sparse`: only once the context outgrows QSA's budget. `per_block`: so, and over the whole blocks so far
     /// rather than `launch.groups[0]`. `logits`: a chunk's readout, only in a forward that asks for its logits.
-    /// `whole`, `screened`: the output head over every id, or in two stages (`Model.screen`).
-    when: enum { always, sparse, per_block, logits, whole, screened } = .always,
+    /// `whole`, `screened`: the output head over every id, or in two stages (`Model.screen`); `banned`: of the two
+    /// stages, for a request that bans ids (`Model.ban`).
+    when: enum { always, sparse, per_block, logits, whole, screened, banned } = .always,
     /// The grid axis that counts the forward's rows, `per` of them a threadgroup: fewer rows dispatch fewer groups.
     /// `mul` grid rows a row (an MoE's pairs), and `plus` groups beyond those.
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
@@ -1498,7 +1510,12 @@ const Screen = struct {
     most: Buf,
     list: Buf,
     fine: [max_rows]Buf,
+    /// The ids the request bans, a count ahead of them (`Model.ban`).
+    banned: Buf,
 };
+
+/// The most ids a request may ban with the output head in two stages.
+pub const max_banned = 64;
 
 /// A weight's place, what `Model.dense_halfs` is keyed by: its buffer and offset.
 const HalfKey = struct { buf: usize, off: usize };
@@ -1910,7 +1927,7 @@ pub const Model = struct {
     /// OPENMX_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
     /// (`whole_head`).
     screen: ?Screen = null,
-    /// The next forwards' logits are all exact: a request with a bias, penalties or log-probabilities reads any of them.
+    /// The next forwards' logits are all exact: a request that reads more than the best of them (`api.Run.readsAll`).
     whole_head: bool = true,
     /// `links` were made: a state keeps the embedding's rows of its own ids for them (`State.far_embd`).
     gpu_chain: bool = false,
@@ -2641,7 +2658,9 @@ pub const Model = struct {
             .most = try d.buffer(max_rows * ((wt.rows + 31) / 32) * 4),
             .list = try d.buffer(max_rows * keep * 4),
             .fine = undefined,
+            .banned = try d.hostBuffer((1 + max_banned) * 4),
         };
+        s.banned.as(u32)[0] = 0;
         for (&s.fine) |*b| b.* = try d.buffer(keep * 4);
         const share = 8192;
         const floats = try d.buffer(share * wt.k * 4);
@@ -3235,7 +3254,7 @@ pub const Model = struct {
                 for (b.steps.items[from..]) |*step| step.when = .whole;
                 const rest = b.steps.items.len;
                 try b.screened(sc);
-                for (b.steps.items[rest..]) |*step| step.when = .screened;
+                for (b.steps.items[rest..]) |*step| step.when = if (std.mem.eql(u8, step.name, "screen_ban")) .banned else .screened;
             };
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
             if (add_y and b.prefix.len == 0) for (b.steps.items[from..]) |*step| {
@@ -3251,6 +3270,7 @@ pub const Model = struct {
             std.debug.assert(b.m <= max_rows);
             try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
             try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            try b.kernel("screen_ban", &.{mac("VOCAB", hp.vocab)}, .{ 1, 1, 1 }, .{ b.m, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.most), fx(2, sc.banned) });
             const macros = [_]Macro{ mac("VOCAB", hp.vocab), mac("KEEP", sc.keep), mac("M", b.m) };
             try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list), fx(2, sc.most) });
             const own = try md.fileWeight("output.weight");
@@ -4169,10 +4189,17 @@ pub const Model = struct {
         for (0..t.variants.len) |v| for (0..read) |r| {
             const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
             const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
+            // A prompt's logits are whole under every variant, and the reply's sampler may not be there yet.
+            if (!md.whole_head) {
+                if (v == 0) t.adjusted(a);
+                t.adjusted(b);
+            }
             t.compared[v] += 1;
             if (std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) continue;
             t.differ[v] += 1;
-            for (a, b) |x, y| t.gap[v] = @max(t.gap[v], @abs(x - y));
+            for (a, b) |x, y| if (x != y) {
+                t.gap[v] = @max(t.gap[v], @abs(x - y));
+            };
             const far = Trial.divergence(a, b);
             t.kl[v] += far.kl;
             t.flips[v] += @intFromBool(!far.same_best);
@@ -4461,6 +4488,7 @@ pub const Model = struct {
         const skip: ?[]const u8 = if (knob("OPENMX_DIAG_SKIP")) |v| std.mem.span(v) else null;
         // OPENMX_WHOLE_HEAD (bench): the head over every id where OPENMX_SCREEN would run its two stages.
         const whole_head = md.screen == null or md.whole_head or knob("OPENMX_WHOLE_HEAD") != null;
+        const bans = !whole_head and md.screen.?.banned.as(u32)[0] != 0;
         const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
         // Where the end is polled, all but the last steps: this thread sleeps until those begin.
@@ -4507,6 +4535,8 @@ pub const Model = struct {
                 if (!logits) continue;
             } else if (step.when == .whole or step.when == .screened) {
                 if ((step.when == .whole) != whole_head) continue;
+            } else if (step.when == .banned) {
+                if (!bans) continue;
             } else if (step.when != .always and !sparse) continue;
             if (step.out_rows and step.past != 0 and out <= step.past) continue;
             if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
@@ -4916,6 +4946,28 @@ pub const Model = struct {
             while (at < data.len) : (at += std.heap.pageSize()) touched += data[at];
         }
         std.mem.doNotOptimizeAway(touched);
+    }
+
+    /// The ids the next forwards' two-stage output head leaves out, at most `max_banned`. Between two replies, while no
+    /// forward runs.
+    pub fn ban(md: *Model, ids: anytype) void {
+        const to = (md.screen orelse return).banned.as(u32);
+        var n: u32 = 0;
+        for (ids[0..@min(ids.len, max_banned)]) |b| {
+            if (!std.math.isNegativeInf(b.by)) continue;
+            n += 1;
+            to[n] = b.id;
+        }
+        to[0] = n;
+    }
+
+    /// The log-sum-exp of row `m` of the last forward's logits as they stand now, added up anew.
+    pub fn mass(md: *const Model, m: usize) f32 {
+        const x = md.logitsRow(m);
+        const best = std.mem.max(f32, x);
+        var total: f64 = 0;
+        for (x) |v| total += @exp(v - best);
+        return best + @as(f32, @floatCast(@log(total)));
     }
 
     /// Row `m` of the last forward's logits, in memory the CPU and GPU share: a logit lowered here before `top`

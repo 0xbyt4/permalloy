@@ -703,11 +703,13 @@ pub const Run = struct {
     /// two builds can be compared on the same text. Past its end the sampler picks again.
     forced: ?[]const u32 = null,
 
-    /// Whether the reply reads logits beyond the best ones: to adjust them, to report log-probabilities, or because its
-    /// sampler has no top-k.
+    /// Whether the reply reads logits beyond the best ones: to report log-probabilities, because its sampler has no top-k,
+    /// or to adjust them. Bans alone are no such adjustment: the two-stage head leaves them out before it lists the best
+    /// (`model.Model.ban`).
     fn readsAll(r: *const Run) bool {
         const p = r.penalty;
-        if (r.logprobs or r.bias.len > 0 or r.dry.multiplier > 0) return true;
+        if (r.logprobs or r.dry.multiplier > 0 or r.bias.len > model.max_banned) return true;
+        for (r.bias) |b| if (!std.math.isNegativeInf(b.by)) return true;
         if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return true;
         if (r.sampler.temperature <= 0) return false;
         // A top-k that no stage applies cuts nothing. One behind a top-p still leaves its tokens at most.
@@ -724,6 +726,11 @@ pub const Run = struct {
         r.sampler.penalty = r.penalty;
         r.slot.sampler = &r.sampler;
         r.slot.whole_head = r.readsAll();
+        if (model.bench) if (md.trial) |*t| {
+            t.like = &r.sampler;
+        };
+        // No forward runs now: the prompt's is over, and the reply's first is yet to come.
+        if (r.made == 0) md.ban(r.bias);
         if (r.last) |token| try r.slot.next(md, token);
         const t1 = os.nowNs();
         r.last = null;
@@ -731,7 +738,11 @@ pub const Run = struct {
         const lowered = try r.adjust(md.logitsRow(r.slot.logitRow()));
         r.lse = md.top(r.slot.logitRow(), &r.cands);
         // `top` takes the row's mass from the GPU's chunk sums: less what `adjust` took off.
-        if (lowered) |changes| r.lse += @floatCast(@log(@max(1e-30, 1 + rescaled(changes, r.lse))));
+        // What little a ban of nearly all of it leaves is lost in the rounding of the sum: added up anew.
+        if (lowered) |changes| {
+            const left = 1 + rescaled(changes, r.lse);
+            r.lse = if (left < 0.01) md.mass(r.slot.logitRow()) else r.lse + @as(f32, @floatCast(@log(left)));
+        }
         const t2 = os.nowNs();
         if (tm.on and r.slot.chunked) {
             const w = &tm.wide[model.WideStats.bucket(r.slot.wide_out)];
@@ -881,7 +892,7 @@ fn phaseOf(ids: []const u32, marks: [4]u32) ?Phase {
     return null;
 }
 
-test "a reply reads every logit for a bias, penalties, log-probabilities or a sampler without top-k" {
+test "a reply reads every logit for a bias that is no ban, penalties, log-probabilities or a sampler without top-k" {
     var r: Run = undefined;
     r.logprobs = false;
     r.bias = &.{};
@@ -897,6 +908,14 @@ test "a reply reads every logit for a bias, penalties, log-probabilities or a sa
     r.penalty.last_n = 64;
     try std.testing.expect(r.readsAll());
     r.penalty = .{};
+    // Bans are left out before the list is made; another bias may bring up an id that is not listed.
+    r.bias = &.{ .{ .id = 3, .by = -std.math.inf(f32) }, .{ .id = 9, .by = -std.math.inf(f32) } };
+    try std.testing.expect(!r.readsAll());
+    r.bias = &.{ .{ .id = 3, .by = -std.math.inf(f32) }, .{ .id = 9, .by = 1 } };
+    try std.testing.expect(r.readsAll());
+    r.bias = &@as([model.max_banned + 1]Bias, @splat(.{ .id = 3, .by = -std.math.inf(f32) }));
+    try std.testing.expect(r.readsAll());
+    r.bias = &.{};
     r.dry.multiplier = 0.5;
     try std.testing.expect(r.readsAll());
     r.dry = .{};

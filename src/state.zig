@@ -773,8 +773,8 @@ pub const Slot = struct {
     }
 
     /// OPENMX_GPU_CHAIN: up to `n - 1` drafts behind `ids[0]` drawn on the GPU, one pass of the head behind another
-    /// (`model.Model.draftChain`), into `ids[1..]`: how many. Null where it cannot: the request changes logits (a
-    /// bias, a penalty), or the head drafts over every id here.
+    /// (`model.Model.draftChain`), into `ids[1..]`: how many. Null where it cannot: the sampler's chain does
+    /// not run there (`Sampler.forGpu`), or the head drafts over every id here.
     fn draftOnGpu(self: *Slot, md: anytype, ids: *[model.slots]u32, n: usize) !?usize {
         if (comptime @TypeOf(md) != *model.Model) return null;
         if (md.links == null) return null;
