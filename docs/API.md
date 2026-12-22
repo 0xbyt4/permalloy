@@ -14,6 +14,7 @@ Items marked **Not confirmed** are what the code suggests, but nobody checked th
 | `POST` | `/completion` (also `/completions`) | llama-server-style completion over token ids. |
 | `POST` | `/tokenize` | Text to token ids. |
 | `POST` | `/detokenize` | Token ids to text. |
+| `POST` | `/slots/N/erase` | Empties a conversation slot. See [Conversation slots](#conversation-slots). |
 
 Any other path returns `404`. A wrong method on any of these paths returns `405`.
 `/v1/completions` and `/v1/embeddings` do not exist.
@@ -480,7 +481,16 @@ Image errors (all `400`):
 ### Conversation slots
 
 The server keeps the token state of up to 4 conversations, one per slot (`--slots N`, 1 to 4, default 4).
-Each slot takes the memory of a whole context.
+A slot takes memory for what it needs, in steps of 8,192 tokens (0.25 GB each for Qwen4 35B-A3B), not for the whole
+context. Before a request runs, its slot gets room for the prompt and for the reply's most tokens (`max_tokens`,
+`n_predict`; without them, the whole context). So a reply never stops to grow. A slot that has 32,768 tokens or more
+over the need of its next request gives them back.
+
+If the memory for that room is missing, the request fails with `500` "not enough memory for this conversation's
+length; the server keeps what it holds". The slot keeps the part of the prompt that it already held.
+
+`POST /slots/N/erase` (body `{}`) empties slot N and gives its memory back, down to one step. It answers
+`{"erased":true}`, or `400` if there is no such slot.
 
 For each request the server picks a slot:
 

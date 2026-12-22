@@ -26,6 +26,9 @@ const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on 
 const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
 const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
+/// The 500 of a request whose slot could not grow (`state.Cache.acquire`): what the slots hold stays.
+const no_room = "not enough memory for this conversation's length; the server keeps what it holds";
+
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
 fn refusal(e: anyerror) ?[]const u8 {
     return switch (e) {
@@ -38,6 +41,21 @@ fn refusal(e: anyerror) ?[]const u8 {
         error.ImageIdCollision => collision,
         else => bad_image,
     };
+}
+
+/// The slot of a path `/slots/<n>/erase`; null: another path.
+fn erased(path: []const u8) ?usize {
+    const head = "/slots/";
+    const tail = "/erase";
+    if (path.len < head.len + tail.len or !std.mem.startsWith(u8, path, head) or !std.mem.endsWith(u8, path, tail)) return null;
+    return std.fmt.parseInt(usize, path[head.len .. path.len - tail.len], 10) catch null;
+}
+
+test "the path that erases a slot" {
+    try std.testing.expectEqual(@as(?usize, 1), erased("/slots/1/erase"));
+    for ([_][]const u8{ "/slots/1", "/slots//erase", "/slots/a/erase", "/slots/1/save", "/slots/erase" }) |p| {
+        try std.testing.expectEqual(@as(?usize, null), erased(p));
+    }
 }
 
 /// `GET /health` once the model has loaded: `images` is whether requests may hold pictures (a vision tower loaded).
@@ -240,12 +258,28 @@ pub const Server = struct {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.detokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
+        if (erased(req.path)) |at| {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            if (at >= self.cache.count) return fail(conn, a, 400, null, "no such slot");
+            return self.erase(conn, at) catch |e| self.failed(conn, a, e);
+        }
         fail(conn, a, 404, null, "no such endpoint");
+    }
+
+    /// Lets go of a slot's conversation and of the memory it took.
+    fn erase(self: *Server, conn: *http.Conn, at: usize) !void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.md.faults.begin();
+        try self.md.drain();
+        try self.cache.mend();
+        try self.cache.erase(at);
+        conn.respond(200, "application/json", "{\"erased\":true}");
     }
 
     /// Ends a request in the error `e`, and the server with it where the GPU has failed too often.
     fn failed(self: *Server, conn: *http.Conn, a: std.mem.Allocator, e: anyerror) void {
-        fail(conn, a, 500, null, @errorName(e));
+        fail(conn, a, 500, null, if (e == error.NoRoomInMemory) no_room else @errorName(e));
         if (!self.gpu_failures.count(e)) return;
         std.debug.print("the GPU failed in {d} requests in a row: the server ends (exit status {d})\n", .{ GpuFailures.most, GpuFailures.status });
         _ = std.c.close(conn.fd);
@@ -328,7 +362,7 @@ pub const Server = struct {
             .min_p = if (chain != null) @floatCast(number(field(root, "min_p")) orelse 0) else 0,
             .order = if (chain) |named| named.order else &sample.default_order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
-        }, conn, slotOf(root)) orelse return;
+        }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
         if (chain) |named| {
@@ -465,7 +499,7 @@ pub const Server = struct {
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
             .order = chain.order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
-        }, conn, slotOf(root)) orelse return;
+        }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
         run.whole = true;
@@ -566,15 +600,15 @@ pub const Server = struct {
 
     /// Runs the prompt `ids` in the slot that holds the most of it, for a reply `sampler` picks the tokens of.
     /// Null: `conn`'s client left meanwhile.
-    /// `want`: the slot the request names (`id_slot`), whatever it holds.
+    /// `want`: the slot the request names (`id_slot`), whatever it holds. `limit`: the reply's tokens at most.
     /// From here on `conn`'s events are held (in `a`) until the forward they came from is known to have gone well: the
     /// caller ends the reply with `Run.close`, then `conn.discard`.
-    pub fn start(self: *Server, a: std.mem.Allocator, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn, want: ?usize) !?Run {
+    pub fn start(self: *Server, a: std.mem.Allocator, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn, want: ?usize, limit: usize) !?Run {
         const clock = os.nowNs();
         self.md.faults.begin();
         try self.md.drain();
         try self.cache.mend();
-        const slot = try self.cache.acquire(ids, want);
+        const slot = try self.cache.acquire(ids, want, limit);
         errdefer slot.spoiled = true;
         const cached = slot.st.ids.items.len;
         while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) {
