@@ -2509,7 +2509,7 @@ pub const Model = struct {
                 };
             }
             try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), binds[0 .. nb + 1]);
-            b.last().rows = .{ .axis = 1, .per = kernels.GEMM_ROWS, .mul = o.per };
+            b.last().rows = .{ .axis = 1, .per = kernels.gemmRows(wt.k), .mul = o.per };
         }
 
         /// A hyper-connection's read, x = the streams mixed down to one: after `add`ing the previous block's output
