@@ -2405,6 +2405,7 @@ pub const Model = struct {
                 .own_rows = o.own_rows,
                 .pair = o.pair != null,
                 .list = o.list,
+                .share = o.picks and (o.act == .none or o.act == .weigh) and b.md.ker.sharesBank(wt.ty, o.pair != null, b.m, b.picks),
             };
             const x_bind = fx(1, x);
             const launch = try b.md.ker.matvec(mat);
