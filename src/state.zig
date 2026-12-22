@@ -2447,6 +2447,11 @@ test "a slot grows and shrinks with its conversation and keeps its bytes, also w
     try holds(&st, 16);
     try st.setRoom(&md, 33);
     try holds(&st, 48);
+    // An empty slot (`Cache.erase`) keeps one step.
+    st.ids.clearRetainingCapacity();
+    try st.setRoom(&md, 0);
+    try std.testing.expectEqual(@as(?usize, 16), st.room);
+    try std.testing.expectEqual(@as(usize, 16 * 4), st.kv_k.bytes().len);
 }
 
 test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {

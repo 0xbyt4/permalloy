@@ -1217,10 +1217,10 @@ pub const State = struct {
         };
     }
 
-    /// The room a slot takes for `tokens` tokens: whole steps of `Model.room_step`, at most the context.
+    /// The room a slot takes for `tokens` tokens: whole steps of `Model.room_step`, one at least, at most the context.
     fn roomFor(md: *const Model, tokens: usize) usize {
         if (md.room_step == 0 or tokens >= md.ctx) return md.ctx;
-        return @min(md.ctx, std.mem.alignForward(usize, tokens, md.room_step));
+        return @min(md.ctx, std.mem.alignForward(usize, @max(tokens, 1), md.room_step));
     }
 
     /// The tokens the state may hold: no forward goes past them.
