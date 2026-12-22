@@ -1196,6 +1196,8 @@ const LazyRig = struct {
     ctl: metal.Buffer,
     flushed: usize = 0,
     wrapped: usize = 0,
+    /// `lazy` runs gdn_rank, whose sums go in another order: near the full conversation's, not the same bits.
+    rank: bool = false,
 
     fn init(r: *LazyRig, seed: u64) !void {
         r.g = try Gpu.init();
@@ -1203,6 +1205,7 @@ const LazyRig = struct {
         r.prng = .init(seed);
         r.flushed = 0;
         r.wrapped = 0;
+        r.rank = false;
         const rng = r.prng.random();
         r.md = undefined;
         const hp = &r.md.hp;
@@ -1278,12 +1281,21 @@ const LazyRig = struct {
         return error.TestUnexpectedResult;
     }
 
+    fn near(a: []align(4) const u8, b: []align(4) const u8, what: []const u8) !void {
+        for (std.mem.bytesAsSlice(f32, a), std.mem.bytesAsSlice(f32, b), 0..) |x, y, i| if (!(@abs(x - y) <= 2e-5 * (1 + @abs(x)))) {
+            std.debug.print("gdn_rank: {s} {d}: {d}, gdn_step {d}\n", .{ what, i, y, x });
+            return error.TestUnexpectedResult;
+        };
+    }
+
     /// `state` holds what the full conversation stands on.
     fn expect(r: *LazyRig, got: openmx.model.Recurrent, what: []const u8) !void {
         const want = r.full.recurrent(&r.md, r.full.cur);
         const s = r.md.hp.gdnState();
         const h = r.md.hp.histBytes();
-        try same(want.gdn.bytes()[want.gdn_at..][0..s], got.gdn.bytes()[got.gdn_at..][0..s], what);
+        if (r.rank) {
+            try near(@alignCast(want.gdn.bytes()[want.gdn_at..][0..s]), @alignCast(got.gdn.bytes()[got.gdn_at..][0..s]), what);
+        } else try same(want.gdn.bytes()[want.gdn_at..][0..s], got.gdn.bytes()[got.gdn_at..][0..s], what);
         try same(want.hist.bytes()[want.hist_at..][0..h], got.hist.bytes()[got.hist_at..][0..h], what);
     }
 
@@ -1305,7 +1317,7 @@ const LazyRig = struct {
         if (c.log_flush != 0) r.flushed += 1;
         if (c.log_at + c.log_n + n > openmx.model.gdn_log) r.wrapped += 1;
         for (0..layers) |i| for ([_]*State{ &r.full, &r.lazy }, 0..) |st, mode| {
-            const l = kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
+            const l = if (r.rank and mode == 1) try g.ks.gdnRank(nk, nv, dk, xs, n, whole / 4) else kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
                 .{ .name = "NK", .value = nk },                     .{ .name = "NV", .value = nv },      .{ .name = "DK", .value = dk },
                 .{ .name = "XS", .value = xs },                     .{ .name = "LANES", .value = 4 },    .{ .name = "LAZY", .value = @intCast(mode) },
                 .{ .name = "LOG", .value = openmx.model.gdn_log },  .{ .name = "SLOTS", .value = live }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
@@ -1313,7 +1325,10 @@ const LazyRig = struct {
             const binds = [_]metal.Buffer{ r.qkvz, r.ba, r.heads, r.heads, r.w, st.gdn, r.out[mode], r.ctl, st.log };
             const offs = [_]usize{ 0, 0, 0, 0, 0, i * layer, 0, 0, i * md.hp.gdnLogBytes() };
             try g.run(l, binds[0 .. 8 + mode], offs[0 .. 8 + mode]);
-            if (mode == 1) try same(r.out[0].bytes()[0 .. n * nv * dk * 4], r.out[1].bytes()[0 .. n * nv * dk * 4], "outputs");
+            if (mode == 1) {
+                const size = n * nv * dk * 4;
+                if (r.rank) try near(@alignCast(r.out[0].bytes()[0..size]), @alignCast(r.out[1].bytes()[0..size]), "output") else try same(r.out[0].bytes()[0..size], r.out[1].bytes()[0..size], "outputs");
+            }
         };
         r.lazy.logged(c, n);
         // The matvec's conv and the n-gram history go to every slot in both.
@@ -1363,6 +1378,26 @@ test "a lazy GatedDeltaNet state: drafts rejected after every row, for longer th
         try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
         try r.md.copyState(kept, &r.lazy);
         try r.expect(kept, "the state after a long forward");
+    }
+    try std.testing.expect(r.flushed > 5 and r.wrapped > 2);
+}
+
+test "gdn_rank gives gdn_step's outputs and state off the base and the log: 1-8 rows, drafts rejected after every one" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    var r: LazyRig = undefined;
+    try r.init(51);
+    defer r.deinit();
+    r.rank = true;
+    const kept = try r.recurrent();
+    defer kept.gdn.deinit();
+    defer kept.hist.deinit();
+    for (0..60) |i| {
+        const n = 1 + i % LazyRig.most;
+        try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
+        if (n <= LazyRig.live) r.cut(r.prng.random().uintLessThan(u32, @intCast(n)));
+        try r.md.copyState(kept, &r.lazy);
+        try r.expect(kept, "state");
     }
     try std.testing.expect(r.flushed > 5 and r.wrapped > 2);
 }
