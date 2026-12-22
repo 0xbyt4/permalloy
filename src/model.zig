@@ -103,8 +103,9 @@ pub const speed_profile = struct {
 pub const default_copy_window: usize = 8192;
 
 /// Both profiles: the end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer
-/// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1. No
-/// output effect.
+/// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1.
+/// The latter only where it was timed (matrix units and 20 cores), or with OPENMX_AWAKE set: the rounds' time is the
+/// GPU's own. No output effect.
 const wake_default = true;
 const awake_default: u32 = 30_000;
 
@@ -1527,6 +1528,8 @@ const Awake = struct {
     marks: [2]Buf,
     to: Buf,
     turn: u1 = 0,
+    /// The last command buffer behind each mark, until its status is read.
+    last: [2]?metal.Commands = @splat(null),
 };
 
 /// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
@@ -1976,11 +1979,11 @@ pub const Model = struct {
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
         md.wake = tuning.wake;
-        if (tuning.awake != 0) md.awake = .{
-            .pipeline = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }}),
-            .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) },
-            .to = try md.dev.buffer(16),
-        };
+        if (tuning.awake != 0 and ((md.nax and md.cores == 20) or knob("OPENMX_AWAKE") != null)) {
+            const p = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }});
+            try p.check(metal.Arg.mask(2), .{ 1, 1, 1 });
+            md.awake = .{ .pipeline = p, .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) }, .to = try md.dev.buffer(16) };
+        }
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
@@ -4117,7 +4120,7 @@ pub const Model = struct {
     /// thread's work, so that the next command buffer finds the GPU awake. It starts after `cmds` by a buffer the two
     /// share; the next forward takes the other buffer, and so never waits for this work.
     fn commitAwake(md: *Model, cmds: metal.Commands, counted: bool) ?u64 {
-        const a = if (md.awake != null and !turnedOff("OPENMX_AWAKE")) &md.awake.? else {
+        const a = if (md.awakeNow()) &md.awake.? else {
             if (counted) return cmds.commitCounted(&md.done);
             cmds.commit();
             return null;
@@ -4130,8 +4133,26 @@ pub const Model = struct {
         idle.setArgs(&.{ .of(a.marks[a.turn]), .of(a.to) });
         idle.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         idle.commit();
+        idle.keep();
+        a.last[a.turn] = idle;
         a.turn +%= 1;
         return at;
+    }
+
+    /// Whether the GPU is to be kept busy behind the next command buffer. Not where the work of two before, behind the
+    /// same mark, still runs: the command buffer would wait for it. If that work failed, never again.
+    fn awakeNow(md: *Model) bool {
+        const a = if (md.awake) |*a| a else return false;
+        if (turnedOff("OPENMX_AWAKE")) return false;
+        const last = a.last[a.turn] orelse return true;
+        if (!last.over()) return false;
+        a.last[a.turn] = null;
+        last.close() catch {
+            std.debug.print("the work that keeps the GPU awake failed: off\n", .{});
+            md.awake = null;
+            return false;
+        };
+        return true;
     }
 
     /// Every command buffer so far is over and went well, or the error: the end of a reply. Then what was picked from
