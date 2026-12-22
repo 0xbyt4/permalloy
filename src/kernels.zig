@@ -41,11 +41,10 @@ fn bankRpt(pair: bool, m: usize, timed: bool) usize {
     return if (r == 1 or r == 2 or r == 4 or r == 8) r else own;
 }
 
-test "OPENMX_BANK_SHARE=down: the down bank's timed types, from 3 tokens on; all: every bank" {
-    const wanted = Kernels.shareWanted;
-    try std.testing.expect(wanted("down", .iq3_s, false, 3) and wanted("down", .iq2_s, false, 6));
-    try std.testing.expect(!wanted("down", .iq3_s, false, 2) and !wanted("down", .iq3_s, true, 5) and !wanted("down", .iq3_xxs, false, 5));
-    try std.testing.expect(wanted("all", .iq3_xxs, true, 2) and !wanted("0", .iq3_s, false, 5));
+test "an expert read once for two tokens: the down bank's timed types, from 3 tokens on" {
+    const gains = Kernels.shareGains;
+    try std.testing.expect(gains(.iq3_s, false, 3) and gains(.iq2_s, false, 6));
+    try std.testing.expect(!gains(.iq3_s, false, 2) and !gains(.iq3_s, true, 5) and !gains(.iq3_xxs, false, 5));
 }
 
 test "a down bank's rows a simdgroup: 8 where they were timed, from 2 tokens on, 4 elsewhere" {
@@ -193,17 +192,15 @@ pub const Kernels = struct {
         return self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
     }
 
-    /// Whether the engine reads a bank of `ty` that way (OPENMX_BANK_SHARE): "down" the down bank from 3 tokens on, of
-    /// the types where a model-free timing gained (0.03 to 0.10 ms less a forward of 3 to 6 rows in the running model,
-    /// 0.01 more at 2), "all" every bank (0.4 to 0.5 ms more: the pair loses).
+    /// Whether the engine reads a bank of `ty` that way: where it was timed (matrix units and 20 cores) and gained.
     pub fn sharesBank(self: *Kernels, ty: GgmlType, pair: bool, m: usize, picks: usize) bool {
-        const v = std.mem.span(model.knob("OPENMX_BANK_SHARE") orelse return false);
-        return shareWanted(v, ty, pair, m) and self.shares(m, picks);
+        return self.dev.matrixUnits() and self.cores == 20 and shareGains(ty, pair, m) and self.shares(m, picks);
     }
 
-    fn shareWanted(v: []const u8, ty: GgmlType, pair: bool, m: usize) bool {
-        if (std.mem.eql(u8, v, "all")) return true;
-        return std.mem.eql(u8, v, "down") and !pair and m >= 3 and (ty == .iq3_s or ty == .iq2_s);
+    /// A bank without a pair (the down bank) of two types, from 3 tokens on: 0.03 to 0.2 ms less a forward of 3 to 6
+    /// rows in the running model, 0.01 more at 2. A pair of banks lost 0.4 ms by it.
+    fn shareGains(ty: GgmlType, pair: bool, m: usize) bool {
+        return !pair and m >= 3 and (ty == .iq3_s or ty == .iq2_s);
     }
 
     /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
