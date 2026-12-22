@@ -65,6 +65,11 @@ pub const speed_profile = struct {
     /// 0.49 ms a forward less than the head at q4_1, and nearer to the file's: over 700 rows of a story the mean KL from
     /// the file's head was 2.4e-4 and no best token changed; the head at q4_1 stood 5.9e-3 and 20 best tokens off.
     pub const screen: usize = 2048;
+    /// The end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer comes
+    /// (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1. No
+    /// output effect.
+    pub const wake = true;
+    pub const awake: u32 = 30_000;
     /// The MTP head's shortlist off the same copy, then this many places again (`HeadScreen`): 0.05 ms a pass less, and
     /// the draw reads these alone. A draft stands as often: on held-out drafts 24 to 256 places all gave what the
     /// whole shortlist does, 0.668 at lenient checking.
@@ -138,6 +143,8 @@ pub const Tuning = struct {
     wide: usize = 0,
     repack: ?[]const u8 = null,
     screen: usize = 0,
+    wake: bool = false,
+    awake: u32 = 0,
     head_keep: usize = 0,
     copy_max: usize = 0,
 
@@ -152,6 +159,8 @@ pub const Tuning = struct {
             t.least = speed_profile.least;
             t.gpu_chain = speed_profile.gpu_chain;
             t.screen = speed_profile.screen;
+            t.wake = speed_profile.wake;
+            t.awake = speed_profile.awake;
             t.head_keep = speed_profile.head_keep;
             t.copy_rows = speed_profile.copy_rows;
             t.copy_window = speed_profile.copy_window;
@@ -186,6 +195,8 @@ pub const Tuning = struct {
         if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_WAKE")) |v| t.wake = v[0] != '0';
+        if (knob("OPENMX_AWAKE")) |v| t.awake = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_HEAD_SCREEN")) |v| t.head_keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -314,6 +325,61 @@ pub const Trial = struct {
                 const w = middle(wall.items);
                 std.debug.print("ab {d}: rows {d} n {d}: gpu ms {d:.3} -> {d:.3}: {d:.3} (se {d:.3}, {d:.2}%) wall {d:.3} (se {d:.3})\n", .{ v + 1, rows, base.items.len, b[0], b[0] + d[0], d[0], d[1], 100 * d[0] / b[0], w[0], w[1] });
             }
+        }
+    }
+};
+
+/// OPENMX_STEP_AB (bench): the settings of a reply change every `block` steps, at random among none and the variants (as
+/// OPENMX_AB's), and the steps' whole times are compared by rows: from the end of a decode forward to the end of the
+/// next, with the sampling, the drafts and every wait between. For settings read while a forward runs; the programs
+/// stay. It shows what OPENMX_AB, which times forwards alone, cannot: the time between them.
+pub const StepTrial = struct {
+    const block = 8;
+    const Sample = struct { variant: usize, rows: usize, ms: f64 };
+
+    variants: []const []const Trial.Setting,
+    samples: std.ArrayList(Sample) = .empty,
+    prng: std.Random.DefaultPrng = .init(5),
+    /// What the steps run under now (0: no setting), and how many have.
+    now: usize = 0,
+    steps: usize = 0,
+    last: f64 = 0,
+
+    /// The end of a decode forward of `rows` rows, at `at` ms; 0 rows: of another forward.
+    fn mark(t: *StepTrial, gpa: std.mem.Allocator, rows: usize, at: f64) !void {
+        // The first step of a block began under the settings before; a long one has a request's end in it.
+        if (rows != 0 and t.steps > 0 and at - t.last < 40) try t.samples.append(gpa, .{ .variant = t.now, .rows = rows, .ms = at - t.last });
+        t.last = at;
+        t.steps += 1;
+        if (t.steps <= block) return;
+        t.steps = 0;
+        t.now = t.prng.random().uintLessThan(usize, t.variants.len + 1);
+        Trial.active = if (t.now == 0) null else t.variants[t.now - 1];
+    }
+
+    /// The difference from the steps without a setting, over the row counts that have both, each by its steps.
+    fn report(t: *StepTrial, gpa: std.mem.Allocator) !void {
+        for (t.variants, 1..) |set, v| {
+            var diff: f64 = 0;
+            var square: f64 = 0;
+            var weight: f64 = 0;
+            var base: f64 = 0;
+            for (1..slots + 1) |rows| {
+                var lists: [2]std.ArrayList(f64) = @splat(.empty);
+                defer for (&lists) |*l| l.deinit(gpa);
+                for (t.samples.items) |s| if (s.rows == rows and (s.variant == 0 or s.variant == v)) try lists[@intFromBool(s.variant != 0)].append(gpa, s.ms);
+                if (lists[0].items.len < 5 or lists[1].items.len < 5) continue;
+                const a = Trial.middle(lists[0].items);
+                const b = Trial.middle(lists[1].items);
+                const w: f64 = @floatFromInt(lists[1].items.len);
+                diff += w * (b[0] - a[0]);
+                base += w * a[0];
+                square += w * w * (a[1] * a[1] + b[1] * b[1]);
+                weight += w;
+            }
+            std.debug.print("step ab {d}:", .{v});
+            for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
+            if (weight == 0) std.debug.print(" | too few steps\n", .{}) else std.debug.print(" | {d:.0} steps, ms a step {d:.3}: {d:.3} (se {d:.3})\n", .{ weight, base / weight, diff / weight, @sqrt(square) / weight });
         }
     }
 };
@@ -529,21 +595,9 @@ const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
 /// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less). OPENMX_EARLY (bench) sets it.
 const default_early_steps = 32;
-/// The most command buffers a forward puts ahead of its last.
-const max_early = 3;
-
-/// OPENMX_EARLY: "32", or "32,128" to commit again after step 128; null if it is no rising list of counts.
-fn earlyList(text: []const u8) ?[max_early]usize {
-    var list: [max_early]usize = @splat(0);
-    var it = std.mem.splitScalar(u8, text, ',');
-    var n: usize = 0;
-    while (it.next()) |word| : (n += 1) {
-        if (n == max_early) return null;
-        list[n] = std.fmt.parseInt(usize, word, 10) catch return null;
-        if (n != 0 and list[n] <= list[n - 1]) return null;
-    }
-    return list;
-}
+/// The last steps of a forward whose end is polled (`Model.wakes`), in a command buffer of their own: about a
+/// millisecond.
+const polled_steps = 48;
 
 /// Where a token is for rope, on the three axes its frequencies take by turns: time, height, width. A text token is
 /// at one place on all three, one past everything before it; an image's tokens share a time and spread over the
@@ -1412,6 +1466,14 @@ const HeadScreen = struct {
     fine: Buf,
 };
 
+/// kernels/keep_awake.metal, and the buffers that put it behind a forward: `marks[turn]` is the running one's.
+const Awake = struct {
+    pipeline: metal.Pipeline,
+    marks: [2]Buf,
+    to: Buf,
+    turn: u1 = 0,
+};
+
 /// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
 const Links = struct {
     /// The passes' control blocks.
@@ -1589,6 +1651,15 @@ pub const Model = struct {
     /// OPENMX_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
     qos: bool = false,
     /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
+    done: metal.Event,
+    /// The end of a decode forward and of a draft is polled on `done`, not slept for or read off the status: by 0.06 ms
+    /// sooner. The `fast` profile, or OPENMX_WAKE.
+    wake: bool = false,
+    /// What keeps the GPU busy between two forwards (`commitAwake`). The `fast` profile, or OPENMX_AWAKE.
+    awake: ?Awake = null,
+    /// Command buffers whose end was polled, to be looked at for an error by the next forward (`lookBehind`).
+    behind: [16]metal.Commands = undefined,
+    behinds: usize = 0,
     spin: bool = false,
     /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
     /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
@@ -1607,8 +1678,6 @@ pub const Model = struct {
     gpu_chain: bool = false,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
-    /// The steps after which more is committed, behind those first ones (`earlyList`); 0: no more.
-    early_more: [max_early - 1]usize = @splat(0),
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
     /// once in `warm`, by the same kernel, and kept (`dense_halfs`), if they fit the working set.
     dense_half: bool = false,
@@ -1662,6 +1731,7 @@ pub const Model = struct {
     /// OPENMX_HEAD_SCREEN=<n>: at most `head_keep` places of the shortlist have an exact score; 0: all of them.
     head_screen: ?HeadScreen = null,
     head_keep: usize = 0,
+    step_trial: ?StepTrial = null,
     /// OPENMX_HEAD_AB (`HeadTrial`).
     head_trial: ?HeadTrial = null,
     last_gpu: f64 = 0,
@@ -1739,6 +1809,7 @@ pub const Model = struct {
             .dev = dev,
             .ker = try kernels.Kernels.init(gpa, dev),
             .windows = &.{},
+            .done = try dev.event(),
             .params = undefined,
             .table = table,
             .embd = embd,
@@ -1769,10 +1840,7 @@ pub const Model = struct {
         if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
         md.stage_serial = knob("OPENMX_STAGE_SERIAL") != null;
-        if (knob("OPENMX_EARLY")) |v| if (earlyList(std.mem.span(v))) |list| {
-            md.early_steps = list[0];
-            md.early_more = list[1..].*;
-        };
+        if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
         md.copy_resume = knob("OPENMX_COPY_RESUME") != null;
@@ -1780,6 +1848,7 @@ pub const Model = struct {
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
         if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
+        if (knob("OPENMX_STEP_AB")) |v| md.step_trial = .{ .variants = try Trial.parse(gpa, std.mem.span(v)) };
         if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
         md.pq_log = knob("OPENMX_PQLOG") != null;
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
@@ -1833,6 +1902,12 @@ pub const Model = struct {
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        md.wake = tuning.wake;
+        if (tuning.awake != 0) md.awake = .{
+            .pipeline = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }}),
+            .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) },
+            .to = try md.dev.buffer(16),
+        };
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
         if (tuning.gpu_chain) try md.makeLinks();
@@ -2982,7 +3057,9 @@ pub const Model = struct {
     }
 
     /// OPENMX_PROFILE: prints where the GPU time of the forwards since the last report went, slowest kernel first.
+    /// OPENMX_STEP_AB: its report (not `timingReport`'s: the timing itself waits for the status of a polled buffer).
     pub fn report(md: *Model) void {
+        if (md.step_trial) |*trial| trial.report(md.gpa) catch {};
         const tables = &(md.profile orelse return);
         for (tables, &md.forwards, 0..) |*table, *count, i| {
             if (count.* == 0) continue;
@@ -3195,7 +3272,10 @@ pub const Model = struct {
         const row_at = md.chunk_rows * row;
         const pool = metal.Pool.open();
         defer pool.close();
+        try md.lookBehind();
         var passes: [slots - 1]metal.Commands = undefined;
+        const polled = md.wakes();
+        var counts: [slots - 1]u64 = undefined;
         var committed: f64 = 0;
         for (picks, 0..) |*p, k| {
             const at = n - 1 + k;
@@ -3266,7 +3346,9 @@ pub const Model = struct {
             cmds.barrier();
             if (k == 0) cmds.dispatch(.{ 1, 1, 1 }, .{ wide, 1, 1 }) else cmds.dispatchFrom(l.grids, (k * link_steps - 1) * 12, .{ wide, 1, 1 });
             if (k == 0) committed = metal.hostSeconds();
-            cmds.commit();
+            if (k + 1 == picks.len) {
+                if (md.commitAwake(cmds, polled)) |at| counts[k] = at;
+            } else if (polled) counts[k] = cmds.commitCounted(&md.done) else cmds.commit();
             passes[k] = cmds;
         }
         const t_commit = os.nowNs();
@@ -3274,7 +3356,10 @@ pub const Model = struct {
         md.stageAhead(st, token);
         var made: usize = 0;
         for (passes[0..picks.len], 1..) |p, k| {
-            try p.spin();
+            if (polled) {
+                try p.poll(md.done, counts[k - 1]);
+                try md.later(p);
+            } else try p.spin();
             out[k - 1] = &drawn[k];
             made = k;
             if (drawn[k].kept == 0) break;
@@ -3284,6 +3369,7 @@ pub const Model = struct {
         if (clock.on) {
             const t_end = os.nowNs();
             const woke = metal.hostSeconds();
+            if (polled) for (passes[0..made]) |p| try p.spin();
             const kind = Clock.kind(.chain_short);
             clock.forwards[kind] += made;
             clock.rows[kind] += made;
@@ -3635,6 +3721,7 @@ pub const Model = struct {
         }
         if (md.trial != null and ids.len <= md.slots) try md.runTrial(which, st, pos, ids.len);
         try md.run(which, st, pos, ids.len, logits, out);
+        if (md.step_trial) |*t| try t.mark(md.gpa, if (which.chunked()) 0 else ids.len, nowMs());
         if (md.head_trial) |*t| if (t.waits) {
             if (ids.len <= md.slots and logits) try t.settle(md.gpa, md.scratch.logits.as(f32)[0..hp.vocab]) else t.waits = false;
         };
@@ -3916,6 +4003,58 @@ pub const Model = struct {
         return if (isImage(id)) md.image_pad else id;
     }
 
+    /// Whether the end of a forward is polled (`wake`).
+    fn wakes(md: *const Model) bool {
+        return if (knob("OPENMX_WAKE")) |v| v[0] != '0' else md.wake;
+    }
+
+    /// Behind `cmds`, the last of a decode forward or a chain of drafts, about to be committed: some 0.4 ms of one
+    /// thread's work, so that the next command buffer finds the GPU awake. It starts after `cmds` by a buffer the two
+    /// share; the next forward takes the other buffer, and so never waits for this work.
+    fn commitAwake(md: *Model, cmds: metal.Commands, counted: bool) ?u64 {
+        const a = if (md.awake != null and !turnedOff("OPENMX_AWAKE")) &md.awake.? else {
+            if (counted) return cmds.commitCounted(&md.done);
+            cmds.commit();
+            return null;
+        };
+        cmds.marks(a.marks[a.turn]);
+        const at: ?u64 = if (counted) cmds.commitCounted(&md.done) else null;
+        if (!counted) cmds.commit();
+        const idle = md.dev.commands();
+        idle.setPipeline(a.pipeline);
+        idle.setBuffer(a.marks[a.turn], 0, 0);
+        idle.setBuffer(a.to, 0, 1);
+        idle.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        idle.commit();
+        a.turn +%= 1;
+        return at;
+    }
+
+    /// `cmds`, whose results are read already, is looked at for an error by `lookBehind`.
+    fn later(md: *Model, cmds: metal.Commands) !void {
+        while (md.behinds == md.behind.len) try md.lookBehind();
+        cmds.keep();
+        md.behind[md.behinds] = cmds;
+        md.behinds += 1;
+    }
+
+    /// Raises the error of a polled command buffer that failed. Those whose status is not there yet stay for the next
+    /// look: waiting for it would lose what the polling won.
+    fn lookBehind(md: *Model) !void {
+        var left: usize = 0;
+        var bad = false;
+        for (md.behind[0..md.behinds]) |cmds| {
+            if (cmds.settled() catch over: {
+                bad = true;
+                break :over true;
+            }) continue;
+            md.behind[left] = cmds;
+            left += 1;
+        }
+        md.behinds = left;
+        if (bad) return error.GpuCommandFailed;
+    }
+
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
     /// readout too if `logits`; `Program.wide`'s readout over `out` rows.
     fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool, out: usize) !void {
@@ -3932,6 +4071,7 @@ pub const Model = struct {
         }
         const t0 = os.nowNs();
         var commit_first: f64 = 0;
+        try md.lookBehind();
         var dispatched: u64 = 0;
         var barriers: u64 = 0;
         var cmds = md.dev.concurrent();
@@ -3944,9 +4084,9 @@ pub const Model = struct {
         const whole_head = md.screen == null or md.whole_head or knob("OPENMX_WHOLE_HEAD") != null;
         const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
-        // More of it behind that, so that the GPU does not run out of work while the rest is encoded.
-        var more: [max_early - 1]metal.Commands = undefined;
-        var mores: usize = 0;
+        // Where the end is polled, all but the last steps: this thread sleeps until those begin.
+        var most: ?metal.Commands = null;
+        const polled = n <= slots and !which.chunked() and md.profile == null and md.wakes();
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
         var bound: Binder = .{};
@@ -3966,11 +4106,11 @@ pub const Model = struct {
                 first = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
-            } else if (first != null and mores < more.len and i == md.early_more[mores] and trunk == null) {
+            }
+            if (polled and !which.drafting() and i + polled_steps == steps.len) {
                 md.waitNgrams(which);
                 cmds.commit();
-                more[mores] = cmds;
-                mores += 1;
+                most = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
             }
@@ -4018,43 +4158,55 @@ pub const Model = struct {
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         md.waitNgrams(which);
         const commit_last = metal.hostSeconds();
-        cmds.commit();
+        const counted: ?u64 = if (n <= slots and !which.chunked()) md.commitAwake(cmds, polled) else blk: {
+            cmds.commit();
+            break :blk null;
+        };
         const t_commit = os.nowNs();
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
         // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
         // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
-        if (md.spin or which.drafting()) {
+        if (counted) |at| {
+            // Asleep until the last but one buffer is done, then polling: a core for a millisecond, not for the whole
+            // forward. (A nap by the clock overslept by more than that.)
+            if (most) |f| try f.wait();
+            try cmds.poll(md.done, at);
+        } else if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
-            for (more[0..mores]) |f| try f.spin();
             if (trunk) |f| try f.spin();
             try cmds.spin();
         } else {
             if (first) |f| try f.wait();
-            for (more[0..mores]) |f| try f.wait();
             if (trunk) |f| try f.wait();
             try cmds.wait();
         }
         const woke = metal.hostSeconds();
+        const t_end = os.nowNs();
+        md.last_run = @as(f64, @floatFromInt(t_end - t0)) / 1e6;
+        if (counted != null) {
+            if (first) |f| try md.later(f);
+            try md.later(cmds);
+            // The times are there with the status.
+            if (clock.on or md.trial != null or md.head_trial != null) try cmds.spin();
+        }
         md.last_gpu = cmds.gpuSeconds() * 1e3;
         if (first) |f| md.last_gpu += f.gpuSeconds() * 1e3;
-        for (more[0..mores]) |f| md.last_gpu += f.gpuSeconds() * 1e3;
+        if (most) |f| md.last_gpu += f.gpuSeconds() * 1e3;
         if (trunk) |f| md.last_gpu += f.gpuSeconds() * 1e3;
-        md.last_run = @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e6;
         if (clock.on) {
             const k = Clock.kind(which);
-            const t_end = os.nowNs();
             clock.forwards[k] += 1;
             clock.rows[k] += n;
             clock.encode_ns[k] += t_commit - t0;
             clock.wait_ns[k] += t_end - t_commit;
             clock.run_ns[k] += t_end - t0;
-            clock.cmdbufs[k] += 1 + mores + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
+            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(most != null)) + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
             clock.dispatches[k] += dispatched;
             clock.barriers[k] += barriers;
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
-            for (more[0..mores]) |f| gpu += f.gpuSeconds();
+            if (most) |f| gpu += f.gpuSeconds();
             if (trunk) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
             if (which == .wide) {
@@ -4077,7 +4229,7 @@ pub const Model = struct {
             clock.driver_ns[k] += ns(head.gpu_start - head.kernel_start);
             if (first != null) {
                 var end = head.gpu_end;
-                for (more[0..mores]) |f| {
+                if (most) |f| {
                     clock.between_ns[k] += ns(f.times().gpu_start - end);
                     end = f.times().gpu_end;
                 }
@@ -4621,9 +4773,19 @@ test "the paging counters read the system's vm statistics in their layout" {
     try std.testing.expect(b.pageins >= a.pageins and b.majflt >= a.majflt);
 }
 
-test "a list of early commits rises" {
-    try std.testing.expectEqual([max_early]usize{ 32, 0, 0 }, earlyList("32").?);
-    try std.testing.expectEqual([max_early]usize{ 0, 0, 0 }, earlyList("0").?);
-    try std.testing.expectEqual([max_early]usize{ 32, 128, 300 }, earlyList("32,128,300").?);
-    for ([_][]const u8{ "", "x", "32,", "128,32", "32,32", "1,2,3,4" }) |text| try std.testing.expectEqual(null, earlyList(text));
+test "steps are timed under the settings their block began with, and a block's first step is left out" {
+    const gpa = std.testing.allocator;
+    defer Trial.active = null;
+    const set = [_]Trial.Setting{.{ .name = "OPENMX_A", .value = "1" }};
+    var t = StepTrial{ .variants = &.{&set} };
+    defer t.samples.deinit(gpa);
+    var at: f64 = 100;
+    for (0..400) |i| {
+        // A step under the setting takes 10 ms, one without 12, one after a chunk forward or a pause none.
+        const ms: f64 = if (Trial.active != null) 10 else 12;
+        at += if (i == 100) 5000 else ms;
+        try t.mark(gpa, if (i == 200) 0 else 2, at);
+    }
+    try std.testing.expect(t.samples.items.len > 330);
+    for (t.samples.items) |s| try std.testing.expectEqual(@as(f64, if (s.variant == 0) 12 else 10), s.ms);
 }

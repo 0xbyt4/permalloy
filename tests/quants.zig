@@ -2608,3 +2608,47 @@ test "a weight at 2 bits: the packed values are near the rows, and the matvec mu
         };
     };
 }
+
+test "a polled command buffer's results are there at the event, and keep_awake starts behind the buffer it shares a mark with" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var done = try g.dev.event();
+    defer done.deinit();
+    const p = try g.ks.get("keep_awake", &.{.{ .name = "ROUNDS", .value = 40_000 }});
+    const mark = try g.dev.buffer(16);
+    defer mark.deinit();
+    const from = try g.dev.buffer(16);
+    defer from.deinit();
+    const out = try g.dev.buffer(16);
+    defer out.deinit();
+    const idle = try g.dev.buffer(16);
+    defer idle.deinit();
+    var want: f32 = 0;
+    for (0..20) |i| {
+        from.as(f32)[0] = @floatFromInt(i + 1);
+        out.as(f32)[0] = 0;
+        const work = g.dev.concurrent();
+        work.setPipeline(p);
+        work.setBuffer(from, 0, 0);
+        work.setBuffer(out, 0, 1);
+        work.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        work.marks(mark);
+        const at = work.commitCounted(&done);
+        const behind = g.dev.commands();
+        behind.setPipeline(p);
+        behind.setBuffer(mark, 0, 0);
+        behind.setBuffer(idle, 0, 1);
+        behind.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        behind.commit();
+        try work.poll(done, at);
+        const got = out.as(f32)[0];
+        try std.testing.expect(got > want);
+        want = got;
+        try behind.wait();
+        work.keep();
+        while (!try work.settled()) std.atomic.spinLoopHint();
+        try std.testing.expect(behind.times().gpu_start >= work.times().gpu_end);
+    }
+}

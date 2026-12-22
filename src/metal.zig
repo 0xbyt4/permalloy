@@ -283,6 +283,10 @@ pub const Device = struct {
         msg(void, cb, "waitUntilCompleted", .{});
     }
 
+    pub fn event(self: Device) !Event {
+        return .{ .id = msg(Id, self.dev, "newSharedEvent", .{}) orelse return error.OutOfMemory };
+    }
+
     pub fn commands(self: Device) Commands {
         const cb = msg(Id, self.queue, "commandBuffer", .{});
         return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoder", .{}) };
@@ -337,6 +341,23 @@ pub const Pipeline = struct {
     }
 };
 
+/// A count the GPU raises at the end of a command buffer, which the CPU can poll. It is there 0.02 ms after the GPU's
+/// end; the buffer's status says so after 0.06 ms, and a thread asleep in `Commands.wait` runs again after 0.08 ms
+/// (M5 Pro, medians of 300).
+pub const Event = struct {
+    id: Id,
+    /// The count the last buffer committed with it raises it to.
+    last: u64 = 0,
+
+    fn reached(self: Event, at: u64) bool {
+        return msg(u64, self.id, "signaledValue", .{}) >= at;
+    }
+
+    pub fn deinit(self: Event) void {
+        release(self.id);
+    }
+};
+
 /// One command buffer with one compute encoder: encode dispatches, then `commit` (and `wait`).
 pub const Commands = struct {
     cb: Id,
@@ -385,6 +406,46 @@ pub const Commands = struct {
     pub fn commit(self: Commands) void {
         msg(void, self.enc, "endEncoding", .{});
         msg(void, self.cb, "commit", .{});
+    }
+
+    /// `commit`, and `e` counts one up once the GPU is done with the buffer: that count, for `poll`.
+    pub fn commitCounted(self: Commands, e: *Event) u64 {
+        e.last += 1;
+        msg(void, self.enc, "endEncoding", .{});
+        msg(void, self.cb, "encodeSignalEvent:value:", .{ e.id, e.last });
+        msg(void, self.cb, "commit", .{});
+        return e.last;
+    }
+
+    /// Polls `e` until it is at the count `commitCounted` gave: what the buffer wrote is then there to read. Its
+    /// status and its times may come later (`wait`).
+    pub fn poll(self: Commands, e: Event, at: u64) !void {
+        while (true) {
+            for (0..256) |_| {
+                if (e.reached(at)) return;
+                std.atomic.spinLoopHint();
+            }
+            // A buffer that failed may never count.
+            if (msg(usize, self.cb, "status", .{}) >= 4) return self.wait();
+        }
+    }
+
+    /// Counts as a write to `b`: a command buffer that reads it waits for this one.
+    pub fn marks(self: Commands, b: Buffer) void {
+        msg(void, self.enc, "useResource:usage:", .{ b.id, @as(usize, 3) }); // MTLResourceUsageRead | Write
+    }
+
+    /// Keeps the buffer past the pool it was made in, until `settled`.
+    pub fn keep(self: Commands) void {
+        _ = msg(Id, self.cb, "retain", .{});
+    }
+
+    /// Lets go of a buffer kept, once it is over: false while it is not. An error it ended with is raised.
+    pub fn settled(self: Commands) !bool {
+        if (msg(usize, self.cb, "status", .{}) < 4) return false;
+        defer release(self.cb);
+        try self.wait();
+        return true;
     }
 
     pub fn wait(self: Commands) !void {
