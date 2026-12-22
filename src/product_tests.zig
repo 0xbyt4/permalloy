@@ -5,6 +5,8 @@ test {
     _ = @import("state.zig");
     _ = @import("sample.zig");
     _ = @import("model.zig");
+    _ = @import("behind.zig");
+    _ = @import("http.zig");
     _ = @import("vision.zig");
     _ = @import("repack.zig");
 }

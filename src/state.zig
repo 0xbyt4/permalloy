@@ -59,6 +59,8 @@ pub const Slot = struct {
     st: model.State,
     /// By position, ascending.
     marks: std.ArrayList(Mark) = .empty,
+    /// A request ended in an error here: what the slot holds may be wrong, and the next request clears it first.
+    spoiled: bool = false,
     /// When a request last ran here.
     used: u64 = 0,
     /// Where the reply's last mark went, or its prompt ended.
@@ -1054,6 +1056,25 @@ pub const Slot = struct {
         self.reply_mark = pos;
     }
 
+    /// Back to no tokens and no marks, whatever the slot held.
+    fn clear(self: *Slot, md: *model.Model) !void {
+        for (self.marks.items) |m| {
+            m.state.gdn.deinit();
+            m.state.hist.deinit();
+        }
+        self.marks.clearRetainingCapacity();
+        self.wide_from = null;
+        self.drafted = 0;
+        self.row = 0;
+        self.first_row = 0;
+        self.chunked = false;
+        self.reply_mark = 0;
+        self.st.restore(md, null, 0);
+        self.st.far_upto = std.math.maxInt(usize);
+        self.spoiled = md.dev.copyFailed();
+        if (self.spoiled) return error.GpuCommandFailed;
+    }
+
     /// Cuts the slot back to its last state at or before `keep` tokens, unless it holds no more than that.
     pub fn rewind(self: *Slot, md: *model.Model, keep: usize) void {
         self.dropPending(md);
@@ -1065,6 +1086,7 @@ pub const Slot = struct {
         if (self.st.ids.items.len <= keep) return;
         const m = self.marks.getLastOrNull();
         self.st.restore(md, if (m) |x| x.state else null, if (m) |x| x.pos else 0);
+        if (md.dev.copyFailed()) self.spoiled = true;
     }
 };
 
@@ -1095,6 +1117,11 @@ pub const Cache = struct {
             while (try s.*.?.prefill(self.md, if (i == 0) ids else ids[0..2], self.interval)) {}
             s.*.?.rewind(self.md, 0);
         }
+    }
+
+    /// Clears the slots a request ended in an error in (`Slot.spoiled`). Nothing of that request may still run.
+    pub fn mend(self: *Cache) !void {
+        for (&self.slots) |*s| if (s.*) |*slot| if (slot.spoiled) try slot.clear(self.md);
     }
 
     /// Cuts every slot back to before its first token of id `id`: an image whose rows the model no longer keeps. A
@@ -1136,11 +1163,13 @@ pub const Cache = struct {
         }
         if (self.slots[at] == null) self.slots[at] = .{ .st = try model.State.init(self.md) };
         const slot = &self.slots[at].?;
+        errdefer slot.spoiled = true;
         if (fork) try slot.forkFrom(self.md, &self.slots[best].?, @min(shared[best], prompt.len - 1));
         self.clock += 1;
         slot.used = self.clock;
         // A token is always left to run: its logits are the reply's first.
         slot.rewind(self.md, @min(shared[if (fork) best else at], prompt.len - 1));
+        if (slot.spoiled or self.md.dev.copyFailed()) return error.GpuCommandFailed;
         return slot;
     }
 };
