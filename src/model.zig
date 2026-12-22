@@ -529,6 +529,21 @@ const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
 /// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less). OPENMX_EARLY (bench) sets it.
 const default_early_steps = 32;
+/// The most command buffers a forward puts ahead of its last.
+const max_early = 3;
+
+/// OPENMX_EARLY: "32", or "32,128" to commit again after step 128; null if it is no rising list of counts.
+fn earlyList(text: []const u8) ?[max_early]usize {
+    var list: [max_early]usize = @splat(0);
+    var it = std.mem.splitScalar(u8, text, ',');
+    var n: usize = 0;
+    while (it.next()) |word| : (n += 1) {
+        if (n == max_early) return null;
+        list[n] = std.fmt.parseInt(usize, word, 10) catch return null;
+        if (n != 0 and list[n] <= list[n - 1]) return null;
+    }
+    return list;
+}
 
 /// Where a token is for rope, on the three axes its frequencies take by turns: time, height, width. A text token is
 /// at one place on all three, one past everything before it; an image's tokens share a time and spread over the
@@ -1592,6 +1607,8 @@ pub const Model = struct {
     gpu_chain: bool = false,
     /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
+    /// The steps after which more is committed, behind those first ones (`earlyList`); 0: no more.
+    early_more: [max_early - 1]usize = @splat(0),
     /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
     /// once in `warm`, by the same kernel, and kept (`dense_halfs`), if they fit the working set.
     dense_half: bool = false,
@@ -1752,7 +1769,10 @@ pub const Model = struct {
         if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
         md.dense_half = knob("OPENMX_DENSE_HALF") != null;
         md.stage_serial = knob("OPENMX_STAGE_SERIAL") != null;
-        if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
+        if (knob("OPENMX_EARLY")) |v| if (earlyList(std.mem.span(v))) |list| {
+            md.early_steps = list[0];
+            md.early_more = list[1..].*;
+        };
         if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
         md.copy_resume = knob("OPENMX_COPY_RESUME") != null;
@@ -3923,6 +3943,9 @@ pub const Model = struct {
         const whole_head = md.screen == null or md.whole_head or knob("OPENMX_WHOLE_HEAD") != null;
         const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
+        // More of it behind that, so that the GPU does not run out of work while the rest is encoded.
+        var more: [max_early - 1]metal.Commands = undefined;
+        var mores: usize = 0;
         // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
         var bound: Binder = .{};
@@ -3940,6 +3963,13 @@ pub const Model = struct {
                 commit_first = metal.hostSeconds();
                 cmds.commit();
                 first = cmds;
+                cmds = md.dev.concurrent();
+                bound = .{};
+            } else if (first != null and mores < more.len and i == md.early_more[mores] and trunk == null) {
+                md.waitNgrams(which);
+                cmds.commit();
+                more[mores] = cmds;
+                mores += 1;
                 cmds = md.dev.concurrent();
                 bound = .{};
             }
@@ -3995,16 +4025,19 @@ pub const Model = struct {
         // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
         if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
+            for (more[0..mores]) |f| try f.spin();
             if (trunk) |f| try f.spin();
             try cmds.spin();
         } else {
             if (first) |f| try f.wait();
+            for (more[0..mores]) |f| try f.wait();
             if (trunk) |f| try f.wait();
             try cmds.wait();
         }
         const woke = metal.hostSeconds();
         md.last_gpu = cmds.gpuSeconds() * 1e3;
         if (first) |f| md.last_gpu += f.gpuSeconds() * 1e3;
+        for (more[0..mores]) |f| md.last_gpu += f.gpuSeconds() * 1e3;
         if (trunk) |f| md.last_gpu += f.gpuSeconds() * 1e3;
         md.last_run = @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e6;
         if (clock.on) {
@@ -4015,11 +4048,12 @@ pub const Model = struct {
             clock.encode_ns[k] += t_commit - t0;
             clock.wait_ns[k] += t_end - t_commit;
             clock.run_ns[k] += t_end - t0;
-            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
+            clock.cmdbufs[k] += 1 + mores + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
             clock.dispatches[k] += dispatched;
             clock.barriers[k] += barriers;
             var gpu = cmds.gpuSeconds();
             if (first) |f| gpu += f.gpuSeconds();
+            for (more[0..mores]) |f| gpu += f.gpuSeconds();
             if (trunk) |f| gpu += f.gpuSeconds();
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
             if (which == .wide) {
@@ -4040,7 +4074,14 @@ pub const Model = struct {
             }.of;
             clock.sched_ns[k] += ns(head.gpu_start - (if (first != null) commit_first else commit_last));
             clock.driver_ns[k] += ns(head.gpu_start - head.kernel_start);
-            if (first != null) clock.between_ns[k] += ns(last.gpu_start - head.gpu_end);
+            if (first != null) {
+                var end = head.gpu_end;
+                for (more[0..mores]) |f| {
+                    clock.between_ns[k] += ns(f.times().gpu_start - end);
+                    end = f.times().gpu_end;
+                }
+                clock.between_ns[k] += ns(last.gpu_start - end);
+            }
             clock.wake_ns[k] += ns(woke - last.gpu_end);
             const extra = (t_end - t_commit) -| @as(u64, @intFromFloat(gpu * 1e9));
             if (extra > 1_000_000) clock.slow[k] += 1;
@@ -4577,4 +4618,11 @@ test "the paging counters read the system's vm statistics in their layout" {
     try std.testing.expect(pages > 0 and pages * std.heap.pageSize() <= try std.process.totalSystemMemory());
     const b = Paging.now();
     try std.testing.expect(b.pageins >= a.pageins and b.majflt >= a.majflt);
+}
+
+test "a list of early commits rises" {
+    try std.testing.expectEqual([max_early]usize{ 32, 0, 0 }, earlyList("32").?);
+    try std.testing.expectEqual([max_early]usize{ 0, 0, 0 }, earlyList("0").?);
+    try std.testing.expectEqual([max_early]usize{ 32, 128, 300 }, earlyList("32,128,300").?);
+    for ([_][]const u8{ "", "x", "32,", "128,32", "32,32", "1,2,3,4" }) |text| try std.testing.expectEqual(null, earlyList(text));
 }
