@@ -53,8 +53,8 @@ pub const speed_profile = struct {
     /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
     /// and for a system whose Metal does not read them.
     pub const mx = "auto";
-    /// On an M5 Pro the seventh and eighth row, by a replay of logged runs of drafts under this stop rule: 4 to 5% more
-    /// tokens a second in tool conversations, 1% in code; prose seldom gets that far.
+    /// On an M5 Pro the seventh and eighth row, by a replay of logged runs of drafts under this stop rule: about 4% more
+    /// tokens a second in tool conversations, 2% in code; prose seldom gets that far.
     pub const rows: u8 = 8;
     pub const chain: f32 = 0.65;
     /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
