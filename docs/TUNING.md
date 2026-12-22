@@ -109,6 +109,7 @@ The product build does not read these variables.
 | `OPENMX_PICKS` | the model's | The number of experts per token, when lower than the model's. | lossy |
 | `OPENMX_PICK_MIN` | 0 | An expert whose routing weight is under this many 1024ths is left out. | lossy |
 | `OPENMX_PICK_NORM` | unset | With `OPENMX_PICK_MIN`: the remaining routing weights are scaled to sum to 1 again. | lossy |
+| `OPENMX_HEAD_FILE` | the pack's name with `.head`, beside the pack (`fast` only) | The file of an MTP head trained for this pack (`HeadPatch.parse`), or `0` for the pack's own head. A file that is missing, damaged or made for another pack leaves the pack's own head, with a line in the log. | exact (drafts are verified; with `OPENMX_LENIENT` below 1 it changes what the rule lets through) |
 | `OPENMX_HEAD_PATCH` | unset | A file descriptor number the caller has opened for reading: tensors of the MTP head (`HeadPatch`) that replace the file's at load. | exact (drafts are verified; with `OPENMX_LENIENT` below 1 it changes what the rule lets through) |
 | `OPENMX_HEAD_PATCH_TYPE` | `q5_1,eh_proj=q8_0` | The type the patch's matrices are quantized to: `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0` or `f16`, then `,<part of a name>=<type>` for others (the input projection runs packed on the matrix units, which q5_1 does not). | as `OPENMX_HEAD_PATCH` |
 

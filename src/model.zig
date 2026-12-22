@@ -96,6 +96,8 @@ pub const speed_profile = struct {
     /// tool-calling conversation that quotes its files ran at 144-150 against 133-138, and at 142 with 104 (a break
     /// loses more rows).
     pub const wide: usize = 64;
+    /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
+    pub const head_file = true;
 };
 
 /// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
@@ -143,6 +145,7 @@ pub const Tuning = struct {
     screen: usize = 0,
     head_keep: usize = 0,
     copy_max: usize = 0,
+    head_file: bool = false,
 
     pub fn resolve() Tuning {
         var t: Tuning = .{};
@@ -164,6 +167,7 @@ pub const Tuning = struct {
             t.tile_min = speed_profile.tile_min;
             t.mx = speed_profile.mx;
             t.wide = speed_profile.wide;
+            t.head_file = speed_profile.head_file;
             t.repack = speed_profile.repack;
         }
         if (knob("OPENMX_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
@@ -1239,6 +1243,66 @@ const HeadPatch = struct {
     names: []const []const u8,
     /// The patch's tensors: f16 data, the file's shapes.
     tensors: []const gguf.Tensor,
+    /// The whole file the tensors point into (`parse`); null where each owns its data (`read`).
+    bytes: ?[]const u8 = null,
+
+    /// The file of a head trained for a pack (`Model.trainedHead`), little-endian: u32 magic, the pack's own head's
+    /// `fingerprint`, u32 count; per tensor u32 length of its name past the head's block, the name, u32 type, u32
+    /// elements, then the elements in blocks of that type.
+    const magic: u32 = 0x32545048; // "HPT2"
+
+    /// What a trained head is held to: every tensor of the pack's own head by name, type and shape, and its data, of the
+    /// experts' the first 64 KB each (450 MB would take a noticeable part of the load).
+    fn fingerprint(known: anytype, prefix: []const u8) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (known.keys(), known.values()) |name, t| {
+            if (!std.mem.startsWith(u8, name, prefix)) continue;
+            h.update(name[prefix.len..]);
+            h.update(std.mem.asBytes(&[_]u32{ @intCast(@intFromEnum(t.ty)), t.n_dims }));
+            h.update(std.mem.sliceAsBytes(t.dims[0..t.n_dims]));
+            h.update(if (std.mem.endsWith(u8, name, "_exps.weight")) t.data[0..@min(t.data.len, 1 << 16)] else t.data);
+        }
+        return h.finalResult();
+    }
+
+    /// The trained head in `bytes`, which must outlive it. error.OtherPack: trained for another pack's head.
+    fn parse(gpa: std.mem.Allocator, bytes: []const u8, known: anytype, prefix: []const u8) !HeadPatch {
+        var at: usize = 0;
+        const take = struct {
+            fn f(b: []const u8, pos: *usize, n: usize) ![]const u8 {
+                if (n > b.len - pos.*) return error.BadHeadPatch;
+                defer pos.* += n;
+                return b[pos.*..][0..n];
+            }
+            fn int(b: []const u8, pos: *usize) !u32 {
+                return std.mem.readInt(u32, (try f(b, pos, 4))[0..4], .little);
+            }
+        };
+        if (try take.int(bytes, &at) != magic) return error.BadHeadPatch;
+        const own = fingerprint(known, prefix);
+        if (!std.mem.eql(u8, try take.f(bytes, &at, 32), &own)) return error.OtherPack;
+        const count = try take.int(bytes, &at);
+        if (count > 64) return error.BadHeadPatch;
+        const names = try gpa.alloc([]const u8, count);
+        errdefer gpa.free(names);
+        const tensors = try gpa.alloc(gguf.Tensor, count);
+        errdefer gpa.free(tensors);
+        for (names, tensors) |*name, *t| {
+            var buf: [96]u8 = undefined;
+            const leaf = try take.f(bytes, &at, try take.int(bytes, &at));
+            const full = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, leaf }) catch return error.BadHeadPatch;
+            const e = known.getEntry(full) orelse return error.BadHeadPatch;
+            name.* = e.key_ptr.*;
+            t.* = e.value_ptr.*;
+            const raw = try take.int(bytes, &at);
+            t.ty = std.enums.fromInt(quants.GgmlType, raw) orelse return error.BadHeadPatch;
+            const n = try take.int(bytes, &at);
+            if (n != t.elems() or !repack.makes(t.ty) or t.dims[0] % t.ty.blockElems() != 0) return error.BadHeadPatch;
+            t.data = try take.f(bytes, &at, n / t.ty.blockElems() * t.ty.blockBytes());
+        }
+        if (at != bytes.len) return error.BadHeadPatch;
+        return .{ .names = names, .tensors = tensors, .bytes = bytes };
+    }
 
     /// OPENMX_HEAD_PATCH_TYPE: the type of the matrix `name`: `<type>`, then `,<part of a name>=<type>` for others.
     fn typeOf(list: []const u8, name: []const u8) !quants.GgmlType {
@@ -1288,7 +1352,7 @@ const HeadPatch = struct {
     }
 
     fn deinit(p: HeadPatch, gpa: std.mem.Allocator) void {
-        for (p.tensors) |t| gpa.free(@as([]align(4) const u8, @alignCast(t.data)));
+        if (p.bytes) |b| gpa.free(b) else for (p.tensors) |t| gpa.free(@as([]align(4) const u8, @alignCast(t.data)));
         gpa.free(p.tensors);
         gpa.free(p.names);
     }
@@ -1929,7 +1993,7 @@ pub const Model = struct {
         loadPhase("the output head at 2 bits", &phase);
         try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
-        const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
+        const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else if (tuning.head_file and md.hp.mtp) try md.trainedHead(path) else null;
         if (md.layer_dump >= 0) md.layer_rows = try md.dev.buffer(md.hp.layers * dump_rows * md.hp.layerDump() * 4);
         if (md.tap_count != 0) md.tap_rows = try md.dev.buffer(md.tap_count * 2 * tap_most * md.hp.dim * 4);
         try md.loadParams();
@@ -2076,6 +2140,55 @@ pub const Model = struct {
         std.debug.print("repack {s}: {d} tensors ({d} routers as bf16, their values the same), {d:.1} MB -> {d:.1} MB, {d:.2} s\n", .{
             if (spec.len != 0) spec else "-", starts.items.len, exact, @as(f64, @floatFromInt(before)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6, @as(f64, @floatFromInt(os.nowNs() - t0)) / 1e9,
         });
+    }
+
+    /// The MTP head trained for the pack at `path`: the file of the pack's name and `.head` beside it. Its matrices stand
+    /// in for the pack's from here on, its norms from `patchParams` on. Null, with a line that says why, where the file is
+    /// missing, damaged or made for another pack: the pack's own head runs. OPENMX_HEAD_FILE (bench): another file, or 0
+    /// for the pack's own head.
+    fn trainedHead(md: *Model, path: []const u8) !?HeadPatch {
+        var buf_name: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&buf_name, "blk.{d}.", .{md.hp.layers});
+        var buf_path: [std.fs.max_path_bytes]u8 = undefined;
+        const file = if (knob("OPENMX_HEAD_FILE")) |v| std.mem.span(v) else try headPath(&buf_path, path);
+        if (std.mem.eql(u8, file, "0")) return null;
+        const patch = openHead(md.gpa, file, &md.file.tensors, mtp) catch |e| {
+            std.debug.print("draft head: the pack's own ({s})\n", .{switch (e) {
+                error.FileNotFound => "no trained head beside the pack",
+                error.OtherPack => "the trained head beside it was made for another pack",
+                error.OutOfMemory => return e,
+                else => "the trained head beside it cannot be read",
+            }});
+            return null;
+        };
+        errdefer patch.deinit(md.gpa);
+        var total: usize = 0;
+        for (patch.names, patch.tensors) |name, t| {
+            if (!isParam(name, t)) total += (t.data.len + 63) / 64 * 64;
+        }
+        const buf = try md.dev.hostBuffer(@max(64, total));
+        var at: usize = 0;
+        for (patch.names, patch.tensors) |name, t| {
+            if (isParam(name, t)) continue;
+            @memcpy(buf.bytes()[at..][0..t.data.len], t.data);
+            try md.repacked.put(md.gpa, name, .{ .buf = buf, .off = at, .ty = t.ty });
+            at += (t.data.len + 63) / 64 * 64;
+        }
+        md.dev.publish(buf, 0, total);
+        std.debug.print("draft head: the one trained for this pack, {d:.0} MB\n", .{@as(f64, @floatFromInt(total)) / 1e6});
+        return patch;
+    }
+
+    fn headPath(buf: []u8, path: []const u8) ![]const u8 {
+        var stem = if (std.mem.endsWith(u8, path, ".gguf")) path[0 .. path.len - 5] else path;
+        if (std.mem.indexOf(u8, std.fs.path.basename(stem), "-00001-of-")) |i| stem = stem[0 .. stem.len - std.fs.path.basename(stem).len + i];
+        return std.fmt.bufPrint(buf, "{s}.head", .{stem});
+    }
+
+    fn openHead(gpa: std.mem.Allocator, path: []const u8, known: anytype, prefix: []const u8) !HeadPatch {
+        const bytes = try os.readFile(gpa, path);
+        errdefer gpa.free(bytes);
+        return HeadPatch.parse(gpa, bytes, known, prefix);
     }
 
     /// OPENMX_HEAD_PATCH (bench): the MTP head's tensors read from file descriptor `fd` (`HeadPatch`), used in place of
@@ -4812,6 +4925,77 @@ test "a head patch's types: one for all, others by parts of names, unknown ones 
     try std.testing.expectEqual(quants.GgmlType.q8_0, try HeadPatch.typeOf(list, "blk.40.nextn.eh_proj.weight"));
     try std.testing.expectError(error.BadHeadPatch, HeadPatch.typeOf("q9", "blk.40.attn_q.weight"));
     try std.testing.expectError(error.BadHeadPatch, HeadPatch.typeOf("q5_1,eh_proj", "blk.40.attn_q.weight"));
+}
+
+test "a trained head: read where it fits the pack, else an error that leaves the pack's own" {
+    const gpa = std.testing.allocator;
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    defer known.deinit(gpa);
+    var own: [8]f16 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var t: gguf.Tensor = .{ .dims = .{ 4, 2, 1, 1 }, .n_dims = 2, .ty = .f16, .data = std.mem.sliceAsBytes(&own) };
+    try known.put(gpa, "blk.40.attn_q.weight", t);
+    try known.put(gpa, "blk.3.attn_q.weight", t);
+    const print = HeadPatch.fingerprint(&known, "blk.40.");
+    // Another layer's data does not count; the head's own data, type and shape do.
+    var other = own;
+    other[7] = 9;
+    t.data = std.mem.sliceAsBytes(&other);
+    try known.put(gpa, "blk.3.attn_q.weight", t);
+    try std.testing.expectEqualSlices(u8, &print, &HeadPatch.fingerprint(&known, "blk.40."));
+    var moved = known.get("blk.40.attn_q.weight").?;
+    moved.dims = .{ 2, 4, 1, 1 };
+    for ([_]gguf.Tensor{ t, moved }) |changed| {
+        var k: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+        defer k.deinit(gpa);
+        try k.put(gpa, "blk.40.attn_q.weight", changed);
+        try std.testing.expect(!std.mem.eql(u8, &print, &HeadPatch.fingerprint(&k, "blk.40.")));
+    }
+
+    const Case = struct { magic: u32 = HeadPatch.magic, print: ?[32]u8 = null, name: []const u8 = "attn_q.weight", ty: u32 = 1, n: u32 = 8, cut: usize = 0, more: usize = 0, want: ?anyerror = null };
+    var wrong = print;
+    wrong[31] ^= 1;
+    for ([_]Case{
+        .{},
+        .{ .magic = 0x31545048, .want = error.BadHeadPatch },
+        .{ .print = wrong, .want = error.OtherPack },
+        .{ .name = "attn_x.weight", .want = error.BadHeadPatch },
+        .{ .name = &@as([100]u8, @splat(97)), .want = error.BadHeadPatch },
+        .{ .ty = 12, .want = error.BadHeadPatch }, // q4_k: no kernel is held to it here
+        .{ .ty = 3, .want = error.BadHeadPatch }, // q4_1: rows of 4 are no whole blocks
+        .{ .ty = 999, .want = error.BadHeadPatch },
+        .{ .n = 7, .want = error.BadHeadPatch },
+        .{ .cut = 1, .want = error.BadHeadPatch },
+        .{ .cut = 75, .want = error.BadHeadPatch },
+        .{ .more = 1, .want = error.BadHeadPatch },
+    }) |c| {
+        var file: std.ArrayList(u8) = .empty;
+        defer file.deinit(gpa);
+        try file.appendSlice(gpa, std.mem.asBytes(&c.magic));
+        try file.appendSlice(gpa, &(c.print orelse print));
+        try file.appendSlice(gpa, std.mem.asBytes(&[2]u32{ 1, @intCast(c.name.len) }));
+        try file.appendSlice(gpa, c.name);
+        try file.appendSlice(gpa, std.mem.asBytes(&[2]u32{ c.ty, c.n }));
+        try file.appendSlice(gpa, std.mem.sliceAsBytes(&other));
+        try file.appendNTimes(gpa, 0, c.more);
+        const bytes = try gpa.dupe(u8, file.items[0 .. file.items.len - c.cut]);
+        if (c.want) |e| {
+            defer gpa.free(bytes);
+            try std.testing.expectError(e, HeadPatch.parse(gpa, bytes, &known, "blk.40."));
+            continue;
+        }
+        const patch = try HeadPatch.parse(gpa, bytes, &known, "blk.40.");
+        defer patch.deinit(gpa);
+        try std.testing.expectEqualStrings("blk.40.attn_q.weight", patch.names[0]);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&other), patch.tensors[0].data);
+    }
+}
+
+test "a trained head's file stands beside the pack, under the pack's name" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/m/a-IQ3.head", try Model.headPath(&buf, "/m/a-IQ3-00001-of-00002.gguf"));
+    try std.testing.expectEqualStrings("/m-00001-of-1/a.head", try Model.headPath(&buf, "/m-00001-of-1/a.gguf"));
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    try std.testing.expectError(error.FileNotFound, Model.openHead(std.testing.allocator, "/nonexistent/a.head", &known, "blk.40."));
 }
 
 test "a head patch: the head's tensors by name, other names and other sizes refused" {
