@@ -6,6 +6,7 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const quants = @import("quants.zig");
 const repack = @import("repack.zig");
+const sample = @import("sample.zig");
 const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
@@ -241,7 +242,43 @@ pub const Trial = struct {
     gap: []f32,
     kl: []f64,
     flips: []u64,
+    /// For each of `chains`: the rows whose candidates after the sampler's stages are not the plain forward's, and the
+    /// sum of the total variation distance between what is then drawn from.
+    sets: [][chains.len]u64,
+    apart: [][chains.len]f64,
     turn: usize = 0,
+
+    /// The sampler of the measurements, in the order its clients send and in openmx's own.
+    const chains = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &sample.default_order };
+
+    /// Whether both rows keep the same tokens under `order`, and how far apart the distributions over them are.
+    fn drawn(a: []const f32, b: []const f32, order: []const sample.Stage) struct { same: bool, apart: f64 } {
+        const s = sample.Sampler{ .temperature = 1, .top_k = 20, .top_p = 0.95, .rng = .init(0), .order = order };
+        var cands: [2][sample.max_cands]Cand = undefined;
+        var p: [2][sample.max_cands]f32 = undefined;
+        var n: [2]usize = undefined;
+        for ([_][]const f32{ a, b }, &cands, &p, &n) |row, *c, *w, *k| {
+            var held: usize = 0;
+            var mass: f64 = 0;
+            const best = row[std.mem.findMax(f32, row)];
+            for (row, 0..) |v, id| {
+                mass += @exp(@as(f64, v) - best);
+                if (held == c.len and v <= c[held - 1].logit) continue;
+                if (held < c.len) held += 1;
+                var at = held - 1;
+                while (at > 0 and c[at - 1].logit < v) : (at -= 1) c[at] = c[at - 1];
+                c[at] = .{ .id = @intCast(id), .logit = v };
+            }
+            k.* = s.dist(c[0..held], best + @as(f32, @floatCast(@log(mass))), w);
+        }
+        var common: f64 = 0;
+        var both: usize = 0;
+        for (cands[0][0..n[0]], p[0][0..n[0]]) |x, px| for (cands[1][0..n[1]], p[1][0..n[1]]) |y, py| if (x.id == y.id) {
+            both += 1;
+            common += @min(px, py);
+        };
+        return .{ .same = both == n[0] and both == n[1], .apart = @max(0, 1 - common) };
+    }
 
     /// The variants of `text`; an empty part is a variant without settings, the plain forward against itself.
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) ![]const []const Setting {
@@ -269,6 +306,8 @@ pub const Trial = struct {
             .gap = try gpa.alloc(f32, variants.len),
             .kl = try gpa.alloc(f64, variants.len),
             .flips = try gpa.alloc(u64, variants.len),
+            .sets = try gpa.alloc([chains.len]u64, variants.len),
+            .apart = try gpa.alloc([chains.len]f64, variants.len),
         };
         @memset(t.programs, @splat(null));
         @memset(t.compared, 0);
@@ -276,6 +315,8 @@ pub const Trial = struct {
         @memset(t.gap, 0);
         @memset(t.kl, 0);
         @memset(t.flips, 0);
+        @memset(t.sets, @splat(0));
+        @memset(t.apart, @splat(0));
         return t;
     }
 
@@ -315,6 +356,11 @@ pub const Trial = struct {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
             std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v] });
+            for (chains, t.sets[v], t.apart[v]) |order, sets, apart| {
+                std.debug.print("ab {d}: at top_p 0.95, top_k 20, temperature 1, in the order", .{v + 1});
+                for (order) |stage| std.debug.print(" {s}", .{@tagName(stage)});
+                std.debug.print(": rows with other candidates {d}, mean distance of the draws {e:.2}\n", .{ sets, apart / @as(f64, @floatFromInt(@max(1, t.compared[v]))) });
+            }
             var rows: usize = 0;
             while (rows < max_chunk_rows) {
                 rows = if (rows < slots) rows + 1 else rows * 2;
@@ -1157,6 +1203,12 @@ pub const State = struct {
         self.far_upto = std.math.maxInt(usize);
     }
 
+    /// OPENMX_FAIL: numbers no forward made, in the recurrent state and in the keys of every token so far.
+    fn spoil(self: *const State, md: *const Model) void {
+        for ([_]Buf{ self.gdn, self.hist, self.log }) |b| @memset(b.bytes(), 0x3f);
+        @memset(self.kv_k.bytes()[0 .. self.ids.items.len * md.hp.kvStride() * 2], 0x3f);
+    }
+
     /// Back to `pos` tokens, where the recurrent state was `from` (null: none, no tokens).
     pub fn restore(self: *State, md: *const Model, from: ?Recurrent, pos: usize) void {
         // The n-gram window needs no clearing: the conv never reads before the first token.
@@ -1190,6 +1242,18 @@ pub const Recurrent = struct {
     hist: Buf,
     gdn_at: usize = 0,
     hist_at: usize = 0,
+
+    /// Room for a state; its buffers are the caller's. `md` is a `*Model`, or a stand-in (src/state.zig's tests).
+    pub fn init(md: anytype) !Recurrent {
+        const gdn = try md.dev.buffer(md.hp.gdnState());
+        errdefer gdn.deinit();
+        return .{ .gdn = gdn, .hist = try md.dev.buffer(md.hp.histBytes()) };
+    }
+
+    pub fn deinit(self: Recurrent) void {
+        self.gdn.deinit();
+        self.hist.deinit();
+    }
 };
 
 /// A dispatch's buffer at an argument index: a fixed one, or the running conversation's.
@@ -1558,8 +1622,10 @@ const HeadScreen = struct {
 /// Whom `Model.settled` tells.
 pub const Settled = struct { ctx: *anyopaque, tell: *const fn (*anyopaque) void };
 
-/// How long, in seconds, a command buffer may take before the request ends in an error: many times the longest forward.
-const gpu_limit = 30;
+/// How long, in seconds, a command buffer may take before the request ends in an error.
+const gpu_limit = metal.patience;
+/// How long a request waits for what one before it, which ended in an error, left running: that had its time.
+const drain_limit = 10;
 
 /// OPENMX_FAIL (bench): `<request>:<forward>` pairs, comma-separated: that forward of that request's reply (0 the
 /// first) counts as failed, as a command buffer whose status is an error does. `hang` for the forward's end never
@@ -1802,6 +1868,8 @@ pub const Model = struct {
     settled: ?Settled = null,
     /// OPENMX_FAIL (bench).
     faults: Faults = .{},
+    /// The conversation of the last forward, for a fault at the reply's end.
+    last_state: ?*const State = null,
     spin: bool = false,
     /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
     /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
@@ -4074,6 +4142,11 @@ pub const Model = struct {
             const far = Trial.divergence(a, b);
             t.kl[v] += far.kl;
             t.flips[v] += @intFromBool(!far.same_best);
+            for (Trial.chains, &t.sets[v], &t.apart[v]) |stages, *sets, *apart| {
+                const d = Trial.drawn(a, b, stages);
+                sets.* += @intFromBool(!d.same);
+                apart.* += d.apart;
+            }
         };
         t.turn += 1;
     }
@@ -4290,7 +4363,7 @@ pub const Model = struct {
         idle.setBuffer(a.marks[a.turn], 0, 0);
         idle.setBuffer(a.to, 0, 1);
         idle.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
-        idle.commit();
+        idle.commitIdle();
         a.turn +%= 1;
         return at;
     }
@@ -4299,14 +4372,17 @@ pub const Model = struct {
     /// the last forward may go out.
     pub fn confirm(md: *Model) !void {
         const fault = md.faults.next(true);
-        try md.settleOld(md.behind.n);
-        if (fault == .fail) return error.GpuCommandFailed;
+        try md.settleOld(md.behind.n, gpu_limit);
+        if (fault == .fail) {
+            if (md.last_state) |st| st.spoil(md);
+            return error.GpuCommandFailed;
+        }
     }
 
     /// The oldest `count` command buffers are over and went well, and so did every copy; else the error.
-    fn settleOld(md: *Model, count: usize) !void {
+    fn settleOld(md: *Model, count: usize, limit: f64) !void {
         const copies = md.dev.copyFailed();
-        try md.behind.settle(@min(count, md.behind.n), gpu_limit);
+        try md.behind.settle(@min(count, md.behind.n), limit);
         if (copies) return error.GpuCommandFailed;
     }
 
@@ -4314,7 +4390,12 @@ pub const Model = struct {
     pub fn drain(md: *Model) !void {
         md.staging.wait();
         md.ahead_of = null;
-        md.settleOld(md.behind.n) catch |e| if (md.behind.n != 0) return e;
+        const from = metal.hostSeconds();
+        md.settleOld(md.behind.n, drain_limit) catch |e| if (md.behind.n != 0) return e;
+        while (md.dev.stillRunning()) {
+            if (metal.hostSeconds() - from > drain_limit) return error.GpuTimeout;
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
+        }
     }
 
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
@@ -4434,10 +4515,14 @@ pub const Model = struct {
         const t_commit = os.nowNs();
         // While the GPU works: how the forwards before this one went, whose status came after their results.
         if (!which.drafting()) {
-            try md.settleOld(before);
+            try md.settleOld(before, gpu_limit);
             if (md.settled) |s| s.tell(s.ctx);
         }
-        if (fault == .hang) return error.GpuTimeout;
+        md.last_state = st;
+        if (fault == .hang) {
+            st.spoil(md);
+            return error.GpuTimeout;
+        }
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
         // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
@@ -4445,7 +4530,7 @@ pub const Model = struct {
         if (counted) |at| {
             // Asleep until the last but one buffer is done, then polling: a core for a millisecond, not for the whole
             // forward. (A nap by the clock overslept by more than that.)
-            if (most) |f| try f.wait();
+            if (most) |f| try f.sleep(gpu_limit);
             try cmds.poll(md.done, at, gpu_limit);
         } else if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
@@ -4456,6 +4541,8 @@ pub const Model = struct {
             if (trunk) |f| try f.wait();
             try cmds.wait();
         }
+        // What a real failure may leave: the token of this forward, and all after it, come from this.
+        if (fault == .fail) st.spoil(md);
         const woke = metal.hostSeconds();
         const t_end = os.nowNs();
         md.last_run = @as(f64, @floatFromInt(t_end - t0)) / 1e6;
@@ -4634,7 +4721,7 @@ pub const Model = struct {
 
     /// Keeps the state a `forwardWide` left for its `keep` row in `to` (`state.Slot.wide_save`), made on first use.
     pub fn saveWide(md: *const Model, to: *?Recurrent) !void {
-        if (to.* == null) to.* = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
+        if (to.* == null) to.* = try .init(md);
         md.copyRecurrent(to.*.?, md.kept());
     }
 

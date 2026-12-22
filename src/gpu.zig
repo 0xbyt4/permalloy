@@ -8,6 +8,7 @@ pub const Buffer = backend.Buffer;
 pub const Pipeline = backend.Pipeline;
 pub const Commands = backend.Commands;
 pub const Event = backend.Event;
+pub const patience = backend.patience;
 pub const Pool = backend.Pool;
 pub const release = backend.release;
 pub const hostSeconds = backend.hostSeconds;

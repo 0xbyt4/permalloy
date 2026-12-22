@@ -1182,10 +1182,11 @@ const LazyRig = struct {
     const dk = 128;
     const xs = (2 * nk + 2 * nv) * dk;
     const layers = 2;
-    const live = 3;
     const most = 8;
     const State = openmx.model.State;
 
+    /// The recurrent state's slots, one a row of a forward that may be cut (`Model.slots`).
+    live: usize = 3,
     g: *Gpu,
     md: openmx.model.Model,
     prng: std.Random.DefaultPrng,
@@ -1202,7 +1203,8 @@ const LazyRig = struct {
     /// `lazy` runs gdn_rank, whose sums go in another order: near the full conversation's, not the same bits.
     rank: bool = false,
 
-    fn init(r: *LazyRig, seed: u64) !void {
+    fn init(r: *LazyRig, seed: u64, live: usize) !void {
+        r.live = live;
         r.g = try Gpu.init();
         const g = r.g;
         r.prng = .init(seed);
@@ -1246,8 +1248,8 @@ const LazyRig = struct {
 
     fn state(r: *LazyRig) !State {
         const st: State = .{
-            .gdn = try r.md.dev.buffer(live * r.md.hp.gdnState()),
-            .hist = try r.md.dev.buffer(live * r.md.hp.histBytes()),
+            .gdn = try r.md.dev.buffer(r.live * r.md.hp.gdnState()),
+            .hist = try r.md.dev.buffer(r.live * r.md.hp.histBytes()),
             .log = try r.md.dev.buffer(layers * r.md.hp.gdnLogBytes()),
             .kv_k = undefined,
             .kv_v = undefined,
@@ -1316,14 +1318,14 @@ const LazyRig = struct {
         try std.testing.expectEqual(r.full.cur, r.lazy.cur);
         c.n = n;
         c.cur = r.lazy.cur;
-        r.lazy.logCtl(live, c);
+        r.lazy.logCtl(r.live, c);
         if (c.log_flush != 0) r.flushed += 1;
         if (c.log_at + c.log_n + n > openmx.model.gdn_log) r.wrapped += 1;
         for (0..layers) |i| for ([_]*State{ &r.full, &r.lazy }, 0..) |st, mode| {
             const l = if (r.rank and mode == 1) try g.ks.gdnRank(nk, nv, dk, xs, n, whole / 4) else kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
                 .{ .name = "NK", .value = nk },                     .{ .name = "NV", .value = nv },      .{ .name = "DK", .value = dk },
                 .{ .name = "XS", .value = xs },                     .{ .name = "LANES", .value = 4 },    .{ .name = "LAZY", .value = @intCast(mode) },
-                .{ .name = "LOG", .value = openmx.model.gdn_log },  .{ .name = "SLOTS", .value = live }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
+                .{ .name = "LOG", .value = openmx.model.gdn_log },  .{ .name = "SLOTS", .value = @intCast(r.live) }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
             }), .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
             const binds = [_]metal.Buffer{ r.qkvz, r.ba, r.heads, r.heads, r.w, st.gdn, r.out[mode], r.ctl, st.log };
             const offs = [_]usize{ 0, 0, 0, 0, 0, i * layer, 0, 0, i * md.hp.gdnLogBytes() };
@@ -1335,7 +1337,7 @@ const LazyRig = struct {
         };
         r.lazy.logged(c, n);
         // The matvec's conv and the n-gram history go to every slot in both.
-        for (0..@min(n, live)) |m| {
+        for (0..@min(n, r.live)) |m| {
             for (0..layers) |i| for (nv * dk * dk..layer / 4) |f| {
                 const v = rng.float(f32);
                 for ([_]*State{ &r.full, &r.lazy }) |st| st.gdn.as(f32)[(m * whole + i * layer) / 4 + f] = v;
@@ -1347,7 +1349,7 @@ const LazyRig = struct {
         }
         for ([_]*State{ &r.full, &r.lazy }) |st| {
             try st.ids.appendSlice(gpa, ids);
-            st.cur = @min(n, live) - 1;
+            st.cur = @intCast(@min(n, r.live) - 1);
         }
     }
 
@@ -1361,23 +1363,27 @@ const LazyRig = struct {
 };
 
 test "a lazy GatedDeltaNet state: drafts rejected after every row, for longer than the log is, change no output and no state" {
+    for ([_]usize{ 3, 8 }) |live| try lazyCuts(live);
+}
+
+fn lazyCuts(live: usize) !void {
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(48);
+    try r.init(48, live);
     defer r.deinit();
     const kept = try r.recurrent();
     defer kept.gdn.deinit();
     defer kept.hist.deinit();
     for (0..60) |i| {
-        const n = 1 + i % LazyRig.live;
-        try r.forward((&[_]u32{ 1, 2, 3 })[0..n]);
+        const n = 1 + i % live;
+        try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
         r.cut(r.prng.random().uintLessThan(u32, @intCast(n)));
         try r.md.copyState(kept, &r.lazy);
         try r.expect(kept, "the state after a cut");
     }
     // Forwards of more rows than there are slots, whose rows all stand.
-    for (4..LazyRig.most + 1) |n| {
+    for (live + 1..LazyRig.most + 1) |n| {
         try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
         try r.md.copyState(kept, &r.lazy);
         try r.expect(kept, "the state after a long forward");
@@ -1386,10 +1392,14 @@ test "a lazy GatedDeltaNet state: drafts rejected after every row, for longer th
 }
 
 test "gdn_rank gives gdn_step's outputs and state off the base and the log: 1-8 rows, drafts rejected after every one" {
+    for ([_]usize{ 3, 8 }) |live| try rankCuts(live);
+}
+
+fn rankCuts(live: usize) !void {
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(51);
+    try r.init(51, live);
     defer r.deinit();
     r.rank = true;
     const kept = try r.recurrent();
@@ -1398,7 +1408,7 @@ test "gdn_rank gives gdn_step's outputs and state off the base and the log: 1-8 
     for (0..60) |i| {
         const n = 1 + i % LazyRig.most;
         try r.forward((&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 })[0..n]);
-        if (n <= LazyRig.live) r.cut(r.prng.random().uintLessThan(u32, @intCast(n)));
+        if (n <= live) r.cut(r.prng.random().uintLessThan(u32, @intCast(n)));
         try r.md.copyState(kept, &r.lazy);
         try r.expect(kept, "state");
     }
@@ -1409,7 +1419,7 @@ test "a lazy GatedDeltaNet state: prompt and reply marks hold it whole, and a sl
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(49);
+    try r.init(49, 3);
     defer r.deinit();
     var slot: openmx.state.Slot = .{ .st = undefined };
     defer {
@@ -1462,7 +1472,7 @@ test "a lazy GatedDeltaNet state: a wide copy round starts from it whole, and ro
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(50);
+    try r.init(50, 3);
     defer r.deinit();
     const saved = try r.recurrent();
     defer saved.gdn.deinit();
@@ -1490,7 +1500,7 @@ test "a lazy GatedDeltaNet state: a prompt chunk after decoding runs from it who
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(51);
+    try r.init(51, 3);
     defer r.deinit();
     for (0..5) |i| {
         for (0..i + 1) |_| {
@@ -1514,7 +1524,7 @@ test "a lazy GatedDeltaNet state: rows of a picture run as text's do, and forget
     const pool = metal.Pool.open();
     defer pool.close();
     var r: LazyRig = undefined;
-    try r.init(52);
+    try r.init(52, 3);
     defer r.deinit();
     const x: u32 = 1 << 31 | 77;
     const kept = try r.recurrent();
@@ -2703,9 +2713,14 @@ test "polling for an event that never comes ends in an error at the limit, and a
     const never = g.dev.commands();
     const from = metal.hostSeconds();
     try std.testing.expectError(error.GpuTimeout, never.poll(done, 1, 0.05));
+    try std.testing.expectError(error.GpuTimeout, never.waitFor(0.05));
+    try std.testing.expectError(error.GpuTimeout, never.sleep(0.05));
     try std.testing.expect(metal.hostSeconds() - from < 5);
+    // Each wait that ran out keeps the buffer until it is over.
+    try std.testing.expect(g.dev.stillRunning());
     never.commit();
     try never.wait();
+    try std.testing.expect(!g.dev.stillRunning());
     // Over without the count it is polled for.
     const work = g.dev.commands();
     const at = work.commitCounted(&done);

@@ -187,6 +187,7 @@ pub const Server = struct {
     marks: [4]u32 = @splat(std.math.maxInt(u32)),
     lock: os.Mutex = .{},
     requests: u64 = 0,
+    gpu_failures: GpuFailures = .{},
 
     /// What pictures are checked against; null: no vision tower.
     fn sight(self: *const Server) ?Sight {
@@ -225,11 +226,11 @@ pub const Server = struct {
         if (nestsDeeper(req.body, max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{max_nesting}));
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
-            return self.chatCompletions(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+            return self.chatCompletions(conn, a, req.body) catch |e| self.failed(conn, a, e);
         }
         if (std.mem.eql(u8, req.path, "/completion") or std.mem.eql(u8, req.path, "/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
-            return self.completion(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
+            return self.completion(conn, a, req.body) catch |e| self.failed(conn, a, e);
         }
         if (std.mem.eql(u8, req.path, "/tokenize")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
@@ -240,6 +241,16 @@ pub const Server = struct {
             return self.detokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
         fail(conn, a, 404, null, "no such endpoint");
+    }
+
+    /// Ends a request in the error `e`, and the server with it where the GPU has failed too often.
+    fn failed(self: *Server, conn: *http.Conn, a: std.mem.Allocator, e: anyerror) void {
+        fail(conn, a, 500, null, @errorName(e));
+        if (!self.gpu_failures.count(e)) return;
+        std.debug.print("the GPU failed in {d} requests in a row: the server ends (exit status {d})\n", .{ GpuFailures.most, GpuFailures.status });
+        _ = std.c.close(conn.fd);
+        // At once: what a normal exit runs may wait for the GPU.
+        std.c._exit(GpuFailures.status);
     }
 
     fn chatCompletions(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
@@ -614,6 +625,36 @@ pub const Server = struct {
     }
 };
 
+/// Requests that ended in an error of the GPU with none between them that went well. A GPU that fails again and again
+/// does not come back within one process: whatever started the server can start it anew.
+pub const GpuFailures = struct {
+    in_a_row: std.atomic.Value(usize) = .init(0),
+
+    pub const most = 5;
+    /// EX_TEMPFAIL of sysexits.h; 1 and 2 are a failed start's and a wrong command line's.
+    pub const status = 75;
+
+    /// Whether the request that ended in `e` is one too many.
+    fn count(f: *GpuFailures, e: anyerror) bool {
+        if (e != error.GpuCommandFailed and e != error.GpuTimeout) return false;
+        return f.in_a_row.fetchAdd(1, .monotonic) + 1 >= most;
+    }
+
+    fn wentWell(f: *GpuFailures) void {
+        f.in_a_row.store(0, .monotonic);
+    }
+};
+
+test "five requests in a row that the GPU failed end the server; one that went well, or another error, does not count" {
+    var f: GpuFailures = .{};
+    for (0..GpuFailures.most - 1) |_| try std.testing.expect(!f.count(error.GpuCommandFailed));
+    try std.testing.expect(!f.count(error.OutOfMemory));
+    f.wentWell();
+    for (0..GpuFailures.most - 1) |i| try std.testing.expect(!f.count(if (i % 2 == 0) error.GpuTimeout else error.GpuCommandFailed));
+    try std.testing.expect(!f.count(error.OutOfMemory));
+    try std.testing.expect(f.count(error.GpuTimeout));
+}
+
 /// A reply in the making: its prompt has run, and `next` gives its tokens.
 pub const Run = struct {
     server: *Server,
@@ -668,7 +709,9 @@ pub const Run = struct {
         const p = r.penalty;
         if (r.logprobs or r.bias.len > 0 or r.dry.multiplier > 0) return true;
         if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return true;
-        return r.sampler.temperature > 0 and (r.sampler.top_k == 0 or r.sampler.top_k > sample.max_cands);
+        if (r.sampler.temperature <= 0) return false;
+        // A top-k that no stage applies cuts nothing. One behind a top-p still leaves its tokens at most.
+        return std.mem.findScalar(sample.Stage, r.sampler.order, .top_k) == null or r.sampler.top_k == 0 or r.sampler.top_k > sample.max_cands;
     }
 
     /// The reply's next token: null once the model ends it (`ended`) or the context is full.
@@ -755,6 +798,7 @@ pub const Run = struct {
     /// may the tokens still held go out, and the next request run on this slot.
     pub fn close(r: *Run) !void {
         try r.server.md.confirm();
+        r.server.gpu_failures.wentWell();
     }
 
     /// OPENMX_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
@@ -845,6 +889,7 @@ test "a reply reads every logit for a bias, penalties, log-probabilities or a sa
     r.dry = .{};
     r.sampler.temperature = 1;
     r.sampler.top_k = 20;
+    r.sampler.order = &sample.default_order;
     try std.testing.expect(!r.readsAll());
     // Penalties over no tokens do nothing.
     r.penalty.repeat = 1.1;
@@ -860,6 +905,12 @@ test "a reply reads every logit for a bias, penalties, log-probabilities or a sa
     r.logprobs = false;
     r.sampler.top_k = 0;
     try std.testing.expect(r.readsAll());
+    // The value alone does not cut: a chain has to have the stage, at any place.
+    r.sampler.top_k = 20;
+    r.sampler.order = &.{ .top_p, .temperature };
+    try std.testing.expect(r.readsAll());
+    r.sampler.order = &.{ .top_p, .top_k, .temperature };
+    try std.testing.expect(!r.readsAll());
     // The best token alone.
     r.sampler.temperature = 0;
     try std.testing.expect(!r.readsAll());
