@@ -49,7 +49,7 @@ kernel void gdn_step(const device float *qkvz [[buffer(0)]], const device float 
 
     for (uint m = 0; m < ctl->n; m++) {
 #if LAZY
-        device float *entry = updates + ((ctl->log_at + ctl->log_n + m) % LOG) * LOG_ENTRY;
+        const uint entry = (ctl->log_at + ctl->log_n + m) % LOG;
 #else
         device float4 *next = (device float4 *)(slot + size_t(min(m, uint(SLOTS - 1))) * SLOT);
 #endif
@@ -60,7 +60,7 @@ kernel void gdn_step(const device float *qkvz [[buffer(0)]], const device float 
             qsh[tid] = *(const device float4 *)(q + 4 * tid);
             ksh[tid] = *(const device float4 *)(k + 4 * tid);
 #if LAZY
-            if (t < NK) *(device float4 *)(entry + LOG_K + t * DK + 4 * tid) = *(const device float4 *)(k + 4 * tid);
+            if (t < NK) *(device float4 *)(updates + LOG_KEY(entry, t) + 4 * tid) = *(const device float4 *)(k + 4 * tid);
 #endif
         }
         const float qj = p == 0 ? q[j] : 0.0f;
@@ -93,8 +93,8 @@ kernel void gdn_step(const device float *qkvz [[buffer(0)]], const device float 
         const float delta = (v - decay * ks * mem) * beta;
         const float kd = ks * delta;
 #if LAZY
-        if (tid == 0) entry[t] = decay;
-        if (p == 0) entry[LOG_KD + t * DK + j] = kd;
+        if (tid == 0) updates[LOG_DECAY(entry, t)] = decay;
+        if (p == 0) updates[LOG_STEP(entry, t) + j] = kd;
 #endif
 
         float4 o4 = 0;
