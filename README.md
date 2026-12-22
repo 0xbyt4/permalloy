@@ -102,8 +102,9 @@ this:
    2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
    top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
    other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
-   agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the repacked head on all
-   systems.
+   agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
+   the best 32 scored again. It uses the repacked head for the ids of the conversation that
+   are not in its shortlist, and on other systems. This does not change the output distribution.
 2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.

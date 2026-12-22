@@ -620,6 +620,46 @@ test "a matvec over listed rows leaves the plain matvec's outputs for those rows
     }
 }
 
+test "a matvec over a short list, whose rows split their weights over simdgroups, equals the plain matvec's outputs for those rows: every type" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(23);
+    const rng = prng.random();
+    const n = 2500;
+    const k = 2048;
+    inline for (all_types) |ty| {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        const x = try g.dev.buffer(k * 4);
+        defer x.deinit();
+        for (x.as(f32)[0..k]) |*v| v.* = rng.float(f32) - 0.5;
+        const plain = try g.dev.buffer(n * 4);
+        defer plain.deinit();
+        try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n }), &.{ w, x, plain }, &.{ 0, 0, 0 });
+        for ([_]usize{ 24, 64, 256 }) |listed| {
+            // A count ahead of the ids, as kernels/draft_screen.metal leaves them.
+            const list = try g.dev.buffer((1 + listed) * 4);
+            defer list.deinit();
+            for (list.as(u32)[1..][0..listed]) |*row| row.* = rng.uintLessThan(u32, n);
+            const some = try g.dev.buffer(listed * 4);
+            defer some.deinit();
+            try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = listed, .list = true }), &.{ w, x, some, x, x, x, list }, &.{ 0, 0, 0, 0, 0, 0, 4 });
+            for (list.as(u32)[1..][0..listed], some.as(f32)[0..listed], 0..) |row, got, j| {
+                const want = plain.as(f32)[row];
+                if (@abs(want - got) > 1e-3 * @max(1, @abs(want))) {
+                    std.debug.print("{s} {d} listed: place {d} (row {d}): plain {d} listed {d}\n", .{ @tagName(ty), listed, j, row, want, got });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
 test "gemm and its split-K equal a CPU dot product of the same halfs: ragged rows and outputs, float and half outputs, the SwiGLU's second half" {
     const pool = metal.Pool.open();
     defer pool.close();
@@ -2199,7 +2239,86 @@ test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-
     for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
 }
 
-test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, as the CPU does, and hands the next pass its token row and its grids or none" {
+test "draft_screen keeps the best places of the head's shortlist down to a step of its scale, at most KEEP, with their ids, and passes over ids that are not the shortlist's" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(37);
+    const rng = prng.random();
+    const below = 3200;
+    const start = 9024;
+    const special = 9036;
+    const group = 50;
+    const seen = 70;
+    const keep = 64;
+    const places = below + group + seen;
+    const pipe = try g.ks.get("draft_screen", &.{
+        .{ .name = "BELOW", .value = below }, .{ .name = "START", .value = start }, .{ .name = "SPECIAL", .value = special },
+        .{ .name = "GROUP", .value = group }, .{ .name = "SEEN", .value = seen },   .{ .name = "KEEP", .value = keep },
+    });
+    const scores = try g.dev.buffer(places * 4);
+    defer scores.deinit();
+    const far = try g.dev.buffer(seen * 4);
+    defer far.deinit();
+    const kept = try g.dev.buffer((1 + 2 * keep) * 4);
+    defer kept.deinit();
+    const most = try g.dev.buffer(below / 32 * 4);
+    defer most.deinit();
+    // Every third of the conversation's places is empty.
+    for (far.as(u32), 0..) |*id, i| id.* = if (i % 3 == 2) 0 else @intCast(4000 + 7 * i);
+    for (0..40) |trial| {
+        const x = scores.as(f32);
+        // A usual spread, or more than KEEP places in the first step.
+        for (x) |*v| v.* = if (trial % 10 == 9) 5 else rng.floatNorm(f32) * 3;
+        // Better scores where no id stands, which must not count; and a winner in each part.
+        for (x[below..][0 .. special - start]) |*v| v.* = 50;
+        for (x[below + group ..], far.as(u32)) |*v, id| if (id == 0) {
+            v.* = 60;
+        };
+        if (trial % 10 != 9) x[switch (trial % 4) {
+            0 => rng.uintLessThan(usize, below),
+            1 => below + special - start + rng.uintLessThan(usize, group - (special - start)),
+            2 => below + group + 3 * rng.uintLessThan(usize, seen / 3),
+            else => 0,
+        }] = 20;
+        for (most.as(f32), 0..) |*v, i| v.* = std.mem.max(f32, x[i * 32 ..][0..32]);
+        try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ scores, far, kept, most }, &.{ 0, 0, 0, 0 });
+        const counts = struct {
+            fn at(i: usize, ids: []const u32) bool {
+                return i < below or (i < below + group and i >= below + special - start) or (i >= below + group and ids[i - below - group] != 0);
+            }
+        }.at;
+        var top: f32 = -std.math.inf(f32);
+        for (x, 0..) |v, i| if (counts(i, far.as(u32))) {
+            top = @max(top, v);
+        };
+        var bins: [96]usize = @splat(0);
+        for (x, 0..) |v, i| if (counts(i, far.as(u32)) and (top - v) * 8 < 96) {
+            bins[@intFromFloat((top - v) * 8)] += 1;
+        };
+        var held: usize = 0;
+        const least = for (bins, 0..) |n, b| {
+            if (held + n > keep) break b;
+            held += n;
+        } else 96;
+        const n = kept.as(u32)[0];
+        const ids = kept.as(u32)[1..][0..keep];
+        const at = kept.as(u32)[1 + keep ..][0..keep];
+        try std.testing.expectEqual(if (held == 0) keep else held, n);
+        for (ids[n..]) |id| try std.testing.expectEqual(ids[0], id);
+        for (ids[0..n], at[0..n], 0..) |id, place, j| {
+            // The shortlist has the specials and the conversation's ids right behind the first ones.
+            const i = if (place < below) place else place + special - start;
+            try std.testing.expect(counts(i, far.as(u32)));
+            try std.testing.expectEqual(if (i < below) i else if (i < below + group) start + i - below else far.as(u32)[i - below - group], id);
+            try std.testing.expect(@as(usize, @intFromFloat((top - x[i]) * 8)) < @max(least, 1));
+            try std.testing.expect(std.mem.indexOfScalar(u32, at[0..j], place) == null);
+        }
+    }
+}
+
+test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, or over those draft_screen kept, as the CPU does, and hands the next pass its token row and its grids or none" {
     const model = openmx.model;
     const sample = openmx.sample;
     const pool = metal.Pool.open();
@@ -2216,6 +2335,13 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
     const dim = 8;
     const steps = 5;
     const pipe = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = sample.max_cands } });
+    const keep = 40;
+    const screened = try g.ks.get("draft_pick", &.{ .{ .name = "DIM", .value = dim }, .{ .name = "STEPS", .value = steps }, .{ .name = "CANDS", .value = sample.max_cands }, .{ .name = "KEEP", .value = keep } });
+    // draft_screen's: a count, ids, places.
+    const kept = try g.dev.buffer((1 + 2 * keep) * 4);
+    defer kept.deinit();
+    const fine = try g.dev.buffer(keep * 4);
+    defer fine.deinit();
     const logits = try g.dev.buffer(places * 4);
     const far = try g.dev.buffer(far_n * 4);
     const pick = try g.dev.buffer(@sizeOf(model.Pick));
@@ -2288,6 +2414,26 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
         const p = order[own];
         const want = if (p < below + specials) embd.as(u16)[p * dim ..][0..dim] else far_embd.as(u16)[(p - below - specials) * dim ..][0..dim];
         try std.testing.expectEqualSlices(u16, want, row.as(u16)[0..dim]);
+
+        // The best places alone, in the order of the shortlist, with their scores in a buffer of their own.
+        const n = keep - trial % 7;
+        var best: [keep]u32 = undefined;
+        @memcpy(best[0..n], order[0..n]);
+        std.mem.sort(u32, best[0..n], {}, std.sort.asc(u32));
+        kept.as(u32)[0] = @intCast(n);
+        for (best[0..n], 0..) |place, i| {
+            kept.as(u32)[1 + i] = if (place < below) place else if (place < below + specials) special_from + place - below else far.as(u32)[place - below - specials];
+            kept.as(u32)[1 + keep + i] = place;
+            fine.as(f32)[i] = logits.as(f32)[place];
+        }
+        sp.propose(cands[0..n], &q);
+        try g.run(.{ .pipeline = screened, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &([_]metal.Buffer{fine} ++ bufs[1..].* ++ [_]metal.Buffer{kept}), &.{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0, 0 });
+        try std.testing.expectEqual(q.n, d.n);
+        try std.testing.expectEqualSlices(u32, q.ids[0..q.n], d.ids[0..q.n]);
+        for (q.p[0..q.n], d.p[0..q.n]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+        const drew = order[std.mem.indexOfScalar(u32, d.ids[0..q.n], d.id).?];
+        const its = if (drew < below + specials) embd.as(u16)[drew * dim ..][0..dim] else far_embd.as(u16)[(drew - below - specials) * dim ..][0..dim];
+        try std.testing.expectEqualSlices(u16, its, row.as(u16)[0..dim]);
     }
 }
 
