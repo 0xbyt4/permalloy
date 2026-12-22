@@ -9,6 +9,7 @@ const repack = @import("repack.zig");
 const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
+const Behind = @import("behind.zig").Behind;
 const root = @import("root");
 
 /// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
@@ -68,11 +69,6 @@ pub const speed_profile = struct {
     /// 0.49 ms a forward less than the head at q4_1, and nearer to the file's: over 700 rows of a story the mean KL from
     /// the file's head was 2.4e-4 and no best token changed; the head at q4_1 stood 5.9e-3 and 20 best tokens off.
     pub const screen: usize = 2048;
-    /// The end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer comes
-    /// (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1. No
-    /// output effect.
-    pub const wake = true;
-    pub const awake: u32 = 30_000;
     /// The MTP head's shortlist off the same copy, then this many places again (`HeadScreen`): 0.05 ms a pass less, and
     /// the draw reads these alone. A draft stands as often: on held-out drafts 24 to 256 places all gave what the
     /// whole shortlist does, 0.668 at lenient checking.
@@ -105,6 +101,12 @@ pub const speed_profile = struct {
 
 /// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
 pub const default_copy_window: usize = 8192;
+
+/// Both profiles: the end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer
+/// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1. No
+/// output effect.
+const wake_default = true;
+const awake_default: u32 = 30_000;
 
 /// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
 pub const exact_profile = struct {
@@ -146,8 +148,8 @@ pub const Tuning = struct {
     wide: usize = 0,
     repack: ?[]const u8 = null,
     screen: usize = 0,
-    wake: bool = false,
-    awake: u32 = 0,
+    wake: bool = wake_default,
+    awake: u32 = awake_default,
     head_keep: usize = 0,
     copy_max: usize = 0,
 
@@ -162,8 +164,6 @@ pub const Tuning = struct {
             t.least = speed_profile.least;
             t.gpu_chain = speed_profile.gpu_chain;
             t.screen = speed_profile.screen;
-            t.wake = speed_profile.wake;
-            t.awake = speed_profile.awake;
             t.head_keep = speed_profile.head_keep;
             t.copy_rows = speed_profile.copy_rows;
             t.copy_window = speed_profile.copy_window;
@@ -1469,6 +1469,48 @@ const HeadScreen = struct {
     fine: Buf,
 };
 
+/// Whom `Model.settled` tells.
+pub const Settled = struct { ctx: *anyopaque, tell: *const fn (*anyopaque) void };
+
+/// How long, in seconds, a command buffer may take before the request ends in an error: many times the longest forward.
+const gpu_limit = 30;
+
+/// OPENMX_FAIL (bench): `<request>:<forward>` pairs, comma-separated: that forward of that request's reply (0 the
+/// first) counts as failed, as a command buffer whose status is an error does. `hang` for the forward's end never
+/// coming at the reply's sixth, `end` for the reply's last.
+const Faults = struct {
+    request: usize = 0,
+    forward: usize = 0,
+    const Kind = enum { none, fail, hang };
+
+    /// A request starts; its reply does.
+    pub fn begin(f: *Faults) void {
+        f.request += 1;
+        f.forward = 0;
+    }
+
+    /// What the reply's next forward is to do; `end`: none comes.
+    fn next(f: *Faults, end: bool) Kind {
+        const list = knob("OPENMX_FAIL") orelse return .none;
+        defer f.forward += 1;
+        return of(std.mem.span(list), f.request, f.forward, end);
+    }
+
+    fn of(list: []const u8, request: usize, forward: usize, end: bool) Kind {
+        var pairs = std.mem.tokenizeScalar(u8, list, ',');
+        while (pairs.next()) |pair| {
+            var parts = std.mem.splitScalar(u8, pair, ':');
+            if ((std.fmt.parseInt(usize, parts.first(), 10) catch continue) != request) continue;
+            const at = parts.rest();
+            if (std.mem.eql(u8, at, "end")) return if (end) .fail else .none;
+            if (end) continue;
+            if (std.mem.eql(u8, at, "hang")) return if (forward == 5) .hang else .none;
+            if ((std.fmt.parseInt(usize, at, 10) catch continue) == forward) return .fail;
+        }
+        return .none;
+    }
+};
+
 /// kernels/keep_awake.metal, and the buffers that put it behind a forward: `marks[turn]` is the running one's.
 const Awake = struct {
     pipeline: metal.Pipeline,
@@ -1656,13 +1698,16 @@ pub const Model = struct {
     /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     done: metal.Event,
     /// The end of a decode forward and of a draft is polled on `done`, not slept for or read off the status: by 0.06 ms
-    /// sooner. The `fast` profile, or OPENMX_WAKE.
+    /// sooner. OPENMX_WAKE.
     wake: bool = false,
-    /// What keeps the GPU busy between two forwards (`commitAwake`). The `fast` profile, or OPENMX_AWAKE.
+    /// What keeps the GPU busy between two forwards (`commitAwake`). OPENMX_AWAKE.
     awake: ?Awake = null,
-    /// Command buffers whose end was polled, to be looked at for an error by the next forward (`lookBehind`).
-    behind: [16]metal.Commands = undefined,
-    behinds: usize = 0,
+    /// The forwards' and drafts' command buffers whose status is not read yet (`confirm`).
+    behind: Behind(metal.Commands, metal.hostSeconds) = .{},
+    /// Told while a forward runs that all before it went well: the tokens picked from them may go out.
+    settled: ?Settled = null,
+    /// OPENMX_FAIL (bench).
+    faults: Faults = .{},
     spin: bool = false,
     /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
     /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
@@ -3280,7 +3325,6 @@ pub const Model = struct {
         const row_at = md.chunk_rows * row;
         const pool = metal.Pool.open();
         defer pool.close();
-        try md.lookBehind();
         var passes: [slots - 1]metal.Commands = undefined;
         const polled = md.wakes();
         var counts: [slots - 1]u64 = undefined;
@@ -3357,6 +3401,7 @@ pub const Model = struct {
                 if (md.commitAwake(cmds, polled)) |at| counts[k] = at;
             } else if (polled) counts[k] = cmds.commitCounted(&md.done) else cmds.commit();
             passes[k] = cmds;
+            try md.behind.add(cmds, false, gpu_limit);
         }
         const t_commit = os.nowNs();
         md.ahead_of = null;
@@ -3364,8 +3409,7 @@ pub const Model = struct {
         var made: usize = 0;
         for (passes[0..picks.len], 1..) |p, k| {
             if (polled) {
-                try p.poll(md.done, counts[k - 1]);
-                try md.later(p);
+                try p.poll(md.done, counts[k - 1], gpu_limit);
             } else try p.spin();
             out[k - 1] = &drawn[k];
             made = k;
@@ -4037,29 +4081,26 @@ pub const Model = struct {
         return at;
     }
 
-    /// `cmds`, whose results are read already, is looked at for an error by `lookBehind`.
-    fn later(md: *Model, cmds: metal.Commands) !void {
-        while (md.behinds == md.behind.len) try md.lookBehind();
-        cmds.keep();
-        md.behind[md.behinds] = cmds;
-        md.behinds += 1;
+    /// Every command buffer so far is over and went well, or the error: the end of a reply. Then what was picked from
+    /// the last forward may go out.
+    pub fn confirm(md: *Model) !void {
+        const fault = md.faults.next(true);
+        try md.settleOld(md.behind.n);
+        if (fault == .fail) return error.GpuCommandFailed;
     }
 
-    /// Raises the error of a polled command buffer that failed. Those whose status is not there yet stay for the next
-    /// look: waiting for it would lose what the polling won.
-    fn lookBehind(md: *Model) !void {
-        var left: usize = 0;
-        var bad = false;
-        for (md.behind[0..md.behinds]) |cmds| {
-            if (cmds.settled() catch over: {
-                bad = true;
-                break :over true;
-            }) continue;
-            md.behind[left] = cmds;
-            left += 1;
-        }
-        md.behinds = left;
-        if (bad) return error.GpuCommandFailed;
+    /// The oldest `count` command buffers are over and went well, and so did every copy; else the error.
+    fn settleOld(md: *Model, count: usize) !void {
+        const copies = md.dev.copyFailed();
+        try md.behind.settle(@min(count, md.behind.n), gpu_limit);
+        if (copies) return error.GpuCommandFailed;
+    }
+
+    /// Before a request: nothing of one that ended in an error is still running. Those errors were its own.
+    pub fn drain(md: *Model) !void {
+        md.staging.wait();
+        md.ahead_of = null;
+        md.settleOld(md.behind.n) catch |e| if (md.behind.n != 0) return e;
     }
 
     /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
@@ -4078,7 +4119,9 @@ pub const Model = struct {
         }
         const t0 = os.nowNs();
         var commit_first: f64 = 0;
-        try md.lookBehind();
+        const before = md.behind.n;
+        const fault: Faults.Kind = if (bench and logits and !which.drafting() and md.settled != null) md.faults.next(false) else .none;
+        if (fault != .none) std.debug.print("fault: request {d} at {d} tokens\n", .{ md.faults.request, pos });
         var dispatched: u64 = 0;
         var barriers: u64 = 0;
         var cmds = md.dev.concurrent();
@@ -4102,6 +4145,7 @@ pub const Model = struct {
             if (which == .wide and clock.on and md.profile == null and i == md.wide_readout_at) {
                 md.waitNgrams(which);
                 cmds.commit();
+                try md.behind.add(cmds, false, gpu_limit);
                 trunk = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
@@ -4110,6 +4154,7 @@ pub const Model = struct {
             if (first == null and md.early_steps != 0 and (i == md.early_steps or (step.staged and md.staging.pending)) and md.profile == null and !which.drafting()) {
                 commit_first = metal.hostSeconds();
                 cmds.commit();
+                try md.behind.add(cmds, false, gpu_limit);
                 first = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
@@ -4117,6 +4162,7 @@ pub const Model = struct {
             if (polled and !which.drafting() and i + polled_steps == steps.len) {
                 md.waitNgrams(which);
                 cmds.commit();
+                try md.behind.add(cmds, false, gpu_limit);
                 most = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
@@ -4169,7 +4215,14 @@ pub const Model = struct {
             cmds.commit();
             break :blk null;
         };
+        try md.behind.add(cmds, fault == .fail, gpu_limit);
         const t_commit = os.nowNs();
+        // While the GPU works: how the forwards before this one went, whose status came after their results.
+        if (!which.drafting()) {
+            try md.settleOld(before);
+            if (md.settled) |s| s.tell(s.ctx);
+        }
+        if (fault == .hang) return error.GpuTimeout;
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
         // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
@@ -4178,7 +4231,7 @@ pub const Model = struct {
             // Asleep until the last but one buffer is done, then polling: a core for a millisecond, not for the whole
             // forward. (A nap by the clock overslept by more than that.)
             if (most) |f| try f.wait();
-            try cmds.poll(md.done, at);
+            try cmds.poll(md.done, at, gpu_limit);
         } else if (md.spin or which.drafting()) {
             if (first) |f| try f.spin();
             if (trunk) |f| try f.spin();
@@ -4192,8 +4245,6 @@ pub const Model = struct {
         const t_end = os.nowNs();
         md.last_run = @as(f64, @floatFromInt(t_end - t0)) / 1e6;
         if (counted != null) {
-            if (first) |f| try md.later(f);
-            try md.later(cmds);
             // The times are there with the status.
             if (clock.on or md.trial != null or md.head_trial != null) try cmds.spin();
         }
@@ -4653,8 +4704,22 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(@as(usize, 0), exact.head_keep);
     try std.testing.expect(exact.draft_below == null);
     try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
+    // No bit of the output hangs on these: on in both.
+    try std.testing.expect(exact.wake and plain.wake);
+    try std.testing.expectEqual(plain.awake, exact.awake);
     _ = c.setenv("OPENMX_COPY_MAX", "0", 1);
     try std.testing.expectEqual(@as(usize, 0), Tuning.resolve().copy_max);
+}
+
+test "OPENMX_FAIL names a reply's forward, its sixth to hang, or its end" {
+    const list = "2:3,4:end,5:hang";
+    try std.testing.expectEqual(Faults.Kind.fail, Faults.of(list, 2, 3, false));
+    try std.testing.expectEqual(Faults.Kind.none, Faults.of(list, 2, 4, false));
+    try std.testing.expectEqual(Faults.Kind.none, Faults.of(list, 2, 3, true));
+    try std.testing.expectEqual(Faults.Kind.none, Faults.of(list, 1, 3, false));
+    try std.testing.expectEqual(Faults.Kind.none, Faults.of(list, 4, 3, false));
+    try std.testing.expectEqual(Faults.Kind.fail, Faults.of(list, 4, 9, true));
+    try std.testing.expectEqual(Faults.Kind.hang, Faults.of(list, 5, 5, false));
 }
 
 test "OPENMX_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {

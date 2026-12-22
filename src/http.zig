@@ -46,6 +46,9 @@ pub const Conn = struct {
     dead: bool = false,
     /// An event stream is open: the response's status has gone out.
     streaming: bool = false,
+    /// What an event stream sends waits here for `flush` once `hold` was called: none of it is out while the forward it
+    /// came from may still turn out to have failed.
+    held: ?struct { gpa: std.mem.Allocator, bytes: std.ArrayList(u8) = .empty } = null,
     /// The bytes of `body_budget` this connection's request holds, given back by `release`.
     reserved: usize = 0,
 
@@ -169,9 +172,34 @@ pub const Conn = struct {
     }
 
     pub fn event(self: *Conn, data: []const u8) void {
+        if (self.held) |*h| {
+            // Out of memory: a stream with an event missing would be a wrong one.
+            h.bytes.print(h.gpa, "data: {s}\n\n", .{data}) catch {
+                self.dead = true;
+            };
+            return;
+        }
         self.send("data: ");
         self.send(data);
         self.send("\n\n");
+    }
+
+    /// From here on events wait for `flush`.
+    pub fn hold(self: *Conn, gpa: std.mem.Allocator) void {
+        self.held = .{ .gpa = gpa };
+    }
+
+    /// Sends the events held.
+    pub fn flush(self: *Conn) void {
+        const h = if (self.held) |*h| h else return;
+        if (h.bytes.items.len == 0) return;
+        self.send(h.bytes.items);
+        h.bytes.clearRetainingCapacity();
+    }
+
+    /// Drops the events held; those that follow go out at once.
+    pub fn discard(self: *Conn) void {
+        self.held = null;
     }
 
     /// Whether the client hung up (it sends nothing after its request, so readable means closed or reset).
@@ -427,6 +455,34 @@ pub fn testPost(client: c.fd_t, port: u16, path: []const u8, declared: usize, bo
     const text = try std.fmt.bufPrint(&head, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ path, port, declared });
     _ = c.send(client, text.ptr, text.len, 0);
     _ = c.send(client, body.ptr, body.len, 0);
+}
+
+test "events held go out on a flush, whole and in order, and never once they are discarded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.client);
+    p.conn.event("0");
+    p.conn.hold(arena.allocator());
+    p.conn.event("1");
+    p.conn.event("2");
+    var got: [256]u8 = undefined;
+    // Held: only the first is there.
+    try std.testing.expectEqualStrings("data: 0\n\n", got[0..@intCast(c.recv(p.client, &got, "data: 0\n\n".len, c.MSG.WAITALL))]);
+    try std.testing.expect(c.recv(p.client, &got, got.len, c.MSG.DONTWAIT) < 0);
+    p.conn.flush();
+    p.conn.event("3");
+    p.conn.discard();
+    p.conn.flush();
+    p.conn.event("4");
+    _ = c.close(p.conn.fd);
+    var all: std.ArrayList(u8) = .empty;
+    while (true) {
+        const n = c.recv(p.client, &got, got.len, 0);
+        if (n <= 0) break;
+        try all.appendSlice(arena.allocator(), got[0..@intCast(n)]);
+    }
+    try std.testing.expectEqualStrings("data: 1\n\ndata: 2\n\ndata: 4\n\n", all.items);
 }
 
 test "a request reads, and gives its body budget back" {

@@ -281,6 +281,12 @@ pub const Device = struct {
         msg(void, enc, "endEncoding", .{});
         msg(void, cb, "commit", .{});
         msg(void, cb, "waitUntilCompleted", .{});
+        if (msg(usize, cb, "status", .{}) != 4) blit_failed.store(true, .release);
+    }
+
+    /// Whether a `copy` or a `zero` failed since this was last asked: neither raises it itself.
+    pub fn copyFailed(_: Device) bool {
+        return blit_failed.swap(false, .acq_rel);
     }
 
     pub fn event(self: Device) !Event {
@@ -359,6 +365,9 @@ pub const Event = struct {
 };
 
 /// One command buffer with one compute encoder: encode dispatches, then `commit` (and `wait`).
+/// `Device.copyFailed`.
+var blit_failed: std.atomic.Value(bool) = .init(false);
+
 pub const Commands = struct {
     cb: Id,
     enc: Id,
@@ -418,15 +427,17 @@ pub const Commands = struct {
     }
 
     /// Polls `e` until it is at the count `commitCounted` gave: what the buffer wrote is then there to read. Its
-    /// status and its times may come later (`wait`).
-    pub fn poll(self: Commands, e: Event, at: u64) !void {
+    /// status and its times may come later (`over`). error.GpuTimeout: neither came within `limit` seconds.
+    pub fn poll(self: Commands, e: Event, at: u64, limit: f64) !void {
+        const from = hostSeconds();
         while (true) {
             for (0..256) |_| {
                 if (e.reached(at)) return;
                 std.atomic.spinLoopHint();
             }
             // A buffer that failed may never count.
-            if (msg(usize, self.cb, "status", .{}) >= 4) return self.wait();
+            if (self.over()) return self.wait();
+            if (hostSeconds() - from > limit) return error.GpuTimeout;
         }
     }
 
@@ -435,17 +446,20 @@ pub const Commands = struct {
         msg(void, self.enc, "useResource:usage:", .{ b.id, @as(usize, 3) }); // MTLResourceUsageRead | Write
     }
 
-    /// Keeps the buffer past the pool it was made in, until `settled`.
+    /// Keeps the buffer past the pool it was made in, until `close`.
     pub fn keep(self: Commands) void {
         _ = msg(Id, self.cb, "retain", .{});
     }
 
-    /// Lets go of a buffer kept, once it is over: false while it is not. An error it ended with is raised.
-    pub fn settled(self: Commands) !bool {
-        if (msg(usize, self.cb, "status", .{}) < 4) return false;
+    /// Whether the GPU is done with it, well or not.
+    pub fn over(self: Commands) bool {
+        return msg(usize, self.cb, "status", .{}) >= 4; // MTLCommandBufferStatusCompleted, and past it Error
+    }
+
+    /// Lets go of a buffer kept, once it is `over`. An error it ended with is raised.
+    pub fn close(self: Commands) !void {
         defer release(self.cb);
         try self.wait();
-        return true;
     }
 
     pub fn wait(self: Commands) !void {

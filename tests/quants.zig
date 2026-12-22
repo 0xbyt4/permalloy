@@ -2677,13 +2677,34 @@ test "a polled command buffer's results are there at the event, and keep_awake s
         behind.setBuffer(idle, 0, 1);
         behind.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         behind.commit();
-        try work.poll(done, at);
+        try work.poll(done, at, 10);
         const got = out.as(f32)[0];
         try std.testing.expect(got > want);
         want = got;
         try behind.wait();
         work.keep();
-        while (!try work.settled()) std.atomic.spinLoopHint();
+        while (!work.over()) std.atomic.spinLoopHint();
         try std.testing.expect(behind.times().gpu_start >= work.times().gpu_end);
+        try work.close();
     }
+}
+
+test "polling for an event that never comes ends in an error at the limit, and a buffer that is over ends the poll without it" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var done = try g.dev.event();
+    defer done.deinit();
+    // Never committed: neither the event nor a status comes.
+    const never = g.dev.commands();
+    const from = metal.hostSeconds();
+    try std.testing.expectError(error.GpuTimeout, never.poll(done, 1, 0.05));
+    try std.testing.expect(metal.hostSeconds() - from < 5);
+    never.commit();
+    try never.wait();
+    // Over without the count it is polled for.
+    const work = g.dev.commands();
+    const at = work.commitCounted(&done);
+    try work.poll(done, at + 100, 10);
 }

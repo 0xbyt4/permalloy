@@ -310,7 +310,7 @@ pub const Server = struct {
             try reply.chunk("\"role\":\"assistant\",\"content\":\"\"", null);
         }
 
-        var run = try self.start(ids.items, .{
+        var run = try self.start(a, ids.items, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
             .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
@@ -318,6 +318,8 @@ pub const Server = struct {
             .order = if (chain) |named| named.order else &sample.default_order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
+        defer self.md.settled = null;
+        errdefer run.slot.spoiled = true;
         if (chain) |named| {
             run.whole = true;
             run.penalty = penaltyOf(root, named.penalties, self.md.ctx);
@@ -334,8 +336,11 @@ pub const Server = struct {
                 run.ended = true;
                 break;
             }
-            if (conn.gone()) return;
+            if (conn.gone()) return run.close();
         }
+        try run.close();
+        conn.flush();
+        conn.discard();
         try parser.finish();
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
         std.debug.print("request {d}: ", .{self.requests});
@@ -442,7 +447,7 @@ pub const Server = struct {
             return fail(conn, a, 400, "exceed_context_size_error", text);
         }
         if (stream) conn.sseStart();
-        var run = try self.start(prompt, .{
+        var run = try self.start(a, prompt, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
             .top_k = whole(number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)), std.math.maxInt(usize)),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
@@ -450,6 +455,8 @@ pub const Server = struct {
             .order = chain.order,
             .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
         }, conn, slotOf(root)) orelse return;
+        defer self.md.settled = null;
+        errdefer run.slot.spoiled = true;
         run.whole = true;
         run.bias = bias.items;
         run.penalty = penalty;
@@ -470,8 +477,11 @@ pub const Server = struct {
                 try buf.print(a, "{{\"tokens\":[{d}],\"content\":\"\",\"stop\":false}}", .{token});
                 conn.event(buf.items);
             } else try made.append(a, token);
-            if (conn.gone()) return;
+            if (conn.gone()) return run.close();
         }
+        try run.close();
+        conn.flush();
+        conn.discard();
         // The stop token goes out as llama-server sends it: a chunk of its own, then the last one.
         if (run.stop_token) |token| {
             if (stream) {
@@ -546,11 +556,28 @@ pub const Server = struct {
     /// Runs the prompt `ids` in the slot that holds the most of it, for a reply `sampler` picks the tokens of.
     /// Null: `conn`'s client left meanwhile.
     /// `want`: the slot the request names (`id_slot`), whatever it holds.
-    pub fn start(self: *Server, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn, want: ?usize) !?Run {
+    /// From here on `conn`'s events are held (in `a`) until the forward they came from is known to have gone well: the
+    /// caller ends the reply with `Run.close`, then `conn.discard`.
+    pub fn start(self: *Server, a: std.mem.Allocator, ids: []const u32, sampler: sample.Sampler, conn: ?*http.Conn, want: ?usize) !?Run {
         const clock = os.nowNs();
+        self.md.faults.begin();
+        try self.md.drain();
+        try self.cache.mend();
         const slot = try self.cache.acquire(ids, want);
+        errdefer slot.spoiled = true;
         const cached = slot.st.ids.items.len;
-        while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) return null;
+        while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) {
+            try self.md.confirm();
+            return null;
+        };
+        if (conn) |c| {
+            if (c.streaming) c.hold(a);
+            self.md.settled = .{ .ctx = c, .tell = struct {
+                fn flush(ctx: *anyopaque) void {
+                    @as(*http.Conn, @ptrCast(@alignCast(ctx))).flush();
+                }
+            }.flush };
+        }
         return .{
             .server = self,
             .slot = slot,
@@ -722,6 +749,12 @@ pub const Run = struct {
         r.last = token;
         r.made += 1;
         return token;
+    }
+
+    /// The reply is over: waits until every forward it ran is known to have gone well, or raises the error. Only then
+    /// may the tokens still held go out, and the next request run on this slot.
+    pub fn close(r: *Run) !void {
+        try r.server.md.confirm();
     }
 
     /// OPENMX_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
@@ -1168,6 +1201,8 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     body.print(a, ",\"type\":\"{s}\",\"code\":", .{if (status < 500) "invalid_request_error" else "server_error"}) catch return;
     if (code) |c| http.jsonString(a, &body, c) catch return else body.appendSlice(a, "null") catch return;
     body.appendSlice(a, "}}") catch return;
+    // Events still held came from forwards that may have failed.
+    conn.discard();
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
 }
 
