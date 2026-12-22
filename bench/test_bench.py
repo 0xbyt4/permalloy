@@ -4,13 +4,17 @@ python3 -I bench/test_bench.py
 """
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
 import os
 import pathlib
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -26,16 +30,54 @@ bench = load("bench")
 fake = load("fake_server")
 
 
+class Clock:
+    """The time module for bench.py and the fake server, with a time that only the server's sleeps move: the rates
+    measured do not depend on how busy the machine is, and no test waits.
+
+    A thread of the server has its own time, from the client's at the request. The server sends it ahead of each event,
+    and the client's time becomes an event's when it reads the event (`Response`)."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.server = threading.local()
+
+    def perf_counter(self):
+        return getattr(self.server, "now", self.now)
+
+    def sleep(self, seconds):
+        self.server.now = self.perf_counter() + seconds
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+CLOCK = Clock()
+
+
+class Response(http.client.HTTPResponse):
+    def readline(self, limit=-1):
+        line = super().readline(limit)
+        if line.startswith(b": at "):
+            CLOCK.now = float(line[5:])
+        return line
+
+
+def serve(**options):
+    return fake.serve(clock=CLOCK, **options)
+
+
 def run(argv):
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    clock = mock.patch.object(bench, "time", CLOCK)
+    reads = mock.patch.object(http.client.HTTPConnection, "response_class", Response)
+    with clock, reads, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = bench.main(argv)
     return code, out.getvalue(), err.getvalue()
 
 
 class BenchTest(unittest.TestCase):
     def setUp(self):
-        self.server = fake.serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40)
+        self.server = serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def tearDown(self):
@@ -63,10 +105,8 @@ class BenchTest(unittest.TestCase):
                 self.assertEqual(r["completion_tokens"], 40, name)
                 if name == "long":
                     continue
-                # The fake server sleeps once a token, and each sleep runs a little long, so it measures below
-                # its nominal rate. Sleep overshoot and HTTP overhead only make it look slower, never faster.
-                self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
-                self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
+                # The server's own rate: only its sleeps, one a token, move the clock.
+                self.assertAlmostEqual(r["generate_tok_s"], 200, delta=0.1, msg=name)
                 self.assertIsNone(r["generate_note"], name)
         # The long prompt takes longer to read (over 1.2 s) than its 40-token reply takes to make (0.2 s): the
         # generation rate is not reported, and the summary has none.
@@ -245,7 +285,7 @@ class BenchTest(unittest.TestCase):
 
 class AgentTest(unittest.TestCase):
     def setUp(self):
-        self.server = fake.serve(prompt_tok_s=20000.0, generate_tok_s=200.0, reply_tokens=20, reasoning_tokens=30, timings=True)
+        self.server = serve(prompt_tok_s=20000.0, generate_tok_s=200.0, reply_tokens=20, reasoning_tokens=30, timings=True)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def tearDown(self):
@@ -282,7 +322,6 @@ class AgentTest(unittest.TestCase):
             self.assertEqual((t["completion_tokens"], t["thought_tokens"], t["text_tokens"]), (50, 30, 20))
             self.assertEqual(t["tools"], ["list_dir"])
             self.assertEqual(t["finish_reason"], "tool_calls")
-            # Sleep overshoot and HTTP only make the fake server look slower than its nominal 200 tok/s.
             for key in ("thinking_tok_s", "text_tok_s", "generate_tok_s", "server_generate_tok_s"):
                 self.assertLess(t[key], 200 * 1.05, key)
                 self.assertGreater(t[key], 200 * 0.6, key)
@@ -344,7 +383,7 @@ class AgentTest(unittest.TestCase):
         self.assertNotIn("Entry 41:", task)
 
     def test_no_tokenize_gives_null_split_rates(self):
-        server = fake.serve(generate_tok_s=200.0, reply_tokens=10, reasoning_tokens=10, no_tokenize=True)
+        server = serve(generate_tok_s=200.0, reply_tokens=10, reasoning_tokens=10, no_tokenize=True)
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             code, out, err = run(["--url", url, "--runs", "1", "--workloads", "agent", "--warmup", "0", "--context-records", "20"])
@@ -414,7 +453,7 @@ class AgentProjectTest(unittest.TestCase):
 
 class EdgeTest(unittest.TestCase):
     def test_server_rates_and_samplers(self):
-        server = fake.serve(prompt_tok_s=2000, generate_tok_s=100, timings=True)
+        server = serve(prompt_tok_s=2000, generate_tok_s=100, timings=True)
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             argv = ["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m", "--warmup", "0"]
@@ -433,11 +472,8 @@ class EdgeTest(unittest.TestCase):
             self.assertIsNone(lr["generate_tok_s"])
             self.assertTrue(lr["generate_note"].endswith("; use server_generate_tok_s"))
             self.assertIn(f"at {lr['server_generate_tok_s']} tok/s by the server's clock (client rate not reported: short reply)", err)
-            # The server's clock leaves out HTTP and the client, so it is at least the client's rate, and below
-            # the nominal 100 tok/s (each sleep runs a little long).
-            self.assertLessEqual(r["server_generate_tok_s"], 100 * 1.01)
-            self.assertGreater(r["server_generate_tok_s"], 100 * 0.6)
-            self.assertGreater(r["server_prompt_tok_s"], 2000 * 0.5)
+            self.assertAlmostEqual(r["server_generate_tok_s"], 100, delta=0.1)
+            self.assertAlmostEqual(r["server_prompt_tok_s"], 2000, delta=2)
             self.assertIn("server_generate_tok_s", result["workloads"]["prose"]["summary"])
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -446,7 +482,7 @@ class EdgeTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
         # Without timings the server rates are null.
-        server = fake.serve()
+        server = serve()
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             out = run(["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m", "--warmup", "0"])[1]
@@ -456,7 +492,7 @@ class EdgeTest(unittest.TestCase):
             server.server_close()
 
     def test_turns_send_the_reply_back_and_see_what_the_cache_lost(self):
-        server = fake.serve(reply_tokens=30, reasoning_tokens=20)
+        server = serve(reply_tokens=30, reasoning_tokens=20)
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             code, out, err = run(["--url", url, "--runs", "1", "--workloads", "turns", "--model", "m", "--warmup", "0"])
@@ -487,7 +523,7 @@ class EdgeTest(unittest.TestCase):
             server.server_close()
 
     def test_draft_counters_are_recorded(self):
-        server = fake.serve(reply_tokens=10, drafts=True)
+        server = serve(reply_tokens=10, drafts=True)
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             code, out, err = run(["--url", url, "--runs", "2", "--workloads", "copy", "--model", "m"])
@@ -501,7 +537,7 @@ class EdgeTest(unittest.TestCase):
             server.server_close()
 
     def test_no_usage_gives_null_rates(self):
-        server = fake.serve(reply_tokens=5, no_usage=True)
+        server = serve(reply_tokens=5, no_usage=True)
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             code, out, err = run(["--url", url, "--runs", "1", "--workloads", "prose", "--model", "m"])
@@ -515,7 +551,7 @@ class EdgeTest(unittest.TestCase):
             server.server_close()
 
     def test_api_key(self):
-        server = fake.serve(reply_tokens=3, key="test-key")
+        server = serve(reply_tokens=3, key="test-key")
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             code, _, err = run(["--url", url, "--runs", "1", "--workloads", "prose"])
@@ -545,7 +581,7 @@ class CompletionEndpointTest(unittest.TestCase):
     """--endpoint completion: the prompt rendered here, tokenized by the server, sent as ids to /completion."""
 
     def setUp(self):
-        self.server = fake.serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40, drafts=True)
+        self.server = serve(prompt_tok_s=4000.0, generate_tok_s=200.0, reply_tokens=40, drafts=True)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def tearDown(self):
@@ -577,8 +613,14 @@ class CompletionEndpointTest(unittest.TestCase):
                 self.assertIsNotNone(r["server_generate_tok_s"], name)
                 self.assertEqual(r["drafts"]["draft_n"], r["completion_tokens"] + 1, name)
                 if name != "long":
-                    self.assertLess(r["generate_tok_s"], 200 * 1.05, name)
-                    self.assertGreater(r["generate_tok_s"], 200 * 0.6, name)
+                    # A token less than the reply has, for the prompt-only request made one, over the time of all the
+                    # others and of the stop token.
+                    made = r["completion_tokens"]
+                    seconds = made / 200
+                    if (name, r["run"]) == ("copy", 0):
+                        # The first request with tools reads their block, 91 tokens; the full one finds it cached.
+                        seconds -= 91 / 4000
+                    self.assertAlmostEqual(r["generate_tok_s"], (made - 1) / seconds, delta=0.1, msg=name)
         copy_run = result["workloads"]["copy"]["runs"][0]
         self.assertEqual((copy_run["tool_calls"], copy_run["finish_reason"]), (1, "tool_calls"))
         self.assertEqual(result["workloads"]["prose"]["runs"][0]["finish_reason"], "stop")
