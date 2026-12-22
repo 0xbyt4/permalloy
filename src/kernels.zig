@@ -361,6 +361,43 @@ pub const Kernels = struct {
         return .{ .pipeline = try self.get("mx_matvec", macros.items), .groups = .{ groups, 1, 1 }, .group = .{ SIMD_WIDTH * split * halves, 1, 1 } };
     }
 
+    /// Whether a weight of `k` values a row can be scored at 2 bits (kernels/mx_coarse.h).
+    pub fn coarsens(self: *const Kernels, k: usize) bool {
+        return k % 64 == 0 and self.dev.matrixUnits() and self.dev.metal41();
+    }
+
+    /// Bytes of `n` rows of `k` values at 2 bits (kernels/mx_coarse.h CS_GROUP): `n` rows from a multiple of 32 on are
+    /// a run of these bytes.
+    pub fn coarseBytes(k: usize, n: usize) usize {
+        return (n + 31) / 32 * (k / 64) * (64 + 512);
+    }
+
+    /// `n` rows of `k` floats at 2 bits: buffers w, out.
+    pub fn coarsePack(self: *Kernels, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_coarse_pack", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// Bytes of `coarseX`'s output: 8 rows of integers, and of a scale and a sum for 64 of them.
+    pub fn coarseXBytes(k: usize) usize {
+        return 8 * (k + k / 64 * 8);
+    }
+
+    /// `m` rows of `k` activations as `coarseMatvec` reads them: buffers x, out.
+    pub fn coarseX(self: *Kernels, k: usize, m: usize) !Launch {
+        std.debug.assert(m >= 1 and m <= 8);
+        const p = try self.get("mx_coarse_x", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "M", .value = @intCast(m) } });
+        return .{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ k / 64, 8, 1 } };
+    }
+
+    /// `m` rows of activations times a weight of `n` rows at 2 bits: buffers w, `coarseX`'s output, out ([m, os]), the
+    /// largest result of every 32 rows ([m, n / 32]).
+    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize) !Launch {
+        std.debug.assert(m >= 1 and m <= 8 and os_ >= n);
+        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) } });
+        return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
+    }
+
     /// `hcMix` of a packed up projection (kernels/mx_hc.metal): the same buffers.
     pub fn mxHc(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
         std.debug.assert(dim % 32 == 0);

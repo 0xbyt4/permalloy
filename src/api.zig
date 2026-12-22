@@ -323,6 +323,7 @@ pub const Server = struct {
             run.penalty = penaltyOf(root, named.penalties, self.md.ctx);
             run.a = a;
         }
+        run.logprobs = top_logprobs != null;
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
         while (run.made < limit) {
             const token = try run.next() orelse break;
@@ -624,6 +625,8 @@ pub const Run = struct {
     /// takes its share of the whole vocabulary's mass (llama.cpp's), not of the candidates'.
     bias: []const Bias = &.{},
     penalty: Penalty = .{},
+    /// The reply reports log-probabilities.
+    logprobs: bool = false,
     /// `/completion`'s DRY rule (`dry_multiplier` and the fields with it): off unless the request sets it.
     dry: sample.Dry = .{},
     whole: bool = false,
@@ -631,6 +634,15 @@ pub const Run = struct {
     /// Bench (`force_tokens` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
     /// two builds can be compared on the same text. Past its end the sampler picks again.
     forced: ?[]const u32 = null,
+
+    /// Whether the reply reads logits beyond the best ones: to adjust them, to report log-probabilities, or because its
+    /// sampler has no top-k.
+    fn readsAll(r: *const Run) bool {
+        const p = r.penalty;
+        if (r.logprobs or r.bias.len > 0 or r.dry.multiplier > 0) return true;
+        if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return true;
+        return r.sampler.temperature > 0 and (r.sampler.top_k == 0 or r.sampler.top_k > sample.max_cands);
+    }
 
     /// The reply's next token: null once the model ends it (`ended`) or the context is full.
     pub fn next(r: *Run) !?u32 {
@@ -641,6 +653,7 @@ pub const Run = struct {
         r.sampler.bias = r.bias;
         r.sampler.penalty = r.penalty;
         r.slot.sampler = &r.sampler;
+        r.slot.whole_head = r.readsAll();
         if (r.last) |token| try r.slot.next(md, token);
         const t1 = os.nowNs();
         r.last = null;
@@ -789,6 +802,34 @@ fn phaseOf(ids: []const u32, marks: [4]u32) ?Phase {
         if (t == marks[2]) return .call;
     }
     return null;
+}
+
+test "a reply reads every logit for a bias, penalties, log-probabilities or a sampler without top-k" {
+    var r: Run = undefined;
+    r.logprobs = false;
+    r.bias = &.{};
+    r.penalty = .{};
+    r.dry = .{};
+    r.sampler.temperature = 1;
+    r.sampler.top_k = 20;
+    try std.testing.expect(!r.readsAll());
+    // Penalties over no tokens do nothing.
+    r.penalty.repeat = 1.1;
+    try std.testing.expect(!r.readsAll());
+    r.penalty.last_n = 64;
+    try std.testing.expect(r.readsAll());
+    r.penalty = .{};
+    r.dry.multiplier = 0.5;
+    try std.testing.expect(r.readsAll());
+    r.dry = .{};
+    r.logprobs = true;
+    try std.testing.expect(r.readsAll());
+    r.logprobs = false;
+    r.sampler.top_k = 0;
+    try std.testing.expect(r.readsAll());
+    // The best token alone.
+    r.sampler.temperature = 0;
+    try std.testing.expect(!r.readsAll());
 }
 
 test "a reply's phase is the last thought or tool-call mark's" {
