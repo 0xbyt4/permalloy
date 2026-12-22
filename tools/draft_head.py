@@ -20,7 +20,8 @@ STREAM_MAGIC, HEAD_MAGIC = 0x31504453, 0x32545048
 STREAM_TAIL = 4 + 64 * 8                        # an OPENMX_STREAMDUMP record's end: a float, 64 candidates
 WARM_ROWS = 8192                                # the engine's own warm-up chunk, not a text
 TYPES = {0: ('f32', 1, 4), 1: ('f16', 1, 2), 3: ('q4_1', 32, 20), 12: ('q4_k', 256, 144), 14: ('q6_k', 256, 210), 30: ('bf16', 1, 2)}
-Q4_1, F16 = 3, 1
+Q4_1, F16, I32 = 3, 1, 26
+IDS_NAME, SPECIAL = 'draft_ids', 248044         # the shortlist's ids in the file; the first special token
 
 
 # --- the pack ---------------------------------------------------------------------------------------------------------
@@ -481,6 +482,22 @@ def train(a):
 
 # --- the file ---------------------------------------------------------------------------------------------------------
 
+def common_ids(groups, count):
+    """The `count` ids that hold the most of the model's chance, rising. `groups`: for each kind of text its places' ids and
+    chances; every kind weighs the same, however long. Ids of no chance in any follow by their number."""
+    total = {}
+    for places in groups:
+        own = {}
+        for ids, chances in places:
+            for i, p in zip(ids, chances):
+                if i < SPECIAL and p > 0:
+                    own[int(i)] = own.get(int(i), 0.0) + float(p)
+        whole = sum(own.values())
+        for i, p in own.items():
+            total[i] = total.get(i, 0.0) + p / whole
+    return sorted(sorted(range(SPECIAL), key=lambda i: (-total.get(i, 0.0), i))[:count])
+
+
 def write_head(path, fingerprint, tensors):
     """`tensors`: (name past the head's block, type id, elements, bytes). src/model.zig `TrainedHead.parse` reads it."""
     with open(path, 'wb') as f:
@@ -492,6 +509,8 @@ def write_head(path, fingerprint, tensors):
 def pack_head(a):
     import mlx.core as mx
     import numpy as np
+    if a.listed % 32 or not 0 < a.listed <= SPECIAL:
+        sys.exit('--listed: a multiple of 32')
     pack, tensors = Pack(a.model), []
     prefix = pack.head_prefix()
     for k, v in sorted(mx.load(a.head).items()):
@@ -506,6 +525,11 @@ def pack_head(a):
         block[:, :2], block[:, 2:4] = d.astype(np.float16).view(np.uint8), m.astype(np.float16).view(np.uint8)
         block[:, 4:] = q[:, :16] | (q[:, 16:] << 4)
         tensors.append((name, Q4_1, v.size, block.tobytes()))
+    if a.ids:
+        # The model's chances at every place of the texts, as `targets` left them.
+        groups = [[(z['ids'].ravel().tolist(), z['probs'].ravel().tolist()) for z in (np.load(n + '.npz') for n in g.split(','))] for g in a.ids]
+        ids = common_ids(groups, a.listed)
+        tensors.append((IDS_NAME, I32, len(ids), struct.pack(f'<{len(ids)}I', *ids)))
     stem = a.model[:-5] if a.model.endswith('.gguf') else a.model
     out = a.out or stem.split('-00001-of-')[0] + '.head'
     write_head(out, pack.fingerprint(), tensors)
@@ -533,7 +557,9 @@ def main():
             ('--steps', {'type': int, 'default': 950}), ('--rounding', {'type': int, 'default': 0, 'help': 'the last steps, trained through q4_1'}),
             ('--memory', {'type': float, 'default': 32, 'help': 'stop above so many GB'}),
             ('--rate', {'type': float, 'default': 5e-4}), ('--rows', {'type': int, 'default': 384}), ('--seconds', {'type': float, 'default': 0, 'help': 'stop after so long and go on in the next run'}))
-    command('pack', pack_head, model, ('head', {'help': 'the trained weights, .safetensors'}), ('--out', {'help': "default: the pack's name with .head, beside it"}))
+    command('pack', pack_head, model, ('head', {'help': 'the trained weights, .safetensors'}), ('--out', {'help': "default: the pack's name with .head, beside it"}),
+            ('--ids', {'nargs': '+', 'metavar': 'NAME[,NAME...]', 'help': 'NAME of NAME.npz, a kind of text each: the head drafts over the ids most common in them'}),
+            ('--listed', {'type': int, 'default': SHORTLIST, 'help': 'how many ids, a multiple of 32'}))
     a = p.parse_args()
     a.run(a)
 

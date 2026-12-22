@@ -45,6 +45,12 @@ class DraftHeadTest(unittest.TestCase):
         self.assertEqual(p.raw('blk.40.attn_q.weight'), b'\5\0')
         self.assertEqual(p.head_prefix(), 'blk.4.')
 
+    def test_the_shortlist_holds_the_likeliest_ids_with_every_kind_of_text_at_the_same_weight(self):
+        long = [([7, 200000], [0.9, 0.1])] * 50 + [([9, d.SPECIAL + 1], [0.5, 0.5])]
+        short = [([150000, 9], [0.7, 0.0])]
+        self.assertEqual(d.common_ids([long, short], 3), [7, 150000, 200000])
+        self.assertEqual(d.common_ids([long, short], 6), [0, 1, 7, 9, 150000, 200000])
+
     def test_a_file_that_is_no_gguf_is_refused(self):
         with tempfile.NamedTemporaryFile() as f:
             f.write(b'GGML' + bytes(64))

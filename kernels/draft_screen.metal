@@ -6,13 +6,19 @@
 // The coarse scores: ids 0 to BELOW, then GROUP ids from START on, of which those from SPECIAL on count, then the SEEN
 // ids of `far`, 0 where there is none. most: the largest score of every 32 of the first BELOW, by which most of those
 // are passed over unread.
-// Macros: BELOW (a multiple of 32), START, SPECIAL, GROUP, SEEN, KEEP.
+// LISTED: the first BELOW places stand for the ids of `own`, not for the ids 0 to BELOW.
+// Macros: BELOW (a multiple of 32), START, SPECIAL, GROUP, SEEN, KEEP, LISTED (else 0).
 #include "model.h"
 
 #define BINS 96
 #define OWN (BELOW + GROUP)
 #define PLACES (OWN + SEEN)
 #define SPANS (BELOW / 32)
+#if LISTED
+#define ID(i) own[i]
+#else
+#define ID(i) (i)
+#endif
 
 struct Kept {
     uint n;
@@ -22,6 +28,9 @@ struct Kept {
 
 kernel void draft_screen(const device float *coarse [[buffer(0)]], const device uint *far [[buffer(1)]],
                          device Kept &out [[buffer(2)]], const device float *most [[buffer(3)]],
+#if LISTED
+                         const device uint *own [[buffer(4)]],
+#endif
                          uint tid [[thread_index_in_threadgroup]], uint3 group_size [[threads_per_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint sgs [[simdgroups_per_threadgroup]]) {
@@ -70,7 +79,7 @@ kernel void draft_screen(const device float *coarse [[buffer(0)]], const device 
             uint held = 0;
             for (uint s = 0; s < SPANS && held < KEEP; s++) {
                 if (STEP(most[s]) >= 1) continue;
-                for (uint i = s * 32; i < s * 32 + 32; i++) TAKE(i, i, i)
+                for (uint i = s * 32; i < s * 32 + 32; i++) TAKE(i, ID(i), i)
                 held = atomic_load_explicit(&got, memory_order_relaxed);
             }
             for (uint i = BELOW + SPECIAL - START; i < PLACES; i++) if (i < OWN || far[i - OWN] != 0) TAKE_REST(i)
@@ -79,7 +88,7 @@ kernel void draft_screen(const device float *coarse [[buffer(0)]], const device 
         for (uint s = sg; s < SPANS; s += sgs) {
             if (STEP(most[s]) >= least) continue;
             const uint i = s * 32 + lane;
-            TAKE(i, i, i)
+            TAKE(i, ID(i), i)
         }
         REST(i) TAKE_REST(i)
     }
