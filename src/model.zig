@@ -249,12 +249,20 @@ pub const Trial = struct {
     sets: [][chains.len]u64,
     apart: [][chains.len]f64,
     turn: usize = 0,
-    /// The running reply's sampler: rows are compared as its bans leave them.
+    /// The running reply's sampler: rows are compared as its bans and its presence and frequency penalties leave them.
     like: ?*const sample.Sampler = null,
 
-    /// `row` as the reply's sampler reads it.
-    fn adjusted(t: *const Trial, row: []f32) void {
+    /// `row`, the one behind the tokens `before` and then `ids`, as the reply's sampler reads it.
+    fn adjusted(t: *const Trial, row: []f32, before: []const u32, ids: []const u32) void {
         const s = t.like orelse return;
+        const p = s.penalty;
+        const own = sample.textTail(ids, p.last_n);
+        const older = sample.textTail(before, p.last_n - own.n);
+        const parts = [_][]const u32{ before[older.at..], ids[own.at..] };
+        for (parts, 0..) |part, k| for (part, 0..) |id, i| if (!isImage(id)) {
+            const again = std.mem.findScalar(u32, part[0..i], id) != null or (k == 1 and std.mem.findScalar(u32, parts[0], id) != null);
+            row[id] -= p.frequency + if (again) 0 else p.presence;
+        };
         for (s.bias) |b| row[b.id] += b.by;
     }
 
@@ -4080,7 +4088,7 @@ pub const Model = struct {
             md.wide_ctl.as(u32)[1] = @intCast(out);
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
-        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("OPENMX_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids.len);
+        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("OPENMX_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids);
         // A dumped chunk is read out too: its last row's candidates go with it, so a reader can check the streams.
         const dumped = bench and md.stream_dump >= 0 and which.chunked() and out == 0;
         try md.run(which, st, pos, ids.len, logits or dumped, out);
@@ -4120,7 +4128,8 @@ pub const Model = struct {
 
     /// OPENMX_AB: a forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
-    fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, n: usize) !void {
+    fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, ids: []const u32) !void {
+        const n = ids.len;
         const t = &md.trial.?;
         if (t.from == null) t.from = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
         const cur = st.recurrent(md, st.cur);
@@ -4191,8 +4200,8 @@ pub const Model = struct {
             const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
             // A prompt's logits are whole under every variant, and the reply's sampler may not be there yet.
             if (!md.whole_head) {
-                if (v == 0) t.adjusted(a);
-                t.adjusted(b);
+                if (v == 0) t.adjusted(a, st.ids.items[0..pos], ids[0 .. r + 1]);
+                t.adjusted(b, st.ids.items[0..pos], ids[0 .. r + 1]);
             }
             t.compared[v] += 1;
             if (std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b))) continue;

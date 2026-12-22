@@ -704,13 +704,12 @@ pub const Run = struct {
     forced: ?[]const u32 = null,
 
     /// Whether the reply reads logits beyond the best ones: to report log-probabilities, because its sampler has no top-k,
-    /// or to adjust them. Bans alone are no such adjustment: the two-stage head leaves them out before it lists the best
-    /// (`model.Model.ban`).
+    /// or to adjust them. Bans are no such adjustment: the two-stage head leaves them out before it lists the best
+    /// (`model.Model.ban`). Nor is a slight penalty (`sample.Penalty.slight`).
     fn readsAll(r: *const Run) bool {
-        const p = r.penalty;
         if (r.logprobs or r.dry.multiplier > 0 or r.bias.len > model.max_banned) return true;
         for (r.bias) |b| if (!std.math.isNegativeInf(b.by)) return true;
-        if (p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0)) return true;
+        if (r.penalty.active() and !r.penalty.slight()) return true;
         if (r.sampler.temperature <= 0) return false;
         // A top-k that no stage applies cuts nothing. One behind a top-p still leaves its tokens at most.
         return std.mem.findScalar(sample.Stage, r.sampler.order, .top_k) == null or r.sampler.top_k == 0 or r.sampler.top_k > sample.max_cands;
@@ -898,15 +897,33 @@ test "a reply reads every logit for a bias that is no ban, penalties, log-probab
     r.bias = &.{};
     r.penalty = .{};
     r.dry = .{};
-    r.sampler.temperature = 1;
-    r.sampler.top_k = 20;
-    r.sampler.order = &sample.default_order;
+    r.sampler = .{ .temperature = 1, .top_k = 20, .top_p = 0.95, .rng = .init(0), .order = &sample.default_order };
     try std.testing.expect(!r.readsAll());
     // Penalties over no tokens do nothing.
     r.penalty.repeat = 1.1;
     try std.testing.expect(!r.readsAll());
     r.penalty.last_n = 64;
     try std.testing.expect(r.readsAll());
+    // A slight penalty leaves the best ones among the listed; one that lifts a score, takes a share of it, takes more
+    // than 2 or looks back over more ids may not.
+    r.penalty = .{ .last_n = 20, .presence = 1.5 };
+    try std.testing.expect(!r.readsAll());
+    r.penalty = .{ .last_n = 1024, .presence = 1, .frequency = 1.0 / 1024.0 };
+    try std.testing.expect(!r.readsAll());
+    for ([_]Penalty{
+        .{ .last_n = 20, .presence = 2.5 },
+        .{ .last_n = 20, .presence = 1.5, .frequency = 0.1 },
+        .{ .last_n = 20, .presence = -0.5 },
+        .{ .last_n = 20, .frequency = -0.01 },
+        .{ .last_n = 20, .repeat = 0.9 },
+        .{ .last_n = 20, .repeat = 1.1, .presence = 1 },
+        .{ .last_n = 1025, .presence = 1 },
+    }) |p| {
+        r.penalty = p;
+        try std.testing.expect(r.readsAll());
+        r.sampler.penalty = p;
+        try std.testing.expect(r.sampler.forGpu() == null);
+    }
     r.penalty = .{};
     // Bans are left out before the list is made; another bias may bring up an id that is not listed.
     r.bias = &.{ .{ .id = 3, .by = -std.math.inf(f32) }, .{ .id = 9, .by = -std.math.inf(f32) } };
