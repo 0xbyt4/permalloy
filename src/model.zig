@@ -43,7 +43,7 @@ pub fn fast() bool {
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
+/// OPENMX_MX=auto OPENMX_ROWS=8 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
 /// OPENMX_HEAD_SCREEN=32.
 pub const speed_profile = struct {
     /// Only where a head does not run in two stages (`Model.repackSpec`).
@@ -54,7 +54,9 @@ pub const speed_profile = struct {
     /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
     /// and for a system whose Metal does not read them.
     pub const mx = "auto";
-    pub const rows: u8 = 6;
+    /// On an M5 Pro the seventh and eighth row, by a replay of logged runs of drafts under this stop rule: about 4% more
+    /// tokens a second in tool conversations, 2% in code; prose seldom gets that far.
+    pub const rows: u8 = 8;
     pub const chain: f32 = 0.65;
     /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
     /// chance for it, is under this (`Pick.least`).
@@ -489,7 +491,7 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table:
 /// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
-pub const slots = 6;
+pub const slots = 8;
 /// The most rows a wide copy round reads out, its token and its drafts (`Model.wide`): what `state.Slot` holds room for.
 pub const max_wide = 128;
 /// The rows of a decode forward under `Policy.fixed`: the token and one draft. At 7K, 23K and 52K tokens this was at
@@ -2412,6 +2414,7 @@ pub const Model = struct {
                 .own_rows = o.own_rows,
                 .pair = o.pair != null,
                 .list = o.list,
+                .share = o.picks and (o.act == .none or o.act == .weigh) and b.md.ker.sharesBank(wt.ty, o.pair != null, b.m, b.picks),
             };
             const x_bind = fx(1, x);
             const launch = try b.md.ker.matvec(mat);
