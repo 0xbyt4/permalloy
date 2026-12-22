@@ -43,9 +43,10 @@ pub fn fast() bool {
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
+/// OPENMX_MX=auto OPENMX_ROWS=8 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
 /// OPENMX_HEAD_SCREEN=32.
 pub const speed_profile = struct {
+    /// Only where a head does not run in two stages (`Model.repackSpec`).
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
@@ -53,7 +54,9 @@ pub const speed_profile = struct {
     /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
     /// and for a system whose Metal does not read them.
     pub const mx = "auto";
-    pub const rows: u8 = 6;
+    /// On an M5 Pro the seventh and eighth row, by a replay of logged runs of drafts under this stop rule: about 4% more
+    /// tokens a second in tool conversations, 2% in code; prose seldom gets that far.
+    pub const rows: u8 = 8;
     pub const chain: f32 = 0.65;
     /// A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best
     /// chance for it, is under this (`Pick.least`).
@@ -492,7 +495,7 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table:
 /// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
-pub const slots = 6;
+pub const slots = 8;
 /// The most rows a wide copy round reads out, its token and its drafts (`Model.wide`): what `state.Slot` holds room for.
 pub const max_wide = 128;
 /// The rows of a decode forward under `Policy.fixed`: the token and one draft. At 7K, 23K and 52K tokens this was at
@@ -1921,7 +1924,10 @@ pub const Model = struct {
         loadPhase("open the file, the GPU and the settings", &phase);
         try md.wrapShards();
         loadPhase("map and touch the weights", &phase);
-        try md.repackWeights(tuning.repack orelse "");
+        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        try md.makeHeadScreen(tuning.head_keep);
+        loadPhase("the output head at 2 bits", &phase);
+        try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         const patch: ?HeadPatch = if (knob("OPENMX_HEAD_PATCH")) |v| try md.patchHead(std.fmt.parseInt(c_int, std.mem.span(v), 10) catch return error.BadHeadPatch) else null;
         if (md.layer_dump >= 0) md.layer_rows = try md.dev.buffer(md.hp.layers * dump_rows * md.hp.layerDump() * 4);
@@ -1930,9 +1936,6 @@ pub const Model = struct {
         if (patch) |p| try md.patchParams(p);
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
-        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
-        try md.makeHeadScreen(tuning.head_keep);
-        loadPhase("the output head at 2 bits", &phase);
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
@@ -1994,6 +1997,12 @@ pub const Model = struct {
     /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
     /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
+    /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
+    /// They read few of its rows, and the rare pass over all of them runs off the file's. A list that was `set` holds.
+    fn repackSpec(list: []const u8, set: bool, staged: bool) []const u8 {
+        return if (staged and !set) "" else list;
+    }
+
     fn repackWeights(md: *Model, spec: []const u8) !void {
         const Class = struct { name: []const u8, leaves: []const []const u8 };
         const classes = [_]Class{
@@ -2269,7 +2278,7 @@ pub const Model = struct {
         .{ .part = "attn_qkv_gate", .rows = 2 }, .{ .part = "shexp", .rows = 2 },
         .{ .part = "ssm_out", .rows = 2 },       .{ .part = "attn_q.", .rows = 2 },
         .{ .part = "attn_output", .rows = 2 },   .{ .part = "output.weight", .rows = 2 },
-        .{ .part = "hc_", .rows = 3 },           .{ .part = "eh_proj", .rows = 1 },
+        .{ .part = "hc_", .rows = 2 },           .{ .part = "eh_proj", .rows = 1 },
     };
 
     /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "all": every weight; else parts of
@@ -2802,7 +2811,11 @@ pub const Model = struct {
                 try b.param(4, "ssm_norm.weight"), sl(5, .gdn, state), fx(6, s.gdn_out), fx(7, b.ctl),
                 sl(8, .log, index * hp.gdnLogBytes()),
             };
-            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
+            // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
+            // one. The sums go in another order, so not in the exact profile.
+            const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
+            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else
+                try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
@@ -4700,6 +4713,12 @@ test "the profile is exact until main sets it, in both builds; the product build
     try std.testing.expectEqual(Profile.fast, default_profile);
 }
 
+test "the profile's repacked output head is not made where the heads run in two stages, a list that is set is" {
+    try std.testing.expectEqualStrings("", Model.repackSpec(speed_profile.repack, false, true));
+    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec(speed_profile.repack, false, false));
+    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec("out=q4_1", true, true));
+}
+
 test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -4894,16 +4913,16 @@ test "steps that write other parts of one buffer run side by side, and what read
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 2));
-    try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 2));
+    try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 1));
     try std.testing.expect(Model.mxTakes("auto", "nextn.eh_proj.weight", 1));
-    try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 3));
+    try std.testing.expect(Model.mxTakes("auto", "hc_ffn_up.weight", 2));
     try std.testing.expect(!Model.mxTakes("auto", "ffn_gate_exps.weight", 8));
     try std.testing.expect(Model.mxTakes("all", "ple_key.weight", 1));
     try std.testing.expect(Model.mxTakes("hc_,shexp", "ffn_up_shexp.weight", 1));
     try std.testing.expect(!Model.mxTakes("hc_,shexp", "ssm_out.weight", 1));
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_ffn_up.weight", 1));
     try std.testing.expect(!Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 1));
-    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 3));
+    try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {

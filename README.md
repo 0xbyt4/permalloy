@@ -103,8 +103,8 @@ this:
    top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
    other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
    agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
-   the best 32 scored again. It uses the repacked head for the ids of the conversation that
-   are not in its shortlist, and on other systems. This does not change the output distribution.
+   the best 32 scored again. It uses the file's head for the ids of the conversation that
+   are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
 2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
@@ -135,7 +135,7 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load |
-| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 6 rows; 1: no drafts. The `fast` profile sets its own rows (5), so there only 1 has an effect |
+| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 8 rows; 1: no drafts. The `fast` profile sets its own rows (8), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 
 If you give no model path, or give a pack name in its place, the engine looks for the model in known
@@ -184,7 +184,7 @@ measure them again on the release build and give these conditions with each numb
   depends on the prompt length: a short prompt pays a fixed cost for each forward, a long one does not.
 - Memory footprint: the context size (`--ctx`), the number of slots (`--slots`), the profile, the quant of
   the weights, whether the vision tower is loaded, and the counter that was read (footprint or resident
-  size). The `fast` profile keeps a repacked output head and packed copies of the large weights, and the context and slots set the size of the
+  size). The `fast` profile keeps a 2-bit copy of the output head (or a repacked one) and packed copies of the large weights, and the context and slots set the size of the
   caches.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation

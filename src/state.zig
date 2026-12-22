@@ -32,7 +32,7 @@ const copy_buckets = 4;
 const resume_span = 8;
 /// A decode forward's time by its rows (1 to `model.slots`), against one row's, as measured on an M5 Pro at 7K tokens:
 /// 11.3, 15.4, 19.3 and 23.8 ms, then 0.38 more a row. Only for row counts not timed yet: the slot times what it runs.
-const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87 };
+const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87, 3.25, 3.63 };
 /// Until it is timed: one row's forward, and a pass of the MTP head against it.
 const forward_prior_ms = 11.3;
 /// A head draft's rate of coming at each place of a run, until measured (`Slot.comes`).
@@ -249,6 +249,7 @@ pub const Slot = struct {
             for (self.chance[0..self.drafted], self.top_chance[0..self.drafted]) |c, t| w.print(" {d:.3} {d:.3}", .{ c, t }) catch break;
             std.debug.print("draftrun {d}{s}\n", .{ self.row, w.buffered() });
         }
+        if (md.draft_log and self.copying and !self.chunked and self.drafted > 0) std.debug.print("copyrun {d} {d}\n", .{ self.row, self.drafted });
         // The tokens a wide round left behind the state it saved: none, and its state is the slot's again; else they
         // run again ahead of this one.
         var again: usize = 0;
@@ -1194,7 +1195,7 @@ test "drafts never change the tokens that come" {
 test "the draft count makes the most tokens a millisecond, and none when drafts rarely come" {
     var slot: Slot = .{ .st = undefined };
     // The times measured at 7K: 11.3, 15.4, 19.3 and 23.8 ms for 1 to 4 rows; a draft 1.25 ms.
-    slot.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 0, 0 };
+    slot.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 0, 0, 0, 0 };
     // 0.7 a draft: 2 rows make 1.7 tokens in 16.65 ms (0.102 a ms), 3 rows 2.19 in 21.8 (0.100).
     try std.testing.expectEqual(@as(usize, 2), slot.fastest(&@as([model.slots - 1]f32, @splat(0.7)), 1.25, 4).n);
     // 0.78: 3 rows make 2.39 tokens in 21.8 ms (0.110 a ms), more than 2 rows (0.107) or 4 (0.104).
@@ -1788,7 +1789,7 @@ test "the product and the bench build decode the same tokens in the same forward
         digest.update(std.mem.sliceAsBytes(&tokens));
         digest.update(std.mem.sliceAsBytes(&counts));
     };
-    try std.testing.expectEqual(@as(u64, 11745675889930187090), digest.final());
+    try std.testing.expectEqual(@as(u64, 3443076790325981860), digest.final());
 }
 
 test "a token's place among the head's candidates" {
@@ -2117,7 +2118,7 @@ test "a reply that ends inside a wide round leaves the slot on the state of what
 test "a wide round is weighed by the copy's chance and the forwards' times" {
     var sl = WT.slot();
     var fm = WT.fake(128, 6);
-    sl.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 24.5, 0 };
+    sl.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 24.5, 0, 0, 0 };
     sl.bucket = 3;
     // A long quote's copy, nearly every draft coming: wide, and wider than a chunk forward's least.
     sl.wide_comes[3] = 0.995;
@@ -2368,9 +2369,9 @@ test "a copied draft stops at a picture: its ids are no token a reply can have" 
     const m = Slot.copied(&one_before, 12, &out, copy_window);
     try std.testing.expectEqual(@as(usize, 1), m.n);
     try std.testing.expectEqual(@as(u32, 13), out[0]);
-    // Text all the way: as many as fit, as before.
+    // Text all the way: the seven tokens behind the match, or as many as fit.
     const text = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 20, 10, 11 };
-    try std.testing.expectEqual(@min(out.len, 5), Slot.copied(&text, 12, &out, copy_window).n);
+    try std.testing.expectEqual(@min(out.len, 7), Slot.copied(&text, 12, &out, copy_window).n);
 }
 
 test "a copy goes on past a token the text changed, put in or left out (OPENMX_COPY_RESUME)" {

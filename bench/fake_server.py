@@ -86,6 +86,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _event(self, obj):
         data = obj if isinstance(obj, str) else json.dumps(obj)
+        if self.server.clock is not time:
+            # A comment to an event stream's reader: when this event was sent, by the test's clock.
+            self.wfile.write(f": at {self.server.clock.perf_counter()!r}\n".encode())
         self.wfile.write(f"data: {data}\n\n".encode())
         self.wfile.flush()
 
@@ -143,15 +146,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
-        started = time.perf_counter()
-        time.sleep((len(ids) - cached) / cfg["prompt_tok_s"])
-        read = time.perf_counter()
+        started = self.server.clock.perf_counter()
+        self.server.clock.sleep((len(ids) - cached) / cfg["prompt_tok_s"])
+        read = self.server.clock.perf_counter()
         for token in reply:
-            time.sleep(1 / cfg["generate_tok_s"])
+            self.server.clock.sleep(1 / cfg["generate_tok_s"])
             self._event({"tokens": [token], "content": "", "stop": False})
         with self.server.lock:
             self.server.ids_kept.append(ids + reply)
-        done = time.perf_counter()
+        done = self.server.clock.perf_counter()
         timings = {
             "cache_n": cached,
             "prompt_n": len(ids) - cached,
@@ -199,17 +202,17 @@ class Handler(BaseHTTPRequestHandler):
             self._event({**head, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
 
         chunk({"role": "assistant", "content": ""})
-        started = time.perf_counter()
-        time.sleep((prompt - cached) / cfg["prompt_tok_s"])
-        read = time.perf_counter()
+        started = self.server.clock.perf_counter()
+        self.server.clock.sleep((prompt - cached) / cfg["prompt_tok_s"])
+        read = self.server.clock.perf_counter()
         reply = {"role": "assistant", "reasoning_content": "", "content": ""}
         for i in range(thought):
-            time.sleep(1 / cfg["generate_tok_s"])
+            self.server.clock.sleep(1 / cfg["generate_tok_s"])
             reply["reasoning_content"] += f"r{i} "
             chunk({"reasoning_content": f"r{i} "})
         made_words = []
         for i in range(made):
-            time.sleep(1 / cfg["generate_tok_s"])
+            self.server.clock.sleep(1 / cfg["generate_tok_s"])
             made_words.append(f"w{i}")
             if not tools:
                 reply["content"] += f"w{i} "
@@ -227,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
         last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         if cfg.get("timings"):
-            done = time.perf_counter()
+            done = self.server.clock.perf_counter()
             last["timings"] = {
                 "cache_n": cached,
                 "prompt_n": prompt - cached,
@@ -261,8 +264,10 @@ def serve(
     reasoning_tokens=0,
     timings=False,
     no_tokenize=False,
+    clock=time,
 ):
-    """Start the server on a thread. Return it; `server.server_address[1]` is the port."""
+    """Start the server on a thread. Return it; `server.server_address[1]` is the port. `clock`: what stands for the
+    time module's perf_counter and sleep; with one of a test's own, each event is preceded by its time."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
     server.cfg = {
@@ -276,6 +281,7 @@ def serve(
         "timings": timings,
         "no_tokenize": no_tokenize,
     }
+    server.clock = clock
     server.lock = threading.Lock()
     server.kept = []
     server.ids_kept = []
