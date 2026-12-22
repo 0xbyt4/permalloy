@@ -74,7 +74,7 @@ The model needs three files:
 | File | What it is | Where the engine keeps it |
 |---|---|---|
 | `...-00001-of-00002.gguf` | the weights, a community quant of about 3 bits a weight | GPU memory |
-| `ngram/...-ngram-BF16.gguf` | the second part of the model: the n-gram table | on disk, mapped into memory; after the load, a background thread reads it once into the file cache (`--no-warm` skips this) |
+| `ngram/...-ngram-BF16.gguf` | the second part of the model: the n-gram table | on disk, mapped into memory; where the memory holds it beside the model, a background thread reads it once into the file cache after the load (`--no-warm` skips this) |
 | `mmproj-...-BF16.gguf` | the vision tower, for images | GPU memory |
 
 The n-gram table is required. Without it, the model does not load.
@@ -134,7 +134,7 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 | `--no-vision` | do not load the vision tower: text only |
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
-| `--no-warm` | do not read the n-gram table into the file cache after the load |
+| `--no-warm` | do not read the n-gram table into the file cache after the load, also where the memory holds it |
 | `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 8 rows; 1: no drafts. The `fast` profile sets its own rows (8), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 

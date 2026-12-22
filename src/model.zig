@@ -493,8 +493,8 @@ const min_ctx = 4096;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
-/// `warm_table`: sweep the n-gram table into the file cache after the load (`--no-warm` leaves it to be read as rows
-/// are needed: a table larger than the memory left would only be swept through it).
+/// `warm_table`: sweep the n-gram table into the file cache after the load, where it fits (`Model.tableFits`); else, and
+/// under `--no-warm`, it is read as rows are needed.
 pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table: bool = true };
 /// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
@@ -1784,9 +1784,6 @@ pub const Model = struct {
         md.read_rows = @max(md.slots, if (knob("OPENMX_READ_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (md.nax) @as(usize, short_read) else 0);
         md.table_seen = try gpa.alloc(u32, os.seenWords(table.data.len));
         @memset(md.table_seen, 0);
-        // Where the table has room beside the weights, `warmTable` brings the whole of it in, and its rows are copies
-        // from memory.
-        if (fit.warm_table and dev.recommendedMaxWorkingSetSize() >= table.data.len + md.file.maps[0].len) md.readers = 0;
         if (knob("OPENMX_NGRAM_READERS")) |v| md.readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch os.max_readers;
         if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
         if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
@@ -1856,8 +1853,23 @@ pub const Model = struct {
         md.fit = fit;
         try md.allocScratch();
         loadPhase("scratch", &phase);
-        if (fit.warm_table) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        const swept = table.data.len + embd.data.len;
+        const held = dev.currentAllocatedSize() + fitted.extra + fit.conversations * State.bytes(md);
+        const sweep = fit.warm_table and tableFits(dev.recommendedMaxWorkingSetSize(), held, swept);
+        std.debug.print("n-gram table: {s}\n", .{if (sweep) "read into the file cache in the background" else if (fit.warm_table) "read from disk as needed, the memory does not hold it beside the model" else "read from disk as needed (--no-warm)"});
+        if (sweep) {
+            // Its rows are copies from memory then.
+            if (knob("OPENMX_NGRAM_READERS") == null) md.readers = 0;
+            (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        }
         return md;
+    }
+
+    /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
+    /// `held` bytes of the weights, the buffers and the conversations. A sweep of a table that does not fit would push
+    /// other programs' pages out, and its own.
+    fn tableFits(working_set: u64, held: u64, table: u64) bool {
+        return held +| table <= working_set;
     }
 
     /// Every shard a kernel reads from as no-copy buffers over its mapping, its pages touched once here so the
@@ -4411,6 +4423,15 @@ pub const Model = struct {
         return best + @as(f32, @floatCast(@log(total)));
     }
 };
+
+test "the n-gram table is swept into the file cache only where it fits beside the model" {
+    const gb = 1 << 30;
+    // The BF16 table and what a load holds, on a 48 GB machine and on a 96 GB one.
+    try std.testing.expect(!Model.tableFits(38 * gb, 26 * gb, 41 * gb));
+    try std.testing.expect(Model.tableFits(76 * gb, 30 * gb, 41 * gb));
+    try std.testing.expect(!Model.tableFits(76 * gb, 36 * gb, 41 * gb));
+    try std.testing.expect(!Model.tableFits(76 * gb, std.math.maxInt(u64), 41 * gb));
+}
 
 test "a run profile is named exactly: exact or fast, nothing else" {
     try std.testing.expectEqual(Profile.exact, Profile.parse("exact").?);

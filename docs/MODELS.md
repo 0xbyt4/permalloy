@@ -153,9 +153,10 @@ holds a tensor type its kernels cannot decode.
 The engine splits the files between GPU memory and the file cache:
 
 - The GPU holds the weights file (all tensors of part 1) and, when it is used, the vision tower.
-- The n-gram table stays on disk, mapped into memory. The engine copies only the rows a step needs. After the
-  load a background thread reads the whole table once, so that later rows come from the file cache. To skip
-  this read, use `--no-warm`. The rows are then read from disk when they are needed.
+- The n-gram table stays on disk, mapped into memory. The engine copies only the rows a step needs. If the
+  table fits in the GPU working set beside the weights, the buffers and the conversations, a background thread
+  reads the whole table once after the load. Later rows then come from the file cache. If the table does not
+  fit, or with `--no-warm`, the rows are read from disk when they are needed. The log says which.
 - The engine aims to keep its GPU memory under 80% of the GPU working set that macOS reports. Without
   `--ctx`, it fits the context to the memory left after the weights, the vision tower and the conversations,
   up to 131,072 tokens and not under 4,096.
