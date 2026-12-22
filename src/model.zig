@@ -199,7 +199,8 @@ pub const Tuning = struct {
 /// it runs for real: "OPENMX_A=1 OPENMX_B=x;OPENMX_C=2" is two variants, of two settings and of one. A variant's
 /// settings are the knobs its programs are built and run under; those only read at load stay as loaded. The report has
 /// each variant's GPU time against the plain forward's by rows, over pairs of the same forward, and how many rows of
-/// logits differ from the plain ones in any bit.
+/// logits differ from the plain ones in any bit. OPENMX_AB_CHUNK=1: a prompt's chunk forwards too, compared by their
+/// last row's logits and reported by size, each power of two and the sizes from the one before it together.
 pub const Trial = struct {
     pub const Setting = struct { name: []const u8, value: [:0]const u8 };
     /// The settings of the variant being built or run, ahead of the environment's (`knob`).
@@ -298,19 +299,22 @@ pub const Trial = struct {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
             std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v] });
-            for (1..slots + 1) |rows| {
+            var rows: usize = 0;
+            while (rows < max_chunk_rows) {
+                rows = if (rows < slots) rows + 1 else rows * 2;
+                const above = if (rows <= slots) rows - 1 else rows / 2;
                 var base: std.ArrayList(f64) = .empty;
                 defer base.deinit(gpa);
                 var diff: std.ArrayList(f64) = .empty;
                 defer diff.deinit(gpa);
                 var wall: std.ArrayList(f64) = .empty;
                 defer wall.deinit(gpa);
-                for (t.samples.items) |s| if (s.rows == rows and s.variant == v) {
+                for (t.samples.items) |s| if (s.variant == v and s.rows > above and s.rows <= rows) {
                     try base.append(gpa, s.base);
                     try diff.append(gpa, s.ms - s.base);
                     try wall.append(gpa, s.wall - s.base_wall);
                 };
-                if (base.items.len < 5) continue;
+                if (base.items.len < @as(usize, if (rows > slots) 3 else 5)) continue;
                 const b = middle(base.items);
                 const d = middle(diff.items);
                 const w = middle(wall.items);
@@ -3615,7 +3619,7 @@ pub const Model = struct {
             md.wide_ctl.as(u32)[1] = @intCast(out);
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
-        if (md.trial != null and ids.len <= md.slots) try md.runTrial(which, st, pos, ids.len);
+        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("OPENMX_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids.len);
         try md.run(which, st, pos, ids.len, logits, out);
         if (md.head_trial) |*t| if (t.waits) {
             if (ids.len <= md.slots and logits) try t.settle(md.gpa, md.scratch.logits.as(f32)[0..hp.vocab]) else t.waits = false;
@@ -3626,7 +3630,7 @@ pub const Model = struct {
         if (which.chunked()) st.stands(0) else st.logged(ctl, @intCast(ids.len));
     }
 
-    /// OPENMX_AB: a decode forward plain and under each variant, in a random order, each from the same state. It
+    /// OPENMX_AB: a forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
     fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, n: usize) !void {
         const t = &md.trial.?;
@@ -3646,7 +3650,9 @@ pub const Model = struct {
             if (t.from_whole == null) t.from_whole = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
             try md.copyState(t.from_whole.?, st);
         }
-        const size = n * md.hp.vocab;
+        // A chunk's logits are its last row's.
+        const read = if (which.chunked()) 1 else n;
+        const size = read * md.hp.vocab;
         if (t.plain.len < size) t.plain = try md.gpa.realloc(t.plain, max_rows * md.hp.vocab);
         const most = max_rows * md.hp.vocab;
         if (t.got.len == 0) t.got = try md.gpa.alloc(f32, t.variants.len * most);
@@ -3694,7 +3700,7 @@ pub const Model = struct {
             s.base = gpu;
             s.base_wall = wall;
         }
-        for (0..t.variants.len) |v| for (0..n) |r| {
+        for (0..t.variants.len) |v| for (0..read) |r| {
             const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
             const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
             t.compared[v] += 1;

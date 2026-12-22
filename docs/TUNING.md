@@ -142,6 +142,7 @@ kernel adds its numbers, and nobody measured the effect for this page.
 | `OPENMX_HEAD_AB` | unset | As `OPENMX_AB`, for the first pass of each run of the MTP head's drafts. At exit of a request it prints, for each variant, the GPU time difference and the chance that the draft stands against the trunk's next row, at exact and at lenient (0.5) checking, with their standard errors. The chance is for top_p 0.95, top_k 20 and temperature 1. It does not price the later drafts of a run. | no output effect (slower) |
 | `OPENMX_PACK_OWN` | unset | `1` for all, or parts of weight names, separated by commas. These weights are the pack's own, not those of `OPENMX_REPACK`. For `OPENMX_AB`: what a repack gives. | as without the repack |
 | `OPENMX_DIAG_SKIP` | unset | Leaves out the trunk steps (under `OPENMX_HEAD_AB`: the MTP head's) whose names have one of these parts, separated by commas. `=name` is the whole name; `+` before the list keeps only those steps. For `OPENMX_AB`: what a step costs in the running forward. | breaks the output |
+| `OPENMX_AB_CHUNK` | unset | Any value: `OPENMX_AB` also runs a prompt's chunk forwards under every variant. It compares the logits of their last rows and reports them by size, in ranges that end at a power of two. | no output effect (slower) |
 | `OPENMX_DIAG_NOWAIT` | unset | Leaves out the barriers of the trunk (under `OPENMX_HEAD_AB`: of the MTP head). For `OPENMX_AB`: an upper bound of what they cost. | breaks the output |
 
 ### Sampling
