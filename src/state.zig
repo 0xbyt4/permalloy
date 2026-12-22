@@ -157,6 +157,10 @@ pub const Slot = struct {
         self.first_row = 0;
         self.chunked = false;
         self.resume_until = 0;
+        if (prompt.len - at <= md.read_rows) {
+            try self.prefillRows(md, prompt, interval);
+            return true;
+        }
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `tail`
         // before that unless it is a chunk forward, which keeps the state at its last block boundary up to there
         // (none: no mark, the forward's start being that close). A chunk forward to the end with no tail's mark in
@@ -178,6 +182,24 @@ pub const Slot = struct {
             try self.mark(md, end % interval == 0 and end != last and end != stop, end, null);
         }
         return true;
+    }
+
+    /// `prefill` of the prompt's last few tokens, by one decode forward. It keeps the state after each of its rows, so the
+    /// mark a token before the prompt's end is the state after the row before the last.
+    fn prefillRows(self: *Slot, md: anytype, prompt: []const u32, interval: usize) !void {
+        const at = self.st.ids.items.len;
+        const end = @min(at + md.slots, (at / interval + 1) * interval, prompt.len);
+        md.whole_head = true;
+        try md.forward(&self.st, prompt[at..end], 0, end == prompt.len);
+        // The logits after the last token are its row's.
+        self.first_row = end - at - 1;
+        const last = prompt.len - 1;
+        if (end == prompt.len and at < last) {
+            self.st.cur -= 1;
+            defer self.st.cur += 1;
+            try self.mark(md, false, last, null);
+        }
+        if (end == last or end % interval == 0) try self.mark(md, end != last, end, null);
     }
 
     /// Takes `token`, the next of the reply: row `row` of the model's logits is then the token's after it. With an
@@ -970,7 +992,7 @@ pub const Slot = struct {
     }
 
     /// Keeps `state`, the recurrent state after `pos` tokens (null: the slot's own).
-    pub fn mark(self: *Slot, md: *model.Model, periodic: bool, pos: usize, state: ?model.Recurrent) !void {
+    pub fn mark(self: *Slot, md: anytype, periodic: bool, pos: usize, state: ?model.Recurrent) !void {
         if (self.marks.items.len > 0 and self.marks.getLast().pos == pos) return;
         // The marks near the end of the prompt before have served: the older one's memory goes to this one.
         var near: usize = 0;
@@ -1310,8 +1332,23 @@ const RH = struct {
             pub fn dynamicCaching(_: Dev) bool {
                 return true;
             }
+            pub fn buffer(_: Dev, _: usize) !@FieldType(model.Recurrent, "gdn") {
+                return .{ .id = null };
+            }
         };
-        hp: struct { mtp: bool = true } = .{},
+        hp: struct {
+            mtp: bool = true,
+            pub fn gdnState(_: @This()) usize {
+                return 0;
+            }
+            pub fn histBytes(_: @This()) usize {
+                return 0;
+            }
+        } = .{},
+        whole_head: bool = false,
+        /// The states `copyState` took, in turn, and the forwards that were asked for their logits.
+        copies: std.ArrayList(u64) = .empty,
+        read_out: usize = 0,
         dev: Dev = .{},
         slots: usize = 4,
         ctx: usize = 1 << 20,
@@ -1378,7 +1415,7 @@ const RH = struct {
         /// The row family: every row's logits, the state after row m in slot m.
         pub fn forward(self: *Fake, st: *model.State, ids: []const u32, keep: usize, logits: bool) !void {
             _ = keep;
-            _ = logits;
+            self.read_out += @intFromBool(logits);
             if (ids.len > self.slots) return error.TooManyRows;
             if (st.ids.items.len + ids.len > self.ctx) return error.ContextFull;
             if (self.hashes[st.cur] != hashOf(st.ids.items)) return error.StateNotTheTokens;
@@ -1418,6 +1455,10 @@ const RH = struct {
             self.wide_rows += ids.len;
             now += wide_prior_ms + wide_row_ms * @as(f64, @floatFromInt(ids.len));
         }
+        pub fn copyState(self: *Fake, _: model.Recurrent, st: *const model.State) !void {
+            try self.copies.append(self.gpa, self.hashes[st.cur]);
+        }
+        pub fn copyRecurrent(_: *Fake, _: model.Recurrent, _: model.Recurrent) void {}
         pub fn saveWide(self: *Fake, to: *?model.Recurrent) !void {
             self.saved = self.kept orelse return error.NothingKept;
             to.* = .{ .gdn = undefined, .hist = undefined };
@@ -2383,6 +2424,42 @@ test "a side request under a conversation's opening runs in another slot with th
     const retry = talk[0..30].* ++ [_]u32{ 80, 81 };
     try std.testing.expectEqual(&s[0].?, try cache.acquire(&retry, null));
     try std.testing.expectEqualSlices(u32, talk[0..16], s[0].?.st.ids.items);
+}
+
+test "a prompt's last tokens read by decode forwards: the logits once, a mark a token before the end and at the interval, each the state of the tokens ahead of it" {
+    const interval = 32;
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(i * 7 % 61);
+    // Every start and length up to 24 tokens, with an interval's end before, at and behind the prompt's.
+    for (1..40) |at| for (1..25) |n| {
+        var fm = RH.Fake{ .slots = model.slots };
+        defer fm.copies.deinit(fm.gpa);
+        var slot = Slot{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        defer slot.marks.deinit(gpa);
+        defer slot.st.ids.deinit(fm.gpa);
+        const whole = prompt[0 .. at + n];
+        try slot.st.ids.appendSlice(fm.gpa, prompt[0..at]);
+        fm.hashes[0] = RH.hashOf(prompt[0..at]);
+        while (slot.st.ids.items.len < whole.len) try slot.prefillRows(&fm, whole, interval);
+        try std.testing.expectEqualSlices(u32, whole, slot.st.ids.items);
+        try std.testing.expectEqual(1, fm.read_out);
+        try std.testing.expectEqual(RH.hashOf(whole), fm.hashes[slot.st.cur]);
+        try std.testing.expectEqual(whole.len - 1, fm.row_at[slot.first_row + slot.row]);
+        try std.testing.expectEqual(slot.marks.items.len, fm.copies.items.len);
+        var before = at;
+        for (slot.marks.items, fm.copies.items) |m, state| {
+            try std.testing.expect(m.pos > before);
+            before = m.pos;
+            try std.testing.expectEqual(RH.hashOf(prompt[0..m.pos]), state);
+            try std.testing.expectEqual(m.pos != whole.len - 1, m.periodic);
+            try std.testing.expect(m.pos == whole.len - 1 or m.pos % interval == 0);
+        }
+        // A token before the end unless the slot was there already.
+        const near = for (slot.marks.items) |m| {
+            if (m.pos == whole.len - 1) break true;
+        } else false;
+        try std.testing.expectEqual(n > 1, near);
+    };
 }
 
 test "a copied draft stops at a picture: its ids are no token a reply can have" {

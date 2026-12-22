@@ -65,6 +65,14 @@ pub const Conv = struct { ch: usize, taps: usize, slots: usize, slot: usize };
 /// The chunk family's tile (kernels/gemm.metal): rows by outputs a threadgroup of the matrix units takes, and its
 /// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
 pub const GEMM_ROWS = 64;
+/// The rows a `gemm` tile takes of a weight of `k` values a row: twice as many where the weight's own rows are long. A
+/// tile reads its 64 weight rows whole, and those of 4096 values and more no longer stay in the caches between a large
+/// chunk's tiles: 4096 rows by 4096 x 2048 take 2.37 ms so and 2.87 by 64, by 8192 x 260 0.80 and 1.15 ms, on an M5 Pro.
+/// The sums are the same. OPENMX_GEMM_LONG=0 (bench): 64 for all.
+pub fn gemmRows(k: usize) usize {
+    if (k < 4096) return GEMM_ROWS;
+    return if (model.knob("OPENMX_GEMM_LONG")) |v| (if (v[0] == '0') GEMM_ROWS else 2 * GEMM_ROWS) else 2 * GEMM_ROWS;
+}
 /// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
 pub const MOE_TILE_ROWS = 64;
 /// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
@@ -453,16 +461,16 @@ pub const Kernels = struct {
 
     /// out[rows, n] = act(a[rows, k] b[n, k]^T) on the matrix units, a and b halfs, out floats or, `half_out`, halfs
     /// (kernels/gemm.metal), `per` rows a token. Buffers:
-    /// 0 a, 1 b, 2 out, 3 what the activation reads, 4 the control block. The grid's y counts GEMM_ROWS rows.
+    /// 0 a, 1 b, 2 out, 3 what the activation reads, 4 the control block. The grid's y counts `gemmRows(k)` rows.
     pub fn gemm(self: *Kernels, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
         // Half as wide a tile where that leaves fewer idle columns: the hyper-connections' 260 outputs.
         const cols: usize = if ((n - 1) % GEMM_COLS < GEMM_COLS / 2) GEMM_COLS / 2 else GEMM_COLS;
         const simdgroups = GEMM_SIMDGROUPS * cols / GEMM_COLS;
         const p = try self.get("gemm", &.{
-            .{ .name = "K", .value = @intCast(k) },               .{ .name = "N", .value = @intCast(n) },
-            .{ .name = "ACT", .value = @backingInt(act) },        .{ .name = "HC", .value = @intCast(hc) },
-            .{ .name = "LOW", .value = @intCast(low) },           .{ .name = "TM", .value = GEMM_ROWS },
-            .{ .name = "TN", .value = @intCast(cols) },           .{ .name = "SGS", .value = @intCast(simdgroups) },
+            .{ .name = "K", .value = @intCast(k) },         .{ .name = "N", .value = @intCast(n) },
+            .{ .name = "ACT", .value = @backingInt(act) }, .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "TM", .value = @intCast(gemmRows(k)) },
+            .{ .name = "TN", .value = @intCast(cols) },     .{ .name = "SGS", .value = @intCast(simdgroups) },
             .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
             self.run(),
         });
