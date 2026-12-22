@@ -239,7 +239,15 @@ pub const Trial = struct {
     gap: []f32,
     kl: []f64,
     flips: []u64,
+    /// The tokens of a chance over `counts` whose logits are over `near` apart, and the largest such chance. And the
+    /// widest gap of the best token's logit.
+    others: []u64,
+    chance: []f64,
+    best_gap: []f32,
     turn: usize = 0,
+
+    const counts = 1e-4;
+    const near = 1e-2;
 
     /// The variants of `text`; an empty part is a variant without settings, the plain forward against itself.
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) ![]const []const Setting {
@@ -267,6 +275,9 @@ pub const Trial = struct {
             .gap = try gpa.alloc(f32, variants.len),
             .kl = try gpa.alloc(f64, variants.len),
             .flips = try gpa.alloc(u64, variants.len),
+            .others = try gpa.alloc(u64, variants.len),
+            .chance = try gpa.alloc(f64, variants.len),
+            .best_gap = try gpa.alloc(f32, variants.len),
         };
         @memset(t.programs, @splat(null));
         @memset(t.compared, 0);
@@ -274,11 +285,15 @@ pub const Trial = struct {
         @memset(t.gap, 0);
         @memset(t.kl, 0);
         @memset(t.flips, 0);
+        @memset(t.others, 0);
+        @memset(t.chance, 0);
+        @memset(t.best_gap, 0);
         return t;
     }
 
     /// The KL of softmax(b) from softmax(a), in nats, and whether their best tokens are the same.
-    fn divergence(a: []const f32, b: []const f32) struct { kl: f64, same_best: bool } {
+    /// `top`: the logit of a's that has a chance of 1.
+    fn divergence(a: []const f32, b: []const f32) struct { kl: f64, same_best: bool, top: f64 } {
         const ia = std.mem.findMax(f32, a);
         const ib = std.mem.findMax(f32, b);
         var za: f64 = 0;
@@ -290,7 +305,7 @@ pub const Trial = struct {
         const shift = (@as(f64, b[ib]) + @log(zb)) - (@as(f64, a[ia]) + @log(za));
         var kl: f64 = 0;
         for (a, b) |x, y| kl += @exp(@as(f64, x) - a[ia]) / za * (@as(f64, x) - y + shift);
-        return .{ .kl = kl, .same_best = ia == ib };
+        return .{ .kl = kl, .same_best = ia == ib, .top = @as(f64, a[ia]) + @log(za) };
     }
 
     /// The mean of the middle 80% of `x` (sorted in place) and its standard error.
@@ -312,7 +327,7 @@ pub const Trial = struct {
         for (t.variants, 0..) |set, v| {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
-            std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v] });
+            std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}, gap of the best {d:.5}, tokens of a chance over 1e-4 more than 0.01 apart {d}, of {e:.1} at most\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v], t.best_gap[v], t.others[v], t.chance[v] });
             var rows: usize = 0;
             while (rows < max_chunk_rows) {
                 rows = if (rows < slots) rows + 1 else rows * 2;
@@ -1351,7 +1366,24 @@ const Weight = struct {
     rows: usize,
 };
 
-pub const Cand = struct { id: u32, logit: f32 };
+pub const Cand = struct {
+    id: u32,
+    logit: f32,
+
+    /// Puts `c` where it belongs among the `n` best so far, best first, the lower id on a tie, if it is one of them.
+    fn keep(best: []Cand, n: *usize, c: Cand) void {
+        const before = struct {
+            fn f(a: Cand, b: Cand) bool {
+                return a.logit > b.logit or (a.logit == b.logit and a.id < b.id);
+            }
+        }.f;
+        if (n.* == best.len and !before(c, best[n.* - 1])) return;
+        if (n.* < best.len) n.* += 1;
+        var at = n.* - 1;
+        while (at > 0 and before(c, best[at - 1])) : (at -= 1) best[at] = best[at - 1];
+        best[at] = c;
+    }
+};
 
 const Timing = struct { seconds: f64 = 0, calls: usize = 0 };
 
@@ -3431,7 +3463,7 @@ pub const Model = struct {
 
     /// Whether `draftChain` can make the drafts behind the state in `st`.
     pub fn canChain(md: *const Model, st: *State) bool {
-        if (md.links == null or st.far_embd == null or md.short_check or md.profile != null) return false;
+        if (md.links == null or st.far_embd == null or (md.short_check and md.head_keep == 0) or md.profile != null) return false;
         st.seen(md);
         return md.shortFits(st);
     }
@@ -3587,7 +3619,37 @@ pub const Model = struct {
             clock.short_drafts += made;
         }
         if (md.head_trial != null) try md.runHeadTrial(st, token);
+        if (bench and md.short_check) try md.chainCheck(st, token, l.picks.as(Pick)[0], &drawn[1]);
         return made;
+    }
+
+    /// OPENMX_SHORTCHECK (bench) where the drafts are drawn on the GPU: what the first pass of a run left (`d`, by `o`)
+    /// against the full head's pass on the same state. Prints `chaincheck <candidates> <1 if they are the full head's best
+    /// of the shortlist's ids, best first, the lower id on a tie> <the widest gap of a chance's logarithm> <the largest
+    /// chance of one that is missing>`.
+    fn chainCheck(md: *Model, st: *State, token: u32, o: Pick, d: *const Drawn) !void {
+        const below = md.draft_below;
+        md.draft_below = 0;
+        defer md.draft_below = below;
+        if (try md.runDraft(st, token, 0)) return error.ShortlistStillOn;
+        const full = md.scratch.logits.as(f32)[0..md.hp.vocab];
+        const far = st.far.as(u32)[0..@min(st.far_n, md.draft_seen)];
+        var best: [sample_cands]Cand = undefined;
+        var n: usize = 0;
+        for (full, 0..) |v, i| {
+            const id: u32 = @intCast(i);
+            if (id < below or id >= special_from or std.mem.indexOfScalar(u32, far, id) != null) Cand.keep(&best, &n, .{ .id = id, .logit = v });
+        }
+        var same = true;
+        var worst: f64 = 0;
+        var missing: f64 = 0;
+        for (d.ids[0..d.n], d.p[0..d.n], best[0..d.n]) |id, p, want| {
+            same = same and id == want.id;
+            if (std.mem.indexOfScalar(u32, d.ids[0..d.n], want.id) == null) missing = @max(missing, d.p[0] * @exp((want.logit - full[d.ids[0]]) / o.temperature));
+            const gap = @log(@as(f64, p) / d.p[0]) - (@as(f64, full[id]) - full[d.ids[0]]) / o.temperature;
+            worst = @max(worst, @abs(gap));
+        }
+        std.debug.print("chaincheck {d} {d} {e:.2} {e:.2}\n", .{ d.n, @intFromBool(same), worst, missing });
     }
 
     /// OPENMX_HEAD_AB: the head's first pass behind `token`, plain and under each variant.
@@ -4002,6 +4064,14 @@ pub const Model = struct {
             const far = Trial.divergence(a, b);
             t.kl[v] += far.kl;
             t.flips[v] += @intFromBool(!far.same_best);
+            const first = std.mem.findMax(f32, a);
+            t.best_gap[v] = @max(t.best_gap[v], @abs(a[first] - b[first]));
+            for (a, b) |x, y| if (@abs(x - y) > Trial.near) {
+                const chance = @exp(@max(x - far.top, y - far.top));
+                if (chance <= Trial.counts) continue;
+                t.others[v] += 1;
+                t.chance[v] = @max(t.chance[v], chance);
+            };
         };
         t.turn += 1;
     }
@@ -4966,6 +5036,16 @@ test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
     try std.testing.expect(Model.ownWeight("1", "output.weight"));
     try std.testing.expect(Model.ownWeight("hc_,shexp", "hc_ffn_up.weight"));
     try std.testing.expect(!Model.ownWeight("hc_,shexp", "output.weight"));
+}
+
+test "the best of a row's tokens: best first, the lower id on a tie, fewer than asked for where the row is short" {
+    var best: [3]Cand = undefined;
+    var n: usize = 0;
+    for ([_]f32{ 1, 5, 5, 2, 7, 5 }, 0..) |v, id| Cand.keep(&best, &n, .{ .id = @intCast(id), .logit = v });
+    try std.testing.expectEqualSlices(Cand, &.{ .{ .id = 4, .logit = 7 }, .{ .id = 1, .logit = 5 }, .{ .id = 2, .logit = 5 } }, &best);
+    n = 0;
+    Cand.keep(&best, &n, .{ .id = 9, .logit = -1 });
+    try std.testing.expectEqual(@as(usize, 1), n);
 }
 
 test "OPENMX_AB's divergence: none for a shifted row, the closed form for two tokens" {
