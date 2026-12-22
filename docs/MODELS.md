@@ -51,6 +51,9 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 3. The vision tower. The engine uses the `mmproj*.gguf` file in the directory of the weights, or else one
    directory up. If one directory holds more than one `mmproj*.gguf` file, the engine lists them and stops.
    To name the tower yourself, use `--mmproj <path>`.
+4. The trained draft head, which is optional. In the `fast` profile, the engine uses the file with the pack's name and
+   `.head` beside part 1: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.head`, 33 MB. It gives 2 to 4% more tokens a second. Without
+   the file, the pack's own draft head runs. [DRAFT_HEAD.md](DRAFT_HEAD.md) tells how to make it.
 
 Start the engine with the path of part 1:
 
