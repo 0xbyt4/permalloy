@@ -2192,7 +2192,7 @@ pub const Model = struct {
         if (std.mem.eql(u8, file, "0")) return null;
         const patch = openHead(md.gpa, file, &md.file.tensors, mtp) catch |e| {
             std.debug.print("draft head: the pack's own ({s})\n", .{switch (e) {
-                error.FileNotFound => "no trained head beside the pack",
+                error.FileNotFound => "no trained head that can be opened beside the pack",
                 error.OtherPack => "the trained head beside it was made for another pack",
                 error.OutOfMemory => return e,
                 else => "the trained head beside it cannot be read",
