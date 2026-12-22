@@ -129,6 +129,7 @@ pub const Tuning = struct {
     wide: usize = 0,
     repack: ?[]const u8 = null,
     screen: usize = 0,
+    head_keep: usize = 0,
     copy_max: usize = 0,
 
     pub fn resolve() Tuning {
@@ -175,6 +176,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
         if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("OPENMX_HEAD_SCREEN")) |v| t.head_keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
@@ -1121,6 +1123,8 @@ const Step = struct {
     past: usize = 0,
     /// It reads the n-gram rows the host stages (`Model.startNgrams`).
     staged: bool = false,
+    /// It writes other bytes than the steps it stands with do, where they write the same buffer.
+    apart: bool = false,
 
     /// Whether its kernel may write the buffer of `bind`: its pipeline's reflection has the buffer not `const`.
     fn writes(step: *const Step, bind: Bind) bool {
@@ -1162,7 +1166,10 @@ fn markWaits(steps: []Step) void {
     for (steps) |*step| {
         step.wait = n + step.binds.len > seen.len;
         for (step.binds) |bind| {
-            for (seen[0..n]) |s| step.wait = step.wait or (s.buf == bindKey(bind) and (s.wrote or step.writes(bind)));
+            for (seen[0..n]) |s| {
+                const writes = step.writes(bind);
+                step.wait = step.wait or (s.buf == bindKey(bind) and (s.wrote or writes) and !(step.apart and s.wrote and writes));
+            }
         }
         if (step.wait) n = 0;
         for (step.binds) |bind| {
@@ -1363,6 +1370,22 @@ const Binder = struct {
 
 /// Rows `from` to `n` of a forward, whose n-gram rows another thread copies (`Model.startNgrams`).
 const StageJob = struct { md: *Model, from: usize, n: usize };
+/// The first group of 32 rows of a copy at 2 bits that holds specials.
+const special_group = special_from / 32 * 32;
+
+/// The readout of the head's shortlist in two stages (OPENMX_HEAD_SCREEN): its ids scored off `Screen.coarse`, then the
+/// `Model.head_keep` best or fewer off the file's own rows. A draft is drawn from those alone.
+const HeadScreen = struct {
+    const most_kept = 256;
+    /// The activations as the coarse stage reads them; the shortlist's coarse scores, as kernels/draft_screen.metal takes
+    /// them, and the largest of every 32; what it keeps (its `Kept`); the exact scores of those.
+    x: Buf,
+    scores: Buf,
+    most: Buf,
+    kept: Buf,
+    fine: Buf,
+};
+
 /// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
 const Links = struct {
     /// The passes' control blocks.
@@ -1608,6 +1631,9 @@ pub const Model = struct {
     twin: bool = false,
     /// OPENMX_AB (`Trial`), and the last forward's GPU time and its time from the first encode to the wake, in ms.
     trial: ?Trial = null,
+    /// OPENMX_HEAD_SCREEN=<n>: at most `head_keep` places of the shortlist have an exact score; 0: all of them.
+    head_screen: ?HeadScreen = null,
+    head_keep: usize = 0,
     /// OPENMX_HEAD_AB (`HeadTrial`).
     head_trial: ?HeadTrial = null,
     last_gpu: f64 = 0,
@@ -1775,11 +1801,13 @@ pub const Model = struct {
         try md.loadParams();
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
+        if (tuning.screen != 0 and md.draft_below != 0 and md.draft_below % 32 == 0 and md.ker.coarsens(hp.dim)) md.head_keep = @min(tuning.head_keep, HeadScreen.most_kept);
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
         loadPhase("pack for the matrix units", &phase);
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        try md.makeHeadScreen();
         loadPhase("the screened output head", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
@@ -2734,6 +2762,7 @@ pub const Model = struct {
             const s = &md.scratch;
             try b.hcRead(norm, down, up, add_y);
             const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            if (b.short != 0 and md.head_keep != 0) return b.screenShort(out);
             if (b.short != 0) {
                 // The shortlist: the first `short` rows, then the specials' rows behind them in the logits.
                 var first = out;
@@ -2743,11 +2772,13 @@ pub const Model = struct {
                 tail.off += special_from * kernels.rowBytes(out.ty, out.k);
                 tail.rows = out.rows - special_from;
                 try b.linear(tail, s.x, s.logits, .{ .out_off = b.short * 4 });
+                b.last().apart = true;
                 if (md.draft_seen != 0) {
                     // Then the conversation's own ids beyond the shortlist, by its list.
                     var seen = out;
                     seen.rows = md.draft_seen;
                     try b.linear(seen, s.x, s.logits, .{ .out_off = (b.short + tail.rows) * 4, .list = true });
+                    b.last().apart = true;
                 }
                 return;
             }
@@ -2824,6 +2855,41 @@ pub const Model = struct {
         /// are that forward's tokens and only the block's history takes them: the streams of the token before a
         /// forward's first are in the state, where the last token's then go. A draft is one row and runs the
         /// whole block to logits, off the streams at `before`.
+        /// `readout` over the shortlist in two stages (`HeadScreen`), `out` the output head.
+        fn screenShort(b: *Builder, out: Weight) !void {
+            const md = b.md;
+            const s = &md.scratch;
+            const hs = &md.head_screen.?;
+            const copy = md.screen.?.coarse;
+            const tail = out.rows - special_group;
+            try b.add("screen_x", try md.ker.coarseX(out.k, 1), &.{ fx(0, s.x), fx(1, hs.x) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, tail, 1, tail), &.{
+                .{ .index = 0, .src = .{ .fixed = copy }, .off = kernels.Kernels.coarseBytes(out.k, special_group) },
+                fx(1, hs.x),
+                .{ .index = 2, .src = .{ .fixed = hs.scores }, .off = b.short * 4 },
+                .{ .index = 3, .src = .{ .fixed = hs.most }, .off = b.short / 32 * 4 },
+            });
+            b.last().apart = true;
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short), &.{ fx(0, copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
+            b.last().apart = true;
+            if (md.draft_seen != 0) {
+                // The conversation's own ids stand apart in the weight: their scores are the exact ones.
+                var seen = out;
+                seen.rows = md.draft_seen;
+                try b.linear(seen, s.x, hs.scores, .{ .out_off = (b.short + tail) * 4, .list = true });
+                b.last().apart = true;
+            }
+            try b.kernel("draft_screen", &.{ mac("BELOW", b.short), mac("START", special_group), mac("SPECIAL", special_from), mac("GROUP", tail), mac("SEEN", md.draft_seen), mac("KEEP", md.head_keep) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{
+                fx(0, hs.scores), sl(1, .far, 0), fx(2, hs.kept), fx(3, hs.most),
+            });
+            const own = try md.fileWeight("output.weight");
+            try b.add("screen_fine", try md.ker.matvec(.{ .ty = own.ty, .k = own.k, .n = md.head_keep, .list = true }), &.{
+                .{ .index = 0, .src = .{ .fixed = own.buf }, .off = own.off },
+                fx(1, s.x),
+                fx(2, hs.fine),
+                .{ .index = 6, .src = .{ .fixed = hs.kept }, .off = 4 },
+            });
+        }
         fn head(b: *Builder, drafting: bool, before: Bind) !void {
             const md = b.md;
             const hp = md.hp;
@@ -3024,7 +3090,7 @@ pub const Model = struct {
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
         const specials = md.hp.vocab - special_from;
         var l: Links = undefined;
-        l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands) });
+        l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands), mac("KEEP", md.head_keep) });
         if (l.pick.maxThreads() < wide) return;
         for (&l.ctl) |*c| c.* = try md.dev.hostBuffer(@sizeOf(Ctl));
         l.picks = try md.dev.hostBuffer(l.ctl.len * @sizeOf(Pick));
@@ -3036,6 +3102,20 @@ pub const Model = struct {
         @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
         md.links = l;
         md.gpu_chain = true;
+    }
+
+    /// `head_screen`, off `screen`'s copy.
+    fn makeHeadScreen(md: *Model) !void {
+        if (md.head_keep == 0) return;
+        const d = md.dev;
+        const places = md.draft_below + md.hp.vocab - special_group + md.draft_seen;
+        md.head_screen = .{
+            .x = try d.buffer(kernels.Kernels.coarseXBytes(md.hp.dim)),
+            .scores = try d.buffer(places * 4),
+            .most = try d.buffer((places + 31) / 32 * 4),
+            .kept = try d.hostBuffer((1 + 2 * HeadScreen.most_kept) * 4),
+            .fine = try d.hostBuffer(HeadScreen.most_kept * 4),
+        };
     }
 
     /// Whether `draftChain` can make the drafts behind the state in `st`.
@@ -3130,7 +3210,8 @@ pub const Model = struct {
                 if (k == 0) cmds.dispatch(headGrid(step, blocks, sparse), step.launch.group) else cmds.dispatchFrom(l.grids, ((k - 1) * link_steps + i) * 12, step.launch.group);
             }
             cmds.setPipeline(l.pick);
-            cmds.setBuffer(md.scratch.logits, 0, 0);
+            cmds.setBuffer(if (md.head_keep != 0) md.head_screen.?.fine else md.scratch.logits, 0, 0);
+            if (md.head_keep != 0) cmds.setBuffer(md.head_screen.?.kept, 0, 10);
             cmds.setBuffer(st.far, 0, 1);
             cmds.setBuffer(l.picks, k * @sizeOf(Pick), 2);
             cmds.setBuffer(l.drawn, (k + 1) * @sizeOf(Drawn), 3);
@@ -3206,6 +3287,7 @@ pub const Model = struct {
         prng.random().shuffle(usize, order);
         t.turn += 1;
         const below = md.draft_below;
+        const keep = md.head_keep;
         const from = t.samples.items.len;
         errdefer t.samples.shrinkRetainingCapacity(from);
         var base: f64 = 0;
@@ -3216,9 +3298,13 @@ pub const Model = struct {
                 Trial.active = t.variants[v - 1];
                 std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
                 if (knob("OPENMX_DRAFT_SHORT")) |text| md.draft_below = @min(below, std.fmt.parseInt(usize, std.mem.span(text), 10) catch below);
+                if (keep != 0) if (knob("OPENMX_HEAD_SCREEN")) |text| {
+                    md.head_keep = @min(HeadScreen.most_kept, std.fmt.parseInt(usize, std.mem.span(text), 10) catch keep);
+                };
             }
             defer if (v != 0) {
                 md.draft_below = below;
+                md.head_keep = keep;
                 std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
                 Trial.active = null;
             };
@@ -3619,7 +3705,7 @@ pub const Model = struct {
             out[at] = .{ .id = id, .logit = v };
             if (n < out.len) n += 1;
         }
-        if (bench and md.short_check) try md.shortCheck(st, token, ahead, out[0..n]);
+        if (bench and md.short_check and md.head_keep == 0) try md.shortCheck(st, token, ahead, out[0..n]);
         return n;
     }
 
@@ -3667,7 +3753,8 @@ pub const Model = struct {
         if (try md.runDraft(st, token, ahead)) {
             // The shortlist's best, the lower id on a tie, as `top`: the ids rise up to the conversation's own.
             const row = md.shortRow(st);
-            const sorted = md.draft_below + md.hp.vocab - special_from;
+            // The places in the order of their ids: of those a screen kept, the first alone.
+            const sorted = if (md.head_keep != 0) 1 else md.draft_below + md.hp.vocab - special_from;
             var best: usize = 0;
             for (row[0..sorted], 0..) |v, i| if (v > row[best]) {
                 best = i;
@@ -3687,11 +3774,13 @@ pub const Model = struct {
     /// The shortlist's logits as a draft's pass left them: the ids below `draft_below`, the specials, then the
     /// conversation's own beyond (`State.far`).
     fn shortRow(md: *const Model, st: *const State) []const f32 {
+        if (md.head_keep != 0) return md.head_screen.?.fine.as(f32)[0..md.head_screen.?.kept.as(u32)[0]];
         return md.scratch.logits.as(f32)[0 .. md.draft_below + md.hp.vocab - special_from + @min(st.far_n, md.draft_seen)];
     }
 
     /// The id of place `i` of `shortRow`.
     fn shortId(md: *const Model, st: *const State, i: usize) u32 {
+        if (md.head_keep != 0) return md.head_screen.?.kept.as(u32)[1 + i];
         const specials = md.hp.vocab - special_from;
         if (i < md.draft_below) return @intCast(i);
         if (i < md.draft_below + specials) return @intCast(special_from + i - md.draft_below);
