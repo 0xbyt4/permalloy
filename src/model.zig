@@ -200,7 +200,8 @@ pub const Tuning = struct {
 /// it runs for real: "OPENMX_A=1 OPENMX_B=x;OPENMX_C=2" is two variants, of two settings and of one. A variant's
 /// settings are the knobs its programs are built and run under; those only read at load stay as loaded. The report has
 /// each variant's GPU time against the plain forward's by rows, over pairs of the same forward, and how many rows of
-/// logits differ from the plain ones in any bit.
+/// logits differ from the plain ones in any bit. OPENMX_AB_CHUNK=1: a prompt's chunk forwards too, compared by their
+/// last row's logits and reported by size, each power of two and the sizes from the one before it together.
 pub const Trial = struct {
     pub const Setting = struct { name: []const u8, value: [:0]const u8 };
     /// The settings of the variant being built or run, ahead of the environment's (`knob`).
@@ -299,19 +300,22 @@ pub const Trial = struct {
             std.debug.print("ab {d}:", .{v + 1});
             for (set) |s| std.debug.print(" {s}={s}", .{ s.name, s.value });
             std.debug.print(" | logits rows {d}, not the same {d}, gap {d:.5}, mean KL {e:.2}, other best {d}\n", .{ t.compared[v], t.differ[v], t.gap[v], t.kl[v] / @as(f64, @floatFromInt(@max(1, t.compared[v]))), t.flips[v] });
-            for (1..slots + 1) |rows| {
+            var rows: usize = 0;
+            while (rows < max_chunk_rows) {
+                rows = if (rows < slots) rows + 1 else rows * 2;
+                const above = if (rows <= slots) rows - 1 else rows / 2;
                 var base: std.ArrayList(f64) = .empty;
                 defer base.deinit(gpa);
                 var diff: std.ArrayList(f64) = .empty;
                 defer diff.deinit(gpa);
                 var wall: std.ArrayList(f64) = .empty;
                 defer wall.deinit(gpa);
-                for (t.samples.items) |s| if (s.rows == rows and s.variant == v) {
+                for (t.samples.items) |s| if (s.variant == v and s.rows > above and s.rows <= rows) {
                     try base.append(gpa, s.base);
                     try diff.append(gpa, s.ms - s.base);
                     try wall.append(gpa, s.wall - s.base_wall);
                 };
-                if (base.items.len < 5) continue;
+                if (base.items.len < @as(usize, if (rows > slots) 3 else 5)) continue;
                 const b = middle(base.items);
                 const d = middle(diff.items);
                 const w = middle(wall.items);
@@ -471,6 +475,10 @@ pub const max_chunk_rows = 8192;
 const min_chunk_rows = 512;
 /// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
+/// The rest of a prompt that forwards of up to `slots` rows read sooner than a chunk forward does on matrix units, whose
+/// time hardly depends on its rows while they are few: on an M5 Pro 16 rows take 42 ms and 66, 24 rows 62 and 72, 32 rows 82
+/// and 79.
+const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
@@ -1137,6 +1145,8 @@ const Step = struct {
     past: usize = 0,
     /// It reads the n-gram rows the host stages (`Model.startNgrams`).
     staged: bool = false,
+    /// The output head of a forward of a few rows: left out when the forward is not asked for its logits.
+    head: bool = false,
     /// It writes other bytes than the steps it stands with do, where they write the same buffer.
     apart: bool = false,
 
@@ -1527,6 +1537,14 @@ pub const Model = struct {
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
     /// The n-gram table and the token embedding, read a row at a time.
     table: gguf.Tensor,
+    /// The table's file, open for `copyNgrams` to read rows from (negative: only the mapping), its readers, and the pages
+    /// they have read.
+    table_fd: std.c.fd_t = -1,
+    readers: usize = os.max_readers,
+    table_seen: []u32 = &.{},
+    /// The most tokens a prompt may be short of its end to be read by forwards of up to `slots` rows and not by a
+    /// chunk (`state.Slot.prefill`).
+    read_rows: usize = 0,
     embd: gguf.Tensor,
     scratch: Scratch,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
@@ -1762,6 +1780,14 @@ pub const Model = struct {
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
+        md.table_fd = std.c.open(md.file.paths[table.shard], .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        md.read_rows = @max(md.slots, if (knob("OPENMX_READ_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (md.nax) @as(usize, short_read) else 0);
+        md.table_seen = try gpa.alloc(u32, os.seenWords(table.data.len));
+        @memset(md.table_seen, 0);
+        // Where the table has room beside the weights, `warmTable` brings the whole of it in, and its rows are copies
+        // from memory.
+        if (fit.warm_table and dev.recommendedMaxWorkingSetSize() >= table.data.len + md.file.maps[0].len) md.readers = 0;
+        if (knob("OPENMX_NGRAM_READERS")) |v| md.readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch os.max_readers;
         if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
         if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
         md.pq_log = knob("OPENMX_PQLOG") != null;
@@ -2516,7 +2542,7 @@ pub const Model = struct {
                 };
             }
             try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), binds[0 .. nb + 1]);
-            b.last().rows = .{ .axis = 1, .per = kernels.GEMM_ROWS, .mul = o.per };
+            b.last().rows = .{ .axis = 1, .per = kernels.gemmRows(wt.k), .mul = o.per };
         }
 
         /// A hyper-connection's read, x = the streams mixed down to one: after `add`ing the previous block's output
@@ -2825,6 +2851,9 @@ pub const Model = struct {
                 for (b.steps.items[rest..]) |*step| step.when = .screened;
             };
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+            if (add_y and b.prefix.len == 0) for (b.steps.items[from..]) |*step| {
+                step.head = true;
+            };
         }
 
         /// The logits off the hidden states in the scratch's `x`, in two stages (`Screen`).
@@ -3535,8 +3564,8 @@ pub const Model = struct {
         return md.programs[@intFromEnum(which)].?;
     }
 
-    /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
-    /// ids, row i's logits are then readable through `top`; of more, the last row's as row 0 if `logits`. A forward
+    /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. With `logits`,
+    /// of up to `max_rows` ids row i's logits are then readable through `top`; of more, the last row's as row 0. A forward
     /// of more can leave the recurrent state as it stood ahead of row `keep` in the scratch's `kept_gdn` and
     /// `kept_hist` (0: no): within a block of `gdn_block` rows, at the cost of a block more of the recurrence.
     pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize, logits: bool) !void {
@@ -3626,7 +3655,7 @@ pub const Model = struct {
             md.wide_ctl.as(u32)[1] = @intCast(out);
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
-        if (md.trial != null and ids.len <= md.slots) try md.runTrial(which, st, pos, ids.len);
+        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("OPENMX_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids.len);
         try md.run(which, st, pos, ids.len, logits, out);
         if (md.head_trial) |*t| if (t.waits) {
             if (ids.len <= md.slots and logits) try t.settle(md.gpa, md.scratch.logits.as(f32)[0..hp.vocab]) else t.waits = false;
@@ -3637,7 +3666,7 @@ pub const Model = struct {
         if (which.chunked()) st.stands(0) else st.logged(ctl, @intCast(ids.len));
     }
 
-    /// OPENMX_AB: a decode forward plain and under each variant, in a random order, each from the same state. It
+    /// OPENMX_AB: a forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
     fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, n: usize) !void {
         const t = &md.trial.?;
@@ -3657,7 +3686,9 @@ pub const Model = struct {
             if (t.from_whole == null) t.from_whole = .{ .gdn = try md.dev.buffer(md.hp.gdnState()), .hist = try md.dev.buffer(md.hp.histBytes()) };
             try md.copyState(t.from_whole.?, st);
         }
-        const size = n * md.hp.vocab;
+        // A chunk's logits are its last row's.
+        const read = if (which.chunked()) 1 else n;
+        const size = read * md.hp.vocab;
         if (t.plain.len < size) t.plain = try md.gpa.realloc(t.plain, max_rows * md.hp.vocab);
         const most = max_rows * md.hp.vocab;
         if (t.got.len == 0) t.got = try md.gpa.alloc(f32, t.variants.len * most);
@@ -3705,7 +3736,7 @@ pub const Model = struct {
             s.base = gpu;
             s.base_wall = wall;
         }
-        for (0..t.variants.len) |v| for (0..n) |r| {
+        for (0..t.variants.len) |v| for (0..read) |r| {
             const a = t.plain[r * md.hp.vocab ..][0..md.hp.vocab];
             const b = t.got[v * most + r * md.hp.vocab ..][0..md.hp.vocab];
             t.compared[v] += 1;
@@ -3963,6 +3994,7 @@ pub const Model = struct {
                 wait = false;
             };
             var groups = step.launch.groups;
+            if (step.head and !logits) continue;
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when == .whole or step.when == .screened) {
@@ -3996,7 +4028,7 @@ pub const Model = struct {
             }
         }
         // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
-        const out_rows: usize = if (which == .wide) out else if (which.chunked()) @intFromBool(logits) else n;
+        const out_rows: usize = if (!logits) 0 else if (which == .wide) out else if (which.chunked()) 1 else n;
         md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
         md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         md.waitNgrams(which);
@@ -4213,8 +4245,8 @@ pub const Model = struct {
     }
 
     /// The table rows `ngramRows` chose for tokens `from` to `n`, copied from the table into the staging buffer, in parallel:
-    /// each is a random page of the table's mapping, and one `warmTable` has not reached yet is a fault, or a disk
-    /// round trip.
+    /// each is a random page of the table's file, and one `warmTable` has not reached yet is a disk round trip. A few
+    /// rows (a decode forward's) come from the mapping, a prompt's from the file (`os.readRows`).
     fn copyNgrams(md: *const Model, from: usize, n: usize) void {
         const hp = md.hp;
         const Ctx = struct {
@@ -4243,6 +4275,9 @@ pub const Model = struct {
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
             // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
             os.parallelFor(count * hp.ple_heads, &ctx, row);
+        } else if (md.table_fd >= 0 and md.readers != 0) {
+            const heads = count * hp.ple_heads;
+            os.readRows(md.table_fd, md.table.offset, md.table.data, ctx.dst[0 .. heads * ctx.row], ctx.rows[0..heads], ctx.row, md.readers, md.table_seen);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
             os.parallelFor(count, &ctx, struct {

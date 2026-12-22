@@ -296,7 +296,7 @@ pub const Tower = struct {
     fn linear(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
         const w = try t.weight(block, leaf);
         var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
-        l.groups[1] = (t.ctl.as(model.Ctl)[0].n * per + kernels.GEMM_ROWS - 1) / kernels.GEMM_ROWS;
+        l.groups[1] = std.math.divCeil(usize, t.ctl.as(model.Ctl)[0].n * per, kernels.gemmRows(w.k)) catch unreachable;
         cmds.setBuffer(in, 0, 0);
         cmds.setBuffer(w.buf, w.off, 1);
         cmds.setBuffer(out, 0, 2);

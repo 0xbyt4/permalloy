@@ -596,9 +596,10 @@ class CompletionEndpointTest(unittest.TestCase):
         result = json.loads(out)
         self.assertEqual(result["endpoint"], "completion")
         sent = [b for b in self.server.requests if "prompt" in b]
-        # One warm-up, then two requests a run: every one went to /completion, none to the chat path.
+        # One warm-up, two requests a run, and one that reads the tools' block ahead of `copy` and of `mixed`: every one
+        # went to /completion, none to the chat path.
         self.assertEqual(len(sent), len(self.server.requests))
-        self.assertEqual(len(sent), 1 + 5 * 2 * 2)
+        self.assertEqual(len(sent), 1 + 5 * 2 * 2 + 2)
         self.assertTrue(all(b["stream"] and b["seed"] == 1 and b["temperature"] == 1.0 and b["top_k"] == 20 for b in sent))
         self.assertEqual(sent[1]["samplers"], ["top_k", "temperature"])
         self.assertEqual([b["n_predict"] for b in sent[1:5]], [1, 512, 1, 512])
@@ -616,16 +617,12 @@ class CompletionEndpointTest(unittest.TestCase):
                     # A token less than the reply has, for the prompt-only request made one, over the time of all the
                     # others and of the stop token.
                     made = r["completion_tokens"]
-                    seconds = made / 200
-                    if (name, r["run"]) == ("copy", 0):
-                        # The first request with tools reads their block, 91 tokens; the full one finds it cached.
-                        seconds -= 91 / 4000
-                    self.assertAlmostEqual(r["generate_tok_s"], (made - 1) / seconds, delta=0.1, msg=name)
+                    self.assertAlmostEqual(r["generate_tok_s"], (made - 1) / (made / 200), delta=0.1, msg=name)
         copy_run = result["workloads"]["copy"]["runs"][0]
         self.assertEqual((copy_run["tool_calls"], copy_run["finish_reason"]), (1, "tool_calls"))
         self.assertEqual(result["workloads"]["prose"]["runs"][0]["finish_reason"], "stop")
         # The tools block is in the copy prompt, and the thought stays open in the mixed one.
-        copy_prompt = sent[1 + 2 * 2 * 2]["prompt"]  # after the warm-up, prose and code
+        copy_prompt = sent[1 + 2 * 2 * 2 + 1]["prompt"]  # after the warm-up, prose and code
         self.assertIn(vocab["<tools>"], copy_prompt)
         self.assertEqual(sent[-1]["prompt"][-1], vocab["<think>"])
 

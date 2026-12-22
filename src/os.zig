@@ -158,6 +158,65 @@ pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque,
     dispatch_apply_f(count, null, ctx, work);
 }
 
+/// Rows `picks` of `row` bytes each of the table at byte `base` of the file open as `fd`, one after another into `dst`,
+/// by up to `readers` threads. `seen` has a bit for each `seen_page` bytes of the table (`seenWords`): what was read
+/// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread.
+/// Threads that fault pages of one mapping in from the disk wait for each other in the kernel, but a pread costs its call
+/// (1 us, one at a time) for a cached row too. On an M5 Pro, 65536 random rows of a 40 GB table: from the disk 156-195
+/// ms by pread and 524-760 by faults, from the cache 70 ms by pread and 1-14 from the mapping.
+pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []const u64, row: usize, readers: usize, seen: []u32) void {
+    const Job = struct {
+        fd: std.c.fd_t,
+        base: u64,
+        map: []const u8,
+        dst: []u8,
+        picks: []const u64,
+        row: usize,
+        seen: []u32,
+        next: std.atomic.Value(usize) = .init(0),
+
+        /// The rows a reader takes at a time.
+        const share = 16;
+
+        fn run(j: *@This()) void {
+            _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
+            while (true) {
+                const first = j.next.fetchAdd(share, .monotonic);
+                if (first >= j.picks.len) return;
+                for (j.picks[first..@min(first + share, j.picks.len)], first..) |pick, i| {
+                    const to = j.dst[i * j.row ..][0..j.row];
+                    const from: usize = @intCast(pick * j.row);
+                    const page = from / seen_page;
+                    const bit = @as(u32, 1) << @intCast(page % 32);
+                    const before = @atomicLoad(u32, &j.seen[page / 32], .monotonic) & bit != 0;
+                    if (!before) {
+                        const n = std.c.pread(j.fd, to.ptr, to.len, @intCast(j.base + from));
+                        _ = @atomicRmw(u32, &j.seen[page / 32], .Or, bit, .monotonic);
+                        if (n == to.len) continue;
+                    }
+                    @memcpy(to, j.map[from..][0..j.row]);
+                }
+            }
+        }
+    };
+    var job = Job{ .fd = fd, .base = base, .map = map, .dst = dst, .picks = picks, .row = row, .seen = seen };
+    var threads: [max_readers]std.Thread = undefined;
+    const want = @min(readers, max_readers, (picks.len + Job.share - 1) / Job.share);
+    var n: usize = 0;
+    // This thread reads too. A thread that does not start leaves its rows to the others.
+    while (n + 1 < want) : (n += 1) threads[n] = std.Thread.spawn(.{ .stack_size = 256 << 10 }, Job.run, .{&job}) catch break;
+    job.run();
+    for (threads[0..n]) |t| t.join();
+}
+
+pub const max_readers = 64;
+const seen_page = 16 << 10;
+
+/// The words of `readRows`'s `seen` for a table of `bytes`.
+pub fn seenWords(bytes: usize) usize {
+    return bytes / seen_page / 32 + 1;
+}
+
 /// Work started on GCD's shared queue and waited for later: `start` it, `wait` before reading what it wrote.
 pub const Group = struct {
     g: ?*anyopaque = null,
@@ -177,13 +236,48 @@ pub const Group = struct {
     }
 };
 
-const qos_user_interactive: isize = 0x21;
+const qos_user_interactive = 0x21;
+extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
 extern "c" fn dispatch_group_create() ?*anyopaque;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
 extern "c" fn dispatch_group_async_f(group: ?*anyopaque, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
 extern "c" fn dispatch_group_wait(group: ?*anyopaque, timeout: u64) isize;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
+test "readRows gives each picked row, and the mapping's where the file ends before it" {
+    const row = 256;
+    const rows = 300;
+    const in_file = 290;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var map: [rows * row]u8 = undefined;
+    for (&map, 0..) |*b, i| b.* = @truncate(i / row * 7 + i % row);
+    const io = std.testing.io;
+    const base = 96;
+    const file = try dir.dir.createFile(io, "table", .{ .read = true });
+    defer file.close(io);
+    const head: [base]u8 = @splat(0xEE);
+    try file.writePositionalAll(io, &head, 0);
+    try file.writePositionalAll(io, map[0 .. in_file * row], base);
+    var prng = std.Random.DefaultPrng.init(3);
+    // Fewer rows than a reader's share, a whole number of shares, and more than the readers there may be.
+    for ([_]usize{ 1, 16, 145, 2000 }) |n| for ([_]usize{ 0, 1, 7, 1000 }) |readers| {
+        const picks = try std.testing.allocator.alloc(u64, n);
+        defer std.testing.allocator.free(picks);
+        for (picks) |*p| p.* = prng.random().uintLessThan(u64, rows);
+        picks[n - 1] = rows - 1;
+        const got = try std.testing.allocator.alloc(u8, n * row);
+        defer std.testing.allocator.free(got);
+        var seen: [seenWords(map.len)]u32 = @splat(0);
+        // From the file, then from the mapping where the pages were read before.
+        for (0..2) |_| {
+            @memset(got, 0xAA);
+            readRows(file.handle, base, &map, got, picks, row, readers, &seen);
+            for (picks, 0..) |p, i| try std.testing.expectEqualSlices(u8, map[@intCast(p * row)..][0..row], got[i * row ..][0..row]);
+        }
+        for (picks) |p| try std.testing.expect(seen[@intCast(p * row / seen_page / 32)] >> @intCast(p * row / seen_page % 32) & 1 == 1);
+    };
+}
 
 test "onlyFile takes the one match, none, or refuses to choose among several" {
     const a = std.testing.allocator;
