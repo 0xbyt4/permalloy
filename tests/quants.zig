@@ -2289,7 +2289,7 @@ test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-
     for (1..rows + 1) |n| try std.testing.expect(want[n * 64 + picks] >= 3);
 }
 
-test "draft_screen keeps the best places of the head's shortlist down to a step of its scale, at most KEEP, with their ids, and passes over ids that are not the shortlist's" {
+test "draft_screen keeps the best places of the head's shortlist down to a step of its scale, at most KEEP, with their ids or those of a list, and passes over ids that are not the shortlist's" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -2303,10 +2303,16 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
     const seen = 70;
     const keep = 64;
     const places = below + group + seen;
-    const pipe = try g.ks.get("draft_screen", &.{
+    // The first places stand for the ids 0 to `below`, or for those of a list.
+    var pipes: [2]metal.Pipeline = undefined;
+    for (&pipes, 0..) |*p, listed| p.* = try g.ks.get("draft_screen", &.{
         .{ .name = "BELOW", .value = below }, .{ .name = "START", .value = start }, .{ .name = "SPECIAL", .value = special },
         .{ .name = "GROUP", .value = group }, .{ .name = "SEEN", .value = seen },   .{ .name = "KEEP", .value = keep },
+        .{ .name = "LISTED", .value = @intCast(listed) },
     });
+    const own = try g.dev.buffer(below * 4);
+    defer own.deinit();
+    for (own.as(u32), 0..) |*id, i| id.* = @intCast(2 * i + 1);
     const scores = try g.dev.buffer(places * 4);
     defer scores.deinit();
     const far = try g.dev.buffer(seen * 4);
@@ -2317,7 +2323,8 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
     defer most.deinit();
     // Every third of the conversation's places is empty.
     for (far.as(u32), 0..) |*id, i| id.* = if (i % 3 == 2) 0 else @intCast(4000 + 7 * i);
-    for (0..40) |trial| {
+    for (0..80) |trial| {
+        const listed = trial >= 40;
         const x = scores.as(f32);
         // A usual spread, or more than KEEP places in the first step.
         for (x) |*v| v.* = if (trial % 10 == 9) 5 else rng.floatNorm(f32) * 3;
@@ -2333,7 +2340,10 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
             else => 0,
         }] = 20;
         for (most.as(f32), 0..) |*v, i| v.* = std.mem.max(f32, x[i * 32 ..][0..32]);
-        try g.run(.{ .pipeline = pipe, .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, &.{ scores, far, kept, most }, &.{ 0, 0, 0, 0 });
+        const args = [_]metal.Buffer{ scores, far, kept, most, own };
+        const offs: [args.len]usize = @splat(0);
+        const n_args: usize = if (listed) 5 else 4;
+        try g.run(.{ .pipeline = pipes[@intFromBool(listed)], .groups = .{ 1, 1, 1 }, .group = .{ 1024, 1, 1 } }, args[0..n_args], offs[0..n_args]);
         const counts = struct {
             fn at(i: usize, ids: []const u32) bool {
                 return i < below or (i < below + group and i >= below + special - start) or (i >= below + group and ids[i - below - group] != 0);
@@ -2370,7 +2380,7 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
             // The shortlist has the specials and the conversation's ids right behind the first ones.
             const i = if (place < below) place else place + special - start;
             try std.testing.expect(counts(i, far.as(u32)));
-            try std.testing.expectEqual(if (i < below) i else if (i < below + group) start + i - below else far.as(u32)[i - below - group], id);
+            try std.testing.expectEqual(if (i < below) (if (listed) own.as(u32)[i] else i) else if (i < below + group) start + i - below else far.as(u32)[i - below - group], id);
             try std.testing.expect(@as(usize, @intFromFloat((top - x[i]) * 8)) < @max(least, 1));
             try std.testing.expect(std.mem.indexOfScalar(u32, at[0..j], place) == null);
         }

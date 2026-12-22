@@ -1281,7 +1281,7 @@ pub const State = struct {
         }
         var joined = false;
         for (ids[self.far_upto..], self.far_upto..) |id, at| {
-            if (id < md.draft_below or id >= special_from) continue;
+            if (md.lists(id) or id >= special_from) continue;
             if (std.mem.indexOfScalar(u32, list[0..self.far_n], id) != null) continue;
             list[self.far_next] = id;
             if (self.far_embd) |b| @memcpy(b.bytes()[self.far_next * row ..][0..row], md.embd.data[id * row ..][0..row]);
@@ -1492,11 +1492,17 @@ const RepackJob = struct { name: []const u8, t: gguf.Tensor, ty: quants.GgmlType
 const TrainedHead = struct {
     /// The pack's own names of the tensors.
     names: []const []const u8,
-    /// The file's tensors: the pack's shapes, the data in `bytes`.
+    /// The file's tensors: the pack's shapes, the data in `bytes`. Of both the first `n` count.
     tensors: []const gguf.Tensor,
+    n: usize,
     bytes: []const u8,
+    /// The ids the head drafts over (`Model.draft_ids`), rising; none: those below `Model.draft_below`.
+    ids: []const u32 = &.{},
 
     const magic: u32 = 0x32545048; // "HPT2"
+    /// The ids stand in the file as a tensor of this name and type (GGML's i32).
+    const ids_name = "draft_ids";
+    const ids_type = 26;
 
     /// What a trained head is held to: every tensor of the pack's own head by name, type and shape, and its data, of the
     /// experts' the first 64 KB each (450 MB would take a noticeable part of the load).
@@ -1534,9 +1540,28 @@ const TrainedHead = struct {
         errdefer gpa.free(names);
         const tensors = try gpa.alloc(gguf.Tensor, count);
         errdefer gpa.free(tensors);
-        for (names, tensors) |*name, *t| {
+        var made: usize = 0;
+        var ids: []u32 = &.{};
+        errdefer gpa.free(ids);
+        for (0..count) |_| {
             var buf: [96]u8 = undefined;
             const leaf = try take.f(bytes, &at, try take.int(bytes, &at));
+            if (std.mem.eql(u8, leaf, ids_name)) {
+                if (ids.len != 0 or try take.int(bytes, &at) != ids_type) return error.BadHead;
+                const n = try take.int(bytes, &at);
+                // The coarse table's groups of 32; each id once, the specials apart.
+                if (n == 0 or n % 32 != 0 or n > special_from) return error.BadHead;
+                const raw = try take.f(bytes, &at, n * 4);
+                ids = try gpa.alloc(u32, n);
+                for (ids, 0..) |*id, i| {
+                    id.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                    if (id.* >= special_from or (i != 0 and id.* <= ids[i - 1])) return error.BadHead;
+                }
+                continue;
+            }
+            const name = &names[made];
+            const t = &tensors[made];
+            made += 1;
             const full = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, leaf }) catch return error.BadHead;
             const e = known.getEntry(full) orelse return error.BadHead;
             name.* = e.key_ptr.*;
@@ -1548,13 +1573,14 @@ const TrainedHead = struct {
             t.data = try take.f(bytes, &at, n / t.ty.blockElems() * t.ty.blockBytes());
         }
         if (at != bytes.len) return error.BadHead;
-        return .{ .names = names, .tensors = tensors, .bytes = bytes };
+        return .{ .names = names, .tensors = tensors, .bytes = bytes, .ids = ids, .n = made };
     }
 
     fn deinit(p: TrainedHead, gpa: std.mem.Allocator) void {
         gpa.free(p.bytes);
         gpa.free(p.tensors);
         gpa.free(p.names);
+        gpa.free(p.ids);
     }
 };
 
@@ -1756,6 +1782,8 @@ const HeadScreen = struct {
     most: Buf,
     kept: Buf,
     fine: Buf,
+    /// `Model.draft_ids`, and their rows of the output head at 2 bits; null: the first rows of `Screen.coarse`.
+    list: ?struct { ids: Buf, coarse: Buf } = null,
 };
 
 /// Whom `Model.settled` tells.
@@ -1987,6 +2015,11 @@ pub const Model = struct {
     /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
     /// projection is most of a draft's time. OPENMX_DRAFT_SHORT=<n> sets it, 0 turns it off.
     draft_below: usize = 0,
+    /// The shortlist's ids where the trained head's file names them, by how often texts use them: `draft_below` of
+    /// them, rising. An id says how early the tokenizer made a token, not how common it is: of the chance this model
+    /// gives its next token in a chat that is not in English a fifth can lie on ids from 32,768 up. Empty: the ids below `draft_below`.
+    draft_ids: []const u32 = &.{},
+    draft_listed: std.DynamicBitSetUnmanaged = .{},
     /// The shortlist also holds the ids at or above `draft_below` that the conversation has (`State.far`), up to
     /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
     /// so `draft_below` can be lower for the same drafts. OPENMX_DRAFT_SEEN=<n> sets it.
@@ -2276,12 +2309,15 @@ pub const Model = struct {
         if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
         loadPhase("the settings", &phase);
+        const patch: ?TrainedHead = if (tuning.head_file and md.hp.mtp) try md.trainedHead(path) else null;
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        // The file's ids need the two stages, and a shortlist that no setting asks for by its size.
+        if (patch) |p| if (md.draft_below != 0 and md.screen != null and tuning.head_keep != 0 and knob("OPENMX_DRAFT_SHORT") == null) try md.listDrafts(p.ids);
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
         try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
-        const patch: ?TrainedHead = if (tuning.head_file and md.hp.mtp) try md.trainedHead(path) else null;
+        if (patch) |p| try md.trainedMatrices(p);
         try md.loadParams();
         if (patch) |p| try md.trainedNorms(p);
         loadPhase("params", &phase);
@@ -2535,7 +2571,7 @@ pub const Model = struct {
     /// in for the pack's from here on, its norms from `trainedNorms` on. Null, with a line that says why, where the file is
     /// missing, damaged or made for another pack: the pack's own head runs. OPENMX_HEAD_FILE (bench): another file, or 0
     /// for the pack's own head.
-    fn trainedHead(md: *Model, path: []const u8) !?TrainedHead {
+    fn trainedHead(md: *const Model, path: []const u8) !?TrainedHead {
         var buf_name: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&buf_name, "blk.{d}.", .{md.hp.layers});
         var buf_path: [std.fs.max_path_bytes]u8 = undefined;
@@ -2550,14 +2586,18 @@ pub const Model = struct {
             }});
             return null;
         };
-        errdefer patch.deinit(md.gpa);
+        return patch;
+    }
+
+    /// The trained head's matrices over the pack's.
+    fn trainedMatrices(md: *Model, patch: TrainedHead) !void {
         var total: usize = 0;
-        for (patch.names, patch.tensors) |name, t| {
+        for (patch.names[0..patch.n], patch.tensors[0..patch.n]) |name, t| {
             if (!isParam(name, t)) total += (t.data.len + 63) / 64 * 64;
         }
         const buf = try md.dev.hostBuffer(@max(64, total));
         var at: usize = 0;
-        for (patch.names, patch.tensors) |name, t| {
+        for (patch.names[0..patch.n], patch.tensors[0..patch.n]) |name, t| {
             if (isParam(name, t)) continue;
             @memcpy(buf.bytes()[at..][0..t.data.len], t.data);
             try md.repacked.put(md.gpa, name, .{ .buf = buf, .off = at, .ty = t.ty });
@@ -2565,7 +2605,6 @@ pub const Model = struct {
         }
         md.dev.publish(buf, 0, total);
         std.debug.print("draft head: the one trained for this pack, {d:.0} MB\n", .{@as(f64, @floatFromInt(total)) / 1e6});
-        return patch;
     }
 
     fn headPath(buf: []u8, path: []const u8) ![]const u8 {
@@ -2583,7 +2622,7 @@ pub const Model = struct {
     /// The trained head's norms over the pack's, then the head's file is freed.
     fn trainedNorms(md: *Model, patch: TrainedHead) !void {
         defer patch.deinit(md.gpa);
-        for (patch.names, patch.tensors) |name, t| {
+        for (patch.names[0..patch.n], patch.tensors[0..patch.n]) |name, t| {
             if (!isParam(name, t)) continue;
             const n: usize = @intCast(t.elems());
             const at = md.param_at.get(name) orelse return error.BadHead;
@@ -3542,7 +3581,7 @@ pub const Model = struct {
                 .{ .index = 3, .src = .{ .fixed = hs.most }, .off = b.short / 32 * 4 },
             });
             b.last().apart = true;
-            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short), &.{ fx(0, copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short), &.{ fx(0, if (hs.list) |l| l.coarse else copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
             b.last().apart = true;
             if (md.draft_seen != 0) {
                 // The conversation's own ids stand apart in the weight: their scores are the exact ones.
@@ -3551,9 +3590,11 @@ pub const Model = struct {
                 try b.linear(seen, s.x, hs.scores, .{ .out_off = (b.short + tail) * 4, .list = true });
                 b.last().apart = true;
             }
-            try b.kernel("draft_screen", &.{ mac("BELOW", b.short), mac("START", special_group), mac("SPECIAL", special_from), mac("GROUP", tail), mac("SEEN", md.draft_seen), mac("KEEP", md.head_keep) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{
-                fx(0, hs.scores), sl(1, .far, 0), fx(2, hs.kept), fx(3, hs.most),
-            });
+            const binds = [_]Bind{ fx(0, hs.scores), sl(1, .far, 0), fx(2, hs.kept), fx(3, hs.most), if (hs.list) |l| fx(4, l.ids) else undefined };
+            try b.kernel("draft_screen", &.{
+                mac("BELOW", b.short),       mac("START", special_group), mac("SPECIAL", special_from),            mac("GROUP", tail),
+                mac("SEEN", md.draft_seen), mac("KEEP", md.head_keep),   mac("LISTED", @intFromBool(hs.list != null)),
+            }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, binds[0..if (hs.list != null) 5 else 4]);
             const own = try md.fileWeight("output.weight");
             try b.add("screen_fine", try md.ker.matvec(.{ .ty = own.ty, .k = own.k, .n = md.head_keep, .list = true }), &.{
                 .{ .index = 0, .src = .{ .fixed = own.buf }, .off = own.off },
@@ -3774,7 +3815,8 @@ pub const Model = struct {
         l.plan = try md.dev.hostBuffer(l.ctl.len * link_steps * 12);
         l.grids = try md.dev.hostBuffer(l.ctl.len * link_steps * 12);
         l.embd = try md.dev.hostBuffer((md.draft_below + specials) * row);
-        @memcpy(l.embd.bytes()[0 .. md.draft_below * row], md.embd.data[0 .. md.draft_below * row]);
+        if (md.draft_ids.len == 0) @memcpy(l.embd.bytes()[0 .. md.draft_below * row], md.embd.data[0 .. md.draft_below * row]);
+        for (md.draft_ids, 0..) |id, i| @memcpy(l.embd.bytes()[i * row ..][0..row], md.embd.data[id * row ..][0..row]);
         @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
         md.links = l;
         md.gpu_chain = true;
@@ -3783,6 +3825,52 @@ pub const Model = struct {
     /// The buffers kernels/draft_pick.metal takes: the places a screen kept are the last.
     fn pickArgs(md: *const Model) usize {
         return if (md.head_keep != 0) 11 else 10;
+    }
+
+    /// The head's shortlist is `ids` from here on, in place of those below `draft_below` (none: it stays).
+    fn listDrafts(md: *Model, ids: []const u32) !void {
+        if (ids.len == 0) return;
+        md.draft_ids = try md.gpa.dupe(u32, ids);
+        md.draft_below = ids.len;
+        md.draft_listed = try .initEmpty(md.gpa, special_from);
+        for (ids) |id| md.draft_listed.set(id);
+    }
+
+    /// Whether the head's shortlist holds `id`, the specials and the conversation's own ids aside.
+    fn lists(md: *const Model, id: u32) bool {
+        if (md.draft_ids.len == 0) return id < md.draft_below;
+        return id < special_from and md.draft_listed.isSet(id);
+    }
+
+    /// The output head's rows of `draft_ids` at 2 bits, side by side, for the first stage to read them in one go.
+    fn coarseList(md: *Model) !Buf {
+        const wt = try md.fileWeight("output.weight");
+        const src = md.file.tensors.get("output.weight").?.data;
+        const row = kernels.rowBytes(wt.ty, wt.k);
+        const share = 8192;
+        const d = md.dev;
+        const to = try d.buffer(kernels.Kernels.coarseBytes(wt.k, md.draft_ids.len));
+        const rows = try d.hostBuffer(share * row);
+        defer rows.deinit();
+        const floats = try d.buffer(share * wt.k * 4);
+        defer floats.deinit();
+        var at: usize = 0;
+        while (at < md.draft_ids.len) : (at += share) {
+            const ids = md.draft_ids[at..@min(at + share, md.draft_ids.len)];
+            for (ids, 0..) |id, i| @memcpy(rows.bytes()[i * row ..][0..row], src[id * row ..][0..row]);
+            d.publish(rows, 0, ids.len * row);
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const cmds = d.commands();
+            const floated = cmds.launch(try md.ker.dequant(wt.ty, ids.len * wt.k), &.{ .of(rows), .of(floats) });
+            cmds.barrier();
+            const coarsened = cmds.launch(try md.ker.coarsePack(wt.k, ids.len), &.{ .of(floats), .{ .buf = .{ to, kernels.Kernels.coarseBytes(wt.k, at) } } });
+            cmds.commit();
+            try floated;
+            try coarsened;
+            try cmds.wait();
+        }
+        return to;
     }
 
     /// `head_screen` for `keep` places, off `screen`'s copy.
@@ -3798,6 +3886,11 @@ pub const Model = struct {
             .kept = try d.hostBuffer((1 + 2 * HeadScreen.most_kept) * 4),
             .fine = try d.hostBuffer(HeadScreen.most_kept * 4),
         };
+        if (md.draft_ids.len == 0) return;
+        const ids = try d.hostBuffer(md.draft_ids.len * 4);
+        @memcpy(ids.as(u32)[0..md.draft_ids.len], md.draft_ids);
+        d.publish(ids, 0, md.draft_ids.len * 4);
+        md.head_screen.?.list = .{ .ids = ids, .coarse = try md.coarseList() };
     }
 
     /// Whether `draftChain` can make the drafts behind the state in `st`.
@@ -3978,13 +4071,14 @@ pub const Model = struct {
         md.draft_below = 0;
         defer md.draft_below = below;
         if (try md.runDraft(st, token, 0)) return error.ShortlistStillOn;
+        md.draft_below = below;
         const full = md.scratch.logits.as(f32)[0..md.hp.vocab];
         const far = st.far.as(u32)[0..@min(st.far_n, md.draft_seen)];
         var best: [sample_cands]Cand = undefined;
         var n: usize = 0;
         for (full, 0..) |v, i| {
             const id: u32 = @intCast(i);
-            if (id < below or id >= special_from or std.mem.indexOfScalar(u32, far, id) != null) Cand.keep(&best, &n, .{ .id = id, .logit = v });
+            if (md.lists(id) or id >= special_from or std.mem.indexOfScalar(u32, far, id) != null) Cand.keep(&best, &n, .{ .id = id, .logit = v });
         }
         var same = true;
         var worst: f64 = 0;
@@ -4600,7 +4694,7 @@ pub const Model = struct {
             for (st.far_new) |after| far += @intFromBool(after != 0 and after + short_window > ids.len);
             return far <= md.seen_far;
         }
-        for (ids[ids.len -| short_window..]) |id| far += @intFromBool(id >= md.draft_below and id < special_from);
+        for (ids[ids.len -| short_window..]) |id| far += @intFromBool(id < special_from and !md.lists(id));
         return far <= short_far;
     }
 
@@ -5482,6 +5576,69 @@ test "a trained head: read where it fits the pack, else an error that leaves the
         try std.testing.expectEqualStrings("blk.40.attn_q.weight", patch.names[0]);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&other), patch.tensors[0].data);
     }
+}
+
+test "a trained head's file may name the ids of its shortlist: whole groups of 32, rising, no specials, once" {
+    const gpa = std.testing.allocator;
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    defer known.deinit(gpa);
+    const print = TrainedHead.fingerprint(&known, "blk.40.");
+    var good: [64]u32 = undefined;
+    for (&good, 0..) |*id, i| id.* = @intCast(3 * i * i + 5);
+    const Case = struct { n: u32 = 64, at: usize = 0, id: ?u32 = null, ty: u32 = 26, times: u32 = 1, cut: usize = 0, ok: bool = false };
+    for ([_]Case{
+        .{ .ok = true },
+        .{ .n = 32, .ok = true },
+        .{ .at = 63, .id = special_from - 1, .ok = true },
+        .{ .n = 0 },
+        .{ .n = 63 },
+        .{ .at = 63, .id = special_from },
+        .{ .at = 9, .id = good[8] },
+        .{ .at = 9, .id = good[8] - 1 },
+        .{ .ty = 24 },
+        .{ .times = 2 },
+        .{ .cut = 1 },
+    }) |c| {
+        var ids = good;
+        if (c.id) |id| ids[c.at] = id;
+        var file: std.ArrayList(u8) = .empty;
+        defer file.deinit(gpa);
+        try file.appendSlice(gpa, std.mem.asBytes(&TrainedHead.magic));
+        try file.appendSlice(gpa, &print);
+        try file.appendSlice(gpa, std.mem.asBytes(&c.times));
+        for (0..c.times) |_| {
+            try file.appendSlice(gpa, std.mem.asBytes(&@as(u32, 9)));
+            try file.appendSlice(gpa, "draft_ids");
+            try file.appendSlice(gpa, std.mem.asBytes(&[2]u32{ c.ty, c.n }));
+            try file.appendSlice(gpa, std.mem.sliceAsBytes(ids[0..c.n]));
+        }
+        const bytes = try gpa.dupe(u8, file.items[0 .. file.items.len - c.cut]);
+        if (!c.ok) {
+            defer gpa.free(bytes);
+            try std.testing.expectError(error.BadHead, TrainedHead.parse(gpa, bytes, &known, "blk.40."));
+            continue;
+        }
+        const head = try TrainedHead.parse(gpa, bytes, &known, "blk.40.");
+        defer head.deinit(gpa);
+        try std.testing.expectEqual(0, head.n);
+        try std.testing.expectEqualSlices(u32, ids[0..c.n], head.ids);
+    }
+}
+
+test "the shortlist holds the ids its file names, else those below its size" {
+    const gpa = std.testing.allocator;
+    var md: Model = undefined;
+    md.gpa = gpa;
+    md.draft_ids = &.{};
+    md.draft_below = 100;
+    try md.listDrafts(&.{});
+    try std.testing.expect(md.lists(0) and md.lists(99) and !md.lists(100) and !md.lists(special_from));
+    try md.listDrafts(&.{ 7, 99, 200_000 });
+    defer gpa.free(md.draft_ids);
+    defer md.draft_listed.deinit(gpa);
+    try std.testing.expectEqual(3, md.draft_below);
+    for ([_]u32{ 7, 99, 200_000 }) |id| try std.testing.expect(md.lists(id));
+    for ([_]u32{ 0, 8, 100, 200_001, special_from, special_from + 5 }) |id| try std.testing.expect(!md.lists(id));
 }
 
 test "a trained head's file stands beside the pack, under the pack's name" {
