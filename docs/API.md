@@ -413,9 +413,10 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
 - There is an entry for every generated token: thought tokens, answer tokens, tool call tokens and control
   tokens (for example `</think>`). So the entries do not line up with `content` alone.
 - In a stream, each chunk carries the entries of the tokens since the chunk before it.
-- With the `fast` profile (the default), the output head is requantized to q4_1 at load. The log probabilities
-  then come from that head, not from the head in the model file. On GPUs with matrix units (M5), in forwards
-  of 3 rows or more that head also runs on the `dense_tile` kernel, which rounds the activations to halfs.
+- With the `fast` profile (the default) on GPUs with matrix units (M5) and Metal 4.1 (macOS 27), a request for log
+  probabilities runs the whole head of the model file, which takes about 0.8 ms more a forward. In forwards of 3
+  rows or more that head runs on the `dense_tile` kernel, which rounds the activations to halfs. On other
+  systems the output head is requantized to q4_1 at load, and the log probabilities come from that head.
   With `--profile exact` they come from the head in the model file.
 
 ### Images
