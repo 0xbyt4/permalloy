@@ -1219,7 +1219,7 @@ const Step = struct {
 fn bindKey(bind: Bind) usize {
     return switch (bind.src) {
         .fixed => |b| b.key(),
-        .slot => |s| @intFromEnum(s) + 1,
+        .slot => |s| @backingInt(s) + 1,
     };
 }
 
@@ -1371,7 +1371,7 @@ const Program = enum(usize) {
     }
 
     fn of(n: usize, live: usize) Program {
-        return if (n <= live) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
+        return if (n <= live) @fromBackingInt(@intCast(n - 1)) else if (n <= max_rows) .few else .chunk;
     }
 
     fn rows(p: Program, chunk_rows: usize) usize {
@@ -1379,7 +1379,7 @@ const Program = enum(usize) {
             .draft, .chain, .draft_short, .chain_short => 1,
             .few => max_rows,
             .chunk, .chunk_small, .wide => chunk_rows,
-            _ => @intFromEnum(p) + 1,
+            _ => @backingInt(p) + 1,
         };
     }
 
@@ -2586,13 +2586,9 @@ pub const Model = struct {
                 return;
             }
             // On short NAX chunks, small-N / large-K projections leave most GPU cores idle: split K into s.ex_out.
-            if (b.small and md.nax and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
+            if (b.small and md.nax and o.per == 1 and @backingInt(o.act) <= @backingInt(kernels.Act.swiglu) and wt.rows % 4 == 0) {
                 const cfg: ?struct { sk: usize, tm: usize, tn: usize, sgs: usize } =
-                    if (wt.k >= 8192 and wt.rows <= 512) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 2 }
-                    else if (wt.k >= 2048 and wt.rows <= 256) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 1 }
-                    else if (wt.k >= 2048 and wt.rows <= 512) .{ .sk = 4, .tm = 32, .tn = 32, .sgs = 2 }
-                    else if (wt.k >= 4096 and wt.rows <= 2048) .{ .sk = 4, .tm = 32, .tn = 64, .sgs = 2 }
-                    else null;
+                    if (wt.k >= 8192 and wt.rows <= 512) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 2 } else if (wt.k >= 2048 and wt.rows <= 256) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 1 } else if (wt.k >= 2048 and wt.rows <= 512) .{ .sk = 4, .tm = 32, .tn = 32, .sgs = 2 } else if (wt.k >= 4096 and wt.rows <= 2048) .{ .sk = 4, .tm = 32, .tn = 64, .sgs = 2 } else null;
                 if (cfg) |c| if (wt.k % (c.sk * 64) == 0 and c.sk * nax_small_chunk_rows * wt.rows * 4 <= s.ex_out.len()) {
                     try b.add(wt.leaf, try md.ker.gemmSplitK(wt.k, wt.rows, c.tm, c.tn, c.sgs, c.sk, o.per), &.{ fx(0, a), fx(1, wh), fx(2, s.ex_out), fx(4, b.ctl) });
                     b.last().rows = .{ .axis = 1, .per = c.tm, .mul = o.per };
@@ -2669,9 +2665,9 @@ pub const Model = struct {
             }
             const threads: usize = if (b.m > max_rows) 128 else @min(wide, hp.dim / 4);
             try b.kernel("hc", &.{
-                mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
-                mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
-                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", b.picks),
+                mac("DIM", hp.dim),              mac("HC", hp.hc),      mac("ADD", @intFromBool(add_y)),           mac("NORM", @intFromBool(norm != null)),
+                mac("XS", hp.low + hp.hc),       mac("LOW", hp.low),    mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
+                mac("MOE", @intFromBool(moe_y)), mac("PICKS", b.picks),
             }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
@@ -2701,8 +2697,8 @@ pub const Model = struct {
                 // Rows in parallel up to the recurrence, which takes them `gdn_block` at a time.
                 const macros = [_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("CH", ch), mac("TAPS", hp.taps), mac("XS", qkvz.rows) };
                 try b.kernel("gdn_prep", &macros, .{ 2 * hp.nk + hp.nv, 0, 1 }, .{ hp.dk, 1, 1 }, &.{
-                    fx(0, s.qkvz),             try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, s.ba), try b.param(4, "ssm_a"),
-                    try b.param(5, "ssm_dt.bias"), fx(6, s.gin),                         fx(7, s.gb),             fx(8, b.ctl),
+                    fx(0, s.qkvz),                 try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, s.ba),  try b.param(4, "ssm_a"),
+                    try b.param(5, "ssm_dt.bias"), fx(6, s.gin),                        fx(7, s.gb),             fx(8, b.ctl),
                 });
                 try b.kernel("gdn_keep", &macros, .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.qkvz), sl(1, .gdn, conv_state), fx(2, b.ctl), .{ .index = 3, .src = .{ .fixed = s.kept_gdn }, .off = conv_state } });
                 try b.kernel("gdn_scan", &(macros ++ .{md.ker.run()}), .{ hp.dk / 32, hp.nv, 1 }, .{ 256, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), .{ .index = 5, .src = .{ .fixed = s.kept_gdn }, .off = state }, fx(6, s.gdn_work) });
@@ -2715,15 +2711,14 @@ pub const Model = struct {
             const gdn_lanes = gdnLanes(hp);
             const lazy = md.gdn_lazy and !turnedOff("OPENMX_GDN_LAZY");
             const step_binds = [_]Bind{
-                fx(0, s.qkvz),                         fx(1, s.ba),        try b.param(2, "ssm_a"),  try b.param(3, "ssm_dt.bias"),
-                try b.param(4, "ssm_norm.weight"), sl(5, .gdn, state), fx(6, s.gdn_out), fx(7, b.ctl),
+                fx(0, s.qkvz),                         fx(1, s.ba),        try b.param(2, "ssm_a"), try b.param(3, "ssm_dt.bias"),
+                try b.param(4, "ssm_norm.weight"),     sl(5, .gdn, state), fx(6, s.gdn_out),        fx(7, b.ctl),
                 sl(8, .log, index * hp.gdnLogBytes()),
             };
             // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
             // one. The sums go in another order, so not in the exact profile.
             const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
-            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else
-                try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
+            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
@@ -2736,12 +2731,12 @@ pub const Model = struct {
             const cache = index * hp.kv * hp.hd * 2;
             const idx = index * hp.idx_dim * 2;
             const macros = [_]Macro{
-                mac("HEADS", hp.heads), mac("KV", hp.kv),          mac("HD", hp.hd),          mac("ROPE", hp.rope),
-                mac("KVS", hp.kvStride()), mac("BUDGET", hp.budget), mac("RATIO", hp.compress),
-                mac("HALF", @intFromBool(b.m > max_rows)), mac("KEYS", @intFromBool(keys)),
+                mac("HEADS", hp.heads),          mac("KV", hp.kv),         mac("HD", hp.hd),          mac("ROPE", hp.rope),
+                mac("KVS", hp.kvStride()),       mac("BUDGET", hp.budget), mac("RATIO", hp.compress), mac("HALF", @intFromBool(b.m > max_rows)),
+                mac("KEYS", @intFromBool(keys)),
             };
             const qsa = [_]Macro{
-                mac("IH", hp.idx_heads),       mac("ID", hp.idx_dim),              mac("ROPE", hp.rope),      mac("IKS", hp.idxStride()),
+                mac("IH", hp.idx_heads),           mac("ID", hp.idx_dim),    mac("ROPE", hp.rope),      mac("IKS", hp.idxStride()),
                 mac("SCAP", md.ctx / hp.compress), mac("BUDGET", hp.budget), mac("RATIO", hp.compress), mac("KEYS", @intFromBool(keys)),
             };
             // QSA: every token's indexer key joins the history; past the budget, each row picks the blocks it attends.
@@ -2756,11 +2751,11 @@ pub const Model = struct {
             try b.linear(try b.w("attn_k.weight"), s.x, s.k_raw, .{});
             try b.linear(try b.w("attn_v.weight"), s.x, s.v_raw, .{});
             try b.kernel("qsa_prep", &qsa, .{ if (keys) 1 else hp.idx_heads + 1, 0, 1 }, .{ hp.idx_dim, 1, 1 }, &.{
-                fx(0, s.iq),     fx(1, s.ik),          try b.param(2, "indexer.q_norm.weight"), try b.param(3, "indexer.k_norm.weight"),
-                fx(4, s.idx_q), sl(5, .idx_k, idx), sl(6, .idx_b, idx),                     fx(7, b.ctl),
+                fx(0, s.iq),    fx(1, s.ik),        try b.param(2, "indexer.q_norm.weight"), try b.param(3, "indexer.k_norm.weight"),
+                fx(4, s.idx_q), sl(5, .idx_k, idx), sl(6, .idx_b, idx),                      fx(7, b.ctl),
             });
             try b.kernel("attn_prep", &macros, .{ if (keys) 2 * hp.kv else hp.heads + 2 * hp.kv, 0, 1 }, .{ hp.hd, 1, 1 }, &.{
-                fx(0, s.qg),                             fx(1, s.k_raw), fx(2, s.v_raw),          try b.param(3, "attn_q_norm.weight"),
+                fx(0, s.qg),                          fx(1, s.k_raw),                           fx(2, s.v_raw),      try b.param(3, "attn_q_norm.weight"),
                 try b.param(4, "attn_k_norm.weight"), fx(5, if (b.m > max_rows) s.ah else s.q), sl(6, .kv_k, cache), sl(7, .kv_v, cache),
                 fx(8, b.ctl),
             });
@@ -2873,7 +2868,7 @@ pub const Model = struct {
             try b.linear(try b.w("ple_key.weight"), s.emb, s.ple_key, .{});
             try b.linear(try b.w("ple_value.weight"), s.emb, s.ple_value, .{});
             try b.kernel("ple_gate", &macros, .{ hp.hc, 0, 1 }, .{ wide, 1, 1 }, &.{
-                fx(0, s.ple_key),                       fx(1, s.ple_value),                    fx(2, s.h),   try b.param(3, "ple_norm_key.weight"),
+                fx(0, s.ple_key),                        fx(1, s.ple_value),                     fx(2, s.h),  try b.param(3, "ple_norm_key.weight"),
                 try b.param(4, "ple_norm_query.weight"), try b.param(5, "ple_norm_conv.weight"), fx(6, s.gv), fx(7, s.gn),
                 fx(8, b.ctl),
             });
@@ -3087,7 +3082,7 @@ pub const Model = struct {
             table.sort(Order{ .values = table.values() });
             var total: f64 = 0;
             for (table.values()) |t| total += t.seconds;
-            const p: Program = @enumFromInt(i);
+            const p: Program = @fromBackingInt(@intCast(i));
             std.debug.print("forwards ({s} {d}): {d:.0}, {d:.3} ms of GPU each\n", .{ std.enums.tagName(Program, p) orelse "rows", p.rows(md.chunk_rows), forwards, total * 1000 / forwards });
             for (table.keys(), table.values()) |name, t| {
                 std.debug.print("  {s:<28} {d:>5.1} calls {d:>7.3} ms {d:>5.1}%\n", .{ name, @as(f64, @floatFromInt(t.calls)) / forwards, t.seconds * 1000 / forwards, t.seconds * 100 / total });
@@ -3109,7 +3104,7 @@ pub const Model = struct {
             const n = t.forwards[k];
             if (n == 0) continue;
             std.debug.print("timing {s}: {d} forwards, {d:.2} rows each, ms each: prep {d:.3} ngrams {d:.3} embd {d:.3} encode {d:.3} wait {d:.3} run {d:.3} gpu {d:.3}; {d:.1} command buffers, {d:.0} dispatches each, {d:.0} of them behind a barrier\n", .{
-                name, n, per(t.rows[k], n), ms(t.prep_ns[k], n), ms(t.ngrams_ns[k], n), ms(t.embd_ns[k], n), ms(t.encode_ns[k], n),
+                name,                n,                  per(t.rows[k], n),  ms(t.prep_ns[k], n),  ms(t.ngrams_ns[k], n),   ms(t.embd_ns[k], n),   ms(t.encode_ns[k], n),
                 ms(t.wait_ns[k], n), ms(t.run_ns[k], n), ms(t.gpu_ns[k], n), per(t.cmdbufs[k], n), per(t.dispatches[k], n), per(t.barriers[k], n),
             });
             std.debug.print("timing {s} gaps: ms each: sched {d:.3} (driver {d:.3}) between {d:.3} wake {d:.3}; {d} forwards waited over 1 ms past their GPU time, the most {d:.3} ms\n", .{
@@ -3124,7 +3119,7 @@ pub const Model = struct {
             if (w.rounds == 0) continue;
             const from = if (i == 0) 1 else WideStats.buckets[i - 1] + 1;
             std.debug.print("timing wide out {d}-{d}: {d} rounds, rows run {d:.1} each, read out {d:.1}, drafts stood {d:.1}; ms each: run {d:.3} gpu {d:.3} readout gpu {d:.3}; top {d:.4} ms a row; {d} breaks, rows lost behind them {d:.1} a break, drafts run again {d:.1} a break\n", .{
-                from, upto, w.rounds, per(w.rows, w.rounds), per(w.out, w.rounds), per(w.stood, w.rounds), ms(w.run_ns, w.rounds), ms(w.gpu_ns, w.rounds),
+                from,                       upto,                 w.rounds, per(w.rows, w.rounds), per(w.out, w.rounds),   per(w.stood, w.rounds), ms(w.run_ns, w.rounds), ms(w.gpu_ns, w.rounds),
                 ms(w.readout_ns, w.rounds), ms(w.top_ns, w.tops), w.breaks, per(w.lost, w.breaks), per(w.again, w.breaks),
             });
         }
@@ -3152,8 +3147,8 @@ pub const Model = struct {
             @memset(b.bytes(), 0);
         }
         std.debug.print("timing tokens: {d}, ms per token: next {d:.3} (slot step {d:.3}, top {d:.3}, pick {d:.4}); top {d:.3} ms a call; drafts {d}, {d:.3} ms each (head run + top); state copies {d}\n", .{
-            t.tokens, ms(t.next_ns, t.tokens), ms(t.step_ns, t.tokens), ms(t.top_ns, t.tokens), ms(t.pick_ns, t.tokens),
-            ms(t.top_ns, t.tops), t.drafts, ms(t.draft_ns, t.drafts), t.blits,
+            t.tokens,             ms(t.next_ns, t.tokens), ms(t.step_ns, t.tokens),  ms(t.top_ns, t.tokens), ms(t.pick_ns, t.tokens),
+            ms(t.top_ns, t.tops), t.drafts,                ms(t.draft_ns, t.drafts), t.blits,
         });
         if (t.made > 0) {
             if (t.links[0] != 0) {
@@ -3314,7 +3309,6 @@ pub const Model = struct {
             p.keep = if (p.cutsTo()) |most| @min(most, sample_cands) else sample_cands;
             p.last = @intFromBool(k + 1 == picks.len);
             l.picks.as(Pick)[k] = p.*;
-
         }
         // The grids of every pass before the first is committed: it writes the second's.
         const chain_steps = try md.program(.chain_short);
@@ -3478,7 +3472,7 @@ pub const Model = struct {
 
     fn buildEach(md: *Model) !void {
         for (0..Program.count) |i| {
-            const p: Program = @enumFromInt(i);
+            const p: Program = @fromBackingInt(@intCast(i));
             if (p.drafting() and !md.hp.mtp) continue;
             if ((p == .draft_short or p == .chain_short) and md.draft_below == 0) continue;
             if (p == .wide and md.wide == 0) continue;
@@ -3559,7 +3553,7 @@ pub const Model = struct {
 
     /// The dispatches of `which`, built (and its kernels compiled) on first use.
     fn program(md: *Model, which: Program) ![]const Step {
-        if (md.programs[@intFromEnum(which)]) |p| return p;
+        if (md.programs[@backingInt(which)]) |p| return p;
         const hp = md.hp;
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
@@ -3577,8 +3571,8 @@ pub const Model = struct {
             if (knob("OPENMX_HEAD_PICKS")) |v| b.picks = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks, 1, hp.picks);
             try b.head(true, if (which == .draft or which == .draft_short) sl(2, .hist, last) else fx(2, s.h));
             markWaits(b.steps.items);
-            md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
-            return md.programs[@intFromEnum(which)].?;
+            md.programs[@backingInt(which)] = try b.steps.toOwnedSlice(md.gpa);
+            return md.programs[@backingInt(which)].?;
         }
         try b.rows(md.embd.ty, hp.dim, hp.hc, true, fx(0, s.embd_rows), s.h);
         for (0..hp.layers) |layer| {
@@ -3637,8 +3631,8 @@ pub const Model = struct {
             .fixed => |buf| step.staged = step.staged or buf.key() == s.ngrams.key(),
             .slot => {},
         };
-        md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
-        return md.programs[@intFromEnum(which)].?;
+        md.programs[@backingInt(which)] = try b.steps.toOwnedSlice(md.gpa);
+        return md.programs[@backingInt(which)].?;
     }
 
     /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
@@ -4158,7 +4152,7 @@ pub const Model = struct {
                 md.waitNgrams(which);
                 cmds.commit();
                 try cmds.wait();
-                const timing = try tables[@intFromEnum(which)].getOrPutValue(md.gpa, step.name, .{});
+                const timing = try tables[@backingInt(which)].getOrPutValue(md.gpa, step.name, .{});
                 timing.value_ptr.seconds += cmds.gpuSeconds();
                 timing.value_ptr.calls += 1;
                 cmds = md.dev.concurrent();
@@ -4264,7 +4258,7 @@ pub const Model = struct {
                 clock.by_rows_wait_ns[n - 1] += t_end - t_commit;
             }
         }
-        md.forwards[@intFromEnum(which)] += 1;
+        md.forwards[@backingInt(which)] += 1;
     }
 
     /// OPENMX_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read

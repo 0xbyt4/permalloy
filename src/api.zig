@@ -921,8 +921,8 @@ fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run) ![]u8 {
 fn timingsOf(a: std.mem.Allocator, out: *std.ArrayList(u8), run: *const Run, predicted_ms: f64) !void {
     const predicted = run.made + @intFromBool(run.stop_token != null);
     try out.print(a, "\"timings\":{{\"cache_n\":{d},\"prompt_n\":{d},\"prompt_ms\":{d:.3},\"prompt_per_second\":{d:.3},\"predicted_n\":{d},\"predicted_ms\":{d:.3},\"predicted_per_second\":{d:.3}", .{
-        run.cached,    run.prompt - run.cached, run.prompt_ms,
-        run.prefill_rate, predicted,            predicted_ms,
+        run.cached,                                                           run.prompt - run.cached, run.prompt_ms,
+        run.prefill_rate,                                                     predicted,               predicted_ms,
         @as(f64, @floatFromInt(predicted)) * 1000 / @max(predicted_ms, 1e-3),
     });
     if (run.verified > 0) try out.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
@@ -1082,7 +1082,7 @@ fn effortOf(root: Value) chat.Effort {
     if (!(boolean(field(root, "enable_thinking")) orelse boolean(field(kwargs, "enable_thinking")) orelse true)) return .off;
     const word = string(field(root, "reasoning_effort")) orelse return .high;
     const levels = [_]struct { []const u8, chat.Effort }{
-        .{ "off", .off },   .{ "none", .off },   .{ "minimal", .low }, .{ "low", .low },
+        .{ "off", .off },     .{ "none", .off },  .{ "minimal", .low }, .{ "low", .low },
         .{ "xhigh", .xhigh }, .{ "max", .xhigh },
     };
     for (levels) |l| if (std.mem.eql(u8, word, l[0])) return l[1];

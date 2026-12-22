@@ -618,12 +618,11 @@ test "cut and mutated requests read as a request or an error, and give their bod
     const rng = prng.random();
     const before = bodies_in_flight.load(.monotonic);
     const pieces = [_][]const u8{
-        "POST /v1/chat/completions?x=1 HTTP/1.1\r\n", "GET /health HTTP/1.1\r\n", "Host: 127.0.0.1:{d}\r\n", "Host: localhost:{d}\r\n",
-        "Content-Type: application/json\r\n",          "Content-Length: 7\r\n",    "Content-Length: 99999999999999999999\r\n",
-        "Content-Length: -1\r\n",                      "Content-Length: 600000000\r\n", "Transfer-Encoding: chunked\r\n",
-        "Expect: 100-continue\r\n",                    "Origin: http://127.0.0.1:1\r\n", "Origin: null\r\n",
-        "Host: [::1]\r\n",                             ":\r\n",                     "\r\n",
-        "{\"a\":1}",                                   " ",                        "\x00\xff",
+        "POST /v1/chat/completions?x=1 HTTP/1.1\r\n", "GET /health HTTP/1.1\r\n",       "Host: 127.0.0.1:{d}\r\n",                  "Host: localhost:{d}\r\n",
+        "Content-Type: application/json\r\n",         "Content-Length: 7\r\n",          "Content-Length: 99999999999999999999\r\n", "Content-Length: -1\r\n",
+        "Content-Length: 600000000\r\n",              "Transfer-Encoding: chunked\r\n", "Expect: 100-continue\r\n",                 "Origin: http://127.0.0.1:1\r\n",
+        "Origin: null\r\n",                           "Host: [::1]\r\n",                ":\r\n",                                    "\r\n",
+        "{\"a\":1}",                                  " ",                              "\x00\xff",
     };
     for (0..400) |_| {
         var p = try testPair();
