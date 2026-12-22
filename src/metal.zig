@@ -547,18 +547,39 @@ pub const Commands = struct {
         return error.GpuTimeout;
     }
 
-    /// When the driver took the buffer and when the GPU ran it, valid after `wait`: host seconds on `hostSeconds`'s
-    /// clock.
-    pub fn times(self: Commands) struct { kernel_start: f64, gpu_start: f64, gpu_end: f64 } {
-        return .{
-            .kernel_start = msg(f64, self.cb, "kernelStartTime", .{}),
-            .gpu_start = msg(f64, self.cb, "GPUStartTime", .{}),
-            .gpu_end = msg(f64, self.cb, "GPUEndTime", .{}),
-        };
+    /// When the driver took this command buffer and the GPU ran it; null where a stamp is missing. Valid after a wait for
+    /// the status (`wait`, `spin`): `poll` ends before the stamps are there.
+    pub fn times(self: Commands) ?Times {
+        return .of(msg(f64, self.cb, "kernelStartTime", .{}), msg(f64, self.cb, "GPUStartTime", .{}), msg(f64, self.cb, "GPUEndTime", .{}));
     }
 
-    /// Seconds the GPU spent on this command buffer, valid after `wait`.
-    pub fn gpuSeconds(self: Commands) f64 {
-        return msg(f64, self.cb, "GPUEndTime", .{}) - msg(f64, self.cb, "GPUStartTime", .{});
+    /// Seconds the GPU spent on this command buffer, as `times`.
+    pub fn gpuSeconds(self: Commands) ?f64 {
+        return if (self.times()) |t| t.gpu() else null;
     }
 };
+
+/// A command buffer's stamps, in seconds on the host's clock.
+pub const Times = struct {
+    kernel_start: f64,
+    gpu_start: f64,
+    gpu_end: f64,
+
+    /// Null where Metal has not filled in all three: one still at 0 makes a duration of the machine's uptime.
+    pub fn of(kernel_start: f64, gpu_start: f64, gpu_end: f64) ?Times {
+        if (kernel_start == 0 or gpu_start == 0 or gpu_end == 0) return null;
+        return .{ .kernel_start = kernel_start, .gpu_start = gpu_start, .gpu_end = gpu_end };
+    }
+
+    pub fn gpu(t: Times) f64 {
+        return t.gpu_end - t.gpu_start;
+    }
+};
+
+test "a command buffer with a stamp still at zero has no times" {
+    const t = Times.of(393535.0, 393535.1, 393535.4).?;
+    try std.testing.expectApproxEqAbs(0.3, t.gpu(), 1e-6);
+    try std.testing.expectEqual(null, Times.of(393535.0, 0, 393535.4));
+    try std.testing.expectEqual(null, Times.of(393535.0, 393535.1, 0));
+    try std.testing.expectEqual(null, Times.of(0, 393535.1, 393535.4));
+}
