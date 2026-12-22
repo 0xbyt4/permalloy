@@ -94,9 +94,12 @@ After the load, errors have the OpenAI shape:
   `415` "a POST body must be sent as Content-Type: application/json".
 - If the error happens after a stream has started, the server sends the same JSON object as one SSE event
   (`data: {...}`). The HTTP status is then already `200`. No `[DONE]` follows.
-- `GpuCommandFailed` and `GpuTimeout` mean that the GPU failed, or did not answer for 30 seconds. The server
+- `GpuCommandFailed` and `GpuTimeout` mean that the GPU failed, or did not answer for 120 seconds. The server
   sends a token only after the GPU reports that the forward it came from completed. So all text before the
   error is correct. The next request starts from an empty slot and reads its whole prompt again.
+- After 5 requests in a row that end in one of these two errors, the server sends the last error, writes
+  `the GPU failed in 5 requests in a row: the server ends (exit status 75)` to stderr and exits with status 75.
+  A request that goes well sets the count back to 0. A supervisor can start the server again on this status.
 
 Malformed message content on `/v1/chat/completions` gives `400` with one of these `message` values:
 

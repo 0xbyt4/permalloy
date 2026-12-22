@@ -77,6 +77,19 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 | `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `numpy`, `torch`, `transformers` and `pillow` for the vision part |
 | `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | llmprobe and mlx-serve (`LLMPROBE`, `MLX_SERVE` name them) |
 
+`tests/faults.py` checks what a client gets when the GPU fails. It uses the bench build, whose `OPENMX_FAIL`
+setting makes named forwards count as failed and overwrites the state of the conversation. It covers a failure
+at the first token, in the middle and at the end of a reply, a forward that never ends, and 5 failures in a
+row, which end the server. It runs at temperature 0 and 1. Run it once for each profile:
+
+```sh
+./build.sh bench
+OPENMX_FAIL=$(python3 -I tests/faults.py --faults) ./out/openmx-bench <model.gguf> --slots 2 --port 8794 --profile fast 2>/tmp/openmx-faults.log &
+python3 -I tests/faults.py 8794 /tmp/openmx-faults.log
+```
+
+Start the script when the server has loaded. The server is gone after it.
+
 `tests/gen_oracle.py` makes `tests/fixtures/oracle.json` again from the model release's tokenizer.
 It needs `tiktoken`. You need it only when the tokenizer or the chat template changes.
 
