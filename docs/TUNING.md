@@ -55,6 +55,7 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_CHAIN` | 0 | A step makes no more drafts when the chance that all its drafts come falls under this value. 0: off. | exact | 0.65 |
 | `OPENMX_LEAST` | 0 | A drawn draft gets no row in the forward when the chance that the drafts before it come, times the head's best chance for it, is under this value. The head's distribution decides, not the draft. 0: off. | exact | 0.3 |
 | `OPENMX_GPU_CHAIN` | 0 | Any other value: draws a step's drafts on the GPU, one pass of the MTP head behind another, with no wait of the CPU between them. Needs the head's shortlist and a temperature above 0. Requests with a logit bias or penalties keep the CPU's draws. Takes about 135 MB, and 8 MB a conversation. | exact (the distribution; a seed gives other tokens) | on |
+| `OPENMX_SCREEN` | 0 | The most ids of a row that get an exact score: the trunk's output head runs in two stages in forwards of 1 to 8 rows. The first stage scores every id off a copy of the head at 2 bits, made at load. The second scores the best of them again with the model file's own rows, whatever `OPENMX_REPACK` says. An id the first stage misses keeps its coarse score. Requests that read other logits (log-probabilities, a bias, penalties, no top-k) run the whole head. Needs matrix units and Metal 4.1. The load prints the size of the copy. 0: off. | changes the distribution | 2048 |
 | `OPENMX_COPY` | unset | When set, a forward with a set row count takes its drafts from the text where the text repeats. | exact | on |
 | `OPENMX_COPY_WINDOW` | 8192 | How far back, in tokens, the source of a copied draft may lie, for every copied draft (the fixed policy's one-row copies too, not only `OPENMX_COPY` rows). | exact | 1048576 |
 | `OPENMX_DRAFT_SHORT` | 98304 | The MTP head drafts only over token ids below this value (and the special tokens). 0: over every id. | exact | 32768 |
@@ -62,8 +63,8 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
 | `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
 
-Four parts of the `fast` profile are known to change the output distribution: the output head repack, half
-activations on dense tiles (only where weights cannot run packed), lenient acceptance and wide copy rounds.
+Four parts of the `fast` profile are known to change the output distribution: the output head (in two
+stages, or repacked), half activations on dense tiles (only where weights cannot run packed), lenient acceptance and wide copy rounds.
 The packed weights change the logits by rounding only. The `exact` profile does not use them, because it
 promises the results of the plain matvec. The other parts change only how many drafts
 run and where they come from; the engine verifies every draft.
@@ -96,7 +97,6 @@ The product build does not read these variables.
 | `OPENMX_PER_ONCE` | 1 | The MTP head's input projection reads its weight once for up to eight rows. `0`: once for each of a token's four rows, as before. | exact |
 | `OPENMX_TURNS` | unset | Letters: the settings that replies run under by turns, to compare them within one load. `s`: `OPENMX_STAGE_SERIAL`, `a`: the default, `g`: `OPENMX_GPU_CHAIN` (which must be set), `w`: that and `OPENMX_SPIN`, `r`: `g` with `OPENMX_CHAIN=0.65` and `OPENMX_LEAST=0.3`, a digit: `g` with that many tenths of `OPENMX_CHAIN`. | as the settings it takes |
 | `OPENMX_DENSE_HALF` | unset | Decodes the dense weights that chunk and wide forwards multiply to halfs once, at load, with the same kernel, and keeps them. Those forwards then skip their per-forward decode. The load prints the size (`dense halfs: N weights, X MB`). The load keeps room for them (every dense weight of a block as halfs) before it fits the context, so the default context can be shorter. If the copies still do not fit, the load prints so and the setting stays off. Not measured yet. | exact |
-| `OPENMX_SCREEN` | 0 | The most ids of a row that get an exact score: the trunk's output head runs in two stages in forwards of 1 to 8 rows. The first stage scores every id off a copy of the head at 2 bits, made at load. The second scores the best of them again with the model file's own rows, whatever `OPENMX_REPACK` says. An id the first stage misses keeps its coarse score. Requests that read other logits (log-probabilities, a bias, penalties, no top-k) run the whole head. Needs matrix units and Metal 4.1. The load prints the size of the copy. 0: off. | changes the distribution |
 | `OPENMX_WHOLE_HEAD` | unset | Any value: runs the whole head though `OPENMX_SCREEN` is set, to compare the two in one load (`OPENMX_AB`). | as the head's weight |
 
 ### Model changes

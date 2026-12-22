@@ -190,8 +190,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     }
     model.Model.loadPhase("vision tower", &phase);
     if (model.fast()) {
-        std.debug.print("profile fast (lossy): output head q4_1, lenient acceptance {d}, dense tiles from {d} rows for the weights not packed, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
-            model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
+        std.debug.print("profile fast (lossy): output head {s}, lenient acceptance {d}, dense tiles from {d} rows for the weights not packed, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
+            if (md.screen != null) @as([]const u8, "at 2 bits, the best ids again off the file's") else "q4_1", model.speed_profile.lenient, model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
     } else std.debug.print("profile exact\n", .{});
     out("openmx: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{

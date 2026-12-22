@@ -98,8 +98,12 @@ openmx has two profiles. Select one with `--profile`:
 "Lossy" means that the `fast` profile changes the output distribution of the model. Four parts of it do
 this:
 
-1. The engine repacks the output head to q4_1 when it loads the model. The top-1 token of the repacked
-   head agrees with the top-1 token of the file's head 0.976 of the time.
+1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
+   2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
+   top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
+   other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
+   agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the repacked head on all
+   systems.
 2. The engine accepts draft tokens with a lenient rule (0.5; the bench build's `OPENMX_LENIENT`). Sampling then differs from
    the model's own distribution.
 3. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.

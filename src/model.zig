@@ -43,7 +43,7 @@ pub fn fast() bool {
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_LENIENT=0.5 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1.
+/// OPENMX_MX=auto OPENMX_ROWS=6 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048.
 pub const speed_profile = struct {
     pub const repack = "out=q4_1";
     pub const lenient: f32 = 0.5;
@@ -60,6 +60,10 @@ pub const speed_profile = struct {
     /// Drawn drafts are drawn on the GPU, the head's passes behind one another with no wait of the host between
     /// (`Model.draftChain`). The draws follow the same distribution; a seed gives other tokens than the host's draws.
     pub const gpu_chain = true;
+    /// The output head in two stages (`Screen`): every id at 2 bits, then this many again off the file's own rows. 0.45 to
+    /// 0.49 ms a forward less than the head at q4_1, and nearer to the file's: over 700 rows of a story the mean KL from
+    /// the file's head was 2.4e-4 and no best token changed; the head at q4_1 stood 5.9e-3 and 20 best tokens off.
+    pub const screen: usize = 2048;
     /// Lenient acceptance stops at a repeat this long (`sample.share`); 0: it never stops. A draft that goes on with
     /// a repeat of the text of this many tokens or more is held to all of q, so the repeat comes as often as the
     /// model itself gives it and no more. Held to half of q, a thought that had begun to repeat itself went on to
@@ -141,6 +145,7 @@ pub const Tuning = struct {
             t.chain = speed_profile.chain;
             t.least = speed_profile.least;
             t.gpu_chain = speed_profile.gpu_chain;
+            t.screen = speed_profile.screen;
             t.copy_rows = speed_profile.copy_rows;
             t.copy_window = speed_profile.copy_window;
             t.force_rows[0] = speed_profile.rows;
@@ -1648,10 +1653,10 @@ pub const Model = struct {
         // Before the context is fitted: what it takes is not free.
         if (tuning.gpu_chain) try md.makeLinks();
         loadPhase("the draft chain's buffers", &phase);
+        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        loadPhase("the output head at 2 bits", &phase);
         try md.packWeights();
         loadPhase("pack for the matrix units", &phase);
-        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
-        loadPhase("the screened output head", &phase);
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
@@ -1982,6 +1987,8 @@ pub const Model = struct {
     fn mxOf(md: *Model, wt: Weight, m: usize) !?Weight {
         // An OPENMX_AB variant's own list holds for its programs.
         const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return null;
+        // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
+        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return null;
         if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
@@ -2065,6 +2072,13 @@ pub const Model = struct {
         }
         md.screen = s;
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
+    }
+
+    /// The output head. Where the trunk's few-row forwards run it in two stages, its other forwards read the file's own
+    /// rows too: the repacked copy is then for the MTP head's drafts alone (`drafts`).
+    fn headWeight(md: *const Model, drafts: bool) !Weight {
+        if (md.screen != null and !drafts) return md.fileWeight("output.weight");
+        return md.weight("output.weight") catch md.weight("token_embd.weight");
     }
 
     /// The weight `name` as the file has it, whatever OPENMX_REPACK made of it.
@@ -2599,7 +2613,7 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.hcRead(norm, down, up, add_y);
-            const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            const out = try md.headWeight(b.prefix.len != 0);
             if (b.short != 0) {
                 // The shortlist: the first `short` rows, then the specials' rows behind them in the logits.
                 var first = out;
@@ -2669,7 +2683,7 @@ pub const Model = struct {
             // The output head's names, not the MTP head's layer's.
             b.prefix = "";
             try b.hcRead("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false);
-            const out = md.weight("output.weight") catch try md.weight("token_embd.weight");
+            const out = try md.headWeight(false);
             var at: usize = 0;
             while (at < md.wide) : (at += md.wide_tm) {
                 try b.add(out.leaf, try md.ker.denseTile(out.ty, out.k, out.rows, md.wide_tm, md.wide_tm, false), &.{
@@ -4089,7 +4103,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX", "OPENMX_LEAST", "OPENMX_GPU_CHAIN" };
+    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX", "OPENMX_LEAST", "OPENMX_GPU_CHAIN", "OPENMX_SCREEN" };
     for (names) |n| _ = c.unsetenv(n);
     defer for (names) |n| {
         _ = c.unsetenv(n);
@@ -4105,6 +4119,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(speed_profile.chain, plain.chain);
     try std.testing.expectEqual(speed_profile.least, plain.least);
     try std.testing.expect(plain.gpu_chain);
+    try std.testing.expectEqual(speed_profile.screen, plain.screen);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
     try std.testing.expectEqualStrings(speed_profile.mx, plain.mx.?);
@@ -4117,6 +4132,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     _ = c.setenv("OPENMX_CHAIN", "0", 1);
     _ = c.setenv("OPENMX_LEAST", "0", 1);
     _ = c.setenv("OPENMX_GPU_CHAIN", "0", 1);
+    _ = c.setenv("OPENMX_SCREEN", "0", 1);
     _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
     _ = c.setenv("OPENMX_WIDE", "0", 1);
     const set = Tuning.resolve();
@@ -4130,6 +4146,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0 }, set.force_rows[0..3]);
     try std.testing.expectEqualStrings("ffn_down", set.tile.?);
     try std.testing.expectEqualStrings("out=q8_0", set.repack.?);
+    try std.testing.expectEqual(@as(usize, 0), set.screen);
     try std.testing.expectEqual(@as(f32, 0), set.chain);
     try std.testing.expectEqual(@as(?usize, 0), set.draft_below);
     try std.testing.expectEqual(@as(usize, 0), set.wide);
@@ -4142,6 +4159,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     const exact = Tuning.resolve();
     try std.testing.expectEqual(@as(usize, 0), exact.force_count);
     try std.testing.expect(exact.repack == null);
+    try std.testing.expectEqual(@as(usize, 0), exact.screen);
     try std.testing.expect(exact.draft_below == null);
     try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
     _ = c.setenv("OPENMX_COPY_MAX", "0", 1);
