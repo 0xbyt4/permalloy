@@ -97,6 +97,8 @@ pub const Slot = struct {
     /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
     /// taken greedily.
     sampler: ?*sample.Sampler = null,
+    /// The request may read any logit, not the best alone (`Model.whole_head`).
+    whole_head: bool = true,
     drafted: usize = 0,
     row: usize = 0,
     /// How often a draft has come when those before it did, by its place in a run: a moving average, of the MTP
@@ -166,6 +168,8 @@ pub const Slot = struct {
         if (at < stop and stop < end) {
             if (end - at > model.max_rows) keep = (stop - at) / model.gdn_block * model.gdn_block else end = stop;
         }
+        // Not the last reply's: which logits this one reads is not known here.
+        if (comptime @TypeOf(md) == *model.Model) md.whole_head = true;
         try md.forward(&self.st, prompt[at..end], keep, end == prompt.len);
         if (keep != 0) try self.mark(md, false, at + keep, md.kept());
         if (end == last or end == stop or end % interval == 0) {
@@ -181,6 +185,7 @@ pub const Slot = struct {
     pub fn next(self: *Slot, md: anytype, token: u32) !void {
         const st = &self.st;
         if (comptime @TypeOf(md) == *model.Model) {
+            md.whole_head = self.whole_head;
             // Not while the state stands behind the tokens: a mark is the state after them.
             if (self.wide_from == null and st.ids.items.len >= self.reply_mark + reply_interval) try self.markReply(md);
         }

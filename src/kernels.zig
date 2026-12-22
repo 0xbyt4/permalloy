@@ -41,6 +41,12 @@ fn bankRpt(pair: bool, m: usize, timed: bool) usize {
     return if (r == 1 or r == 2 or r == 4 or r == 8) r else own;
 }
 
+test "an expert read once for two tokens: the down bank's timed types, from 3 tokens on" {
+    const gains = Kernels.shareGains;
+    try std.testing.expect(gains(.iq3_s, false, 3) and gains(.iq2_s, false, 6));
+    try std.testing.expect(!gains(.iq3_s, false, 2) and !gains(.iq3_s, true, 5) and !gains(.iq3_xxs, false, 5));
+}
+
 test "a down bank's rows a simdgroup: 8 where they were timed, from 2 tokens on, 4 elsewhere" {
     try std.testing.expectEqual(@as(usize, 8), bankRpt(false, 2, true));
     try std.testing.expectEqual(@as(usize, 4), bankRpt(false, 1, true));
@@ -184,6 +190,17 @@ pub const Kernels = struct {
     /// it (kernels/matvec_share.metal): a simdgroup's lanes look at every pick of the forward, two a lane.
     pub fn shares(self: *Kernels, m: usize, picks: usize) bool {
         return self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
+    }
+
+    /// Whether the engine reads a bank of `ty` that way: where it was timed (matrix units and 20 cores) and gained.
+    pub fn sharesBank(self: *Kernels, ty: GgmlType, pair: bool, m: usize, picks: usize) bool {
+        return self.dev.matrixUnits() and self.cores == 20 and shareGains(ty, pair, m) and self.shares(m, picks);
+    }
+
+    /// A bank without a pair (the down bank) of two types, from 3 tokens on: 0.03 to 0.2 ms less a forward of 3 to 6
+    /// rows in the running model, 0.01 more at 2. A pair of banks lost 0.4 ms by it.
+    fn shareGains(ty: GgmlType, pair: bool, m: usize) bool {
+        return !pair and m >= 3 and (ty == .iq3_s or ty == .iq2_s);
     }
 
     /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
@@ -339,6 +356,43 @@ pub const Kernels = struct {
             .{ .name = "SLOTS", .value = @intCast(c.slots) }, .{ .name = "SLOT", .value = @intCast(c.slot) },
         });
         return .{ .pipeline = try self.get("mx_matvec", macros.items), .groups = .{ groups, 1, 1 }, .group = .{ SIMD_WIDTH * split * halves, 1, 1 } };
+    }
+
+    /// Whether a weight of `k` values a row can be scored at 2 bits (kernels/mx_coarse.h).
+    pub fn coarsens(self: *const Kernels, k: usize) bool {
+        return k % 64 == 0 and self.dev.matrixUnits() and self.dev.metal41();
+    }
+
+    /// Bytes of `n` rows of `k` values at 2 bits (kernels/mx_coarse.h CS_GROUP): `n` rows from a multiple of 32 on are
+    /// a run of these bytes.
+    pub fn coarseBytes(k: usize, n: usize) usize {
+        return (n + 31) / 32 * (k / 64) * (64 + 512);
+    }
+
+    /// `n` rows of `k` floats at 2 bits: buffers w, out.
+    pub fn coarsePack(self: *Kernels, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_coarse_pack", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// Bytes of `coarseX`'s output: 8 rows of integers, and of a scale and a sum for 64 of them.
+    pub fn coarseXBytes(k: usize) usize {
+        return 8 * (k + k / 64 * 8);
+    }
+
+    /// `m` rows of `k` activations as `coarseMatvec` reads them: buffers x, out.
+    pub fn coarseX(self: *Kernels, k: usize, m: usize) !Launch {
+        std.debug.assert(m >= 1 and m <= 8);
+        const p = try self.get("mx_coarse_x", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "M", .value = @intCast(m) } });
+        return .{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ k / 64, 8, 1 } };
+    }
+
+    /// `m` rows of activations times a weight of `n` rows at 2 bits: buffers w, `coarseX`'s output, out ([m, os]), the
+    /// largest result of every 32 rows ([m, n / 32]).
+    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize) !Launch {
+        std.debug.assert(m >= 1 and m <= 8 and os_ >= n);
+        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) } });
+        return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
     }
 
     /// `hcMix` of a packed up projection (kernels/mx_hc.metal): the same buffers.

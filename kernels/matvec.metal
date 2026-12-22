@@ -13,6 +13,7 @@
 //   PAIR   w is a SwiGLU's gate and `up` its other half, of one type and shape: out = silu(x w^T) * (x up^T), a
 //          simdgroup's rows the two's by turns. ACT 0.
 //   LIST   output row j is over row list[j] of w, N the rows listed. Not with PICKS or PAIR.
+#define GG_HALF_IQ3
 #include "quant.h"
 #include "model.h"
 
