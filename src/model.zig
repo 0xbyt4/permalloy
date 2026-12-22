@@ -1530,6 +1530,11 @@ pub const Model = struct {
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
     /// The n-gram table and the token embedding, read a row at a time.
     table: gguf.Tensor,
+    /// The table's file, open for `copyNgrams` to read rows from (negative: only the mapping), its readers, and the pages
+    /// they have read.
+    table_fd: std.c.fd_t = -1,
+    readers: usize = os.max_readers,
+    table_seen: []u32 = &.{},
     embd: gguf.Tensor,
     scratch: Scratch,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
@@ -1765,6 +1770,13 @@ pub const Model = struct {
         if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
         md.draft_log = knob("OPENMX_DRAFTLOG") != null;
         md.twin = knob("OPENMX_TWIN") != null;
+        md.table_fd = std.c.open(md.file.paths[table.shard], .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        md.table_seen = try gpa.alloc(u32, os.seenWords(table.data.len));
+        @memset(md.table_seen, 0);
+        // Where the table has room beside the weights, `warmTable` brings the whole of it in, and its rows are copies
+        // from memory.
+        if (fit.warm_table and dev.recommendedMaxWorkingSetSize() >= table.data.len + md.file.maps[0].len) md.readers = 0;
+        if (knob("OPENMX_NGRAM_READERS")) |v| md.readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch os.max_readers;
         if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
         if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
         md.pq_log = knob("OPENMX_PQLOG") != null;
@@ -4208,8 +4220,8 @@ pub const Model = struct {
     }
 
     /// The table rows `ngramRows` chose for tokens `from` to `n`, copied from the table into the staging buffer, in parallel:
-    /// each is a random page of the table's mapping, and one `warmTable` has not reached yet is a fault, or a disk
-    /// round trip.
+    /// each is a random page of the table's file, and one `warmTable` has not reached yet is a disk round trip. A few
+    /// rows (a decode forward's) come from the mapping, a prompt's from the file (`os.readRows`).
     fn copyNgrams(md: *const Model, from: usize, n: usize) void {
         const hp = md.hp;
         const Ctx = struct {
@@ -4238,6 +4250,9 @@ pub const Model = struct {
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
             // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
             os.parallelFor(count * hp.ple_heads, &ctx, row);
+        } else if (md.table_fd >= 0 and md.readers != 0) {
+            const heads = count * hp.ple_heads;
+            os.readRows(md.table_fd, md.table.offset, md.table.data, ctx.dst[0 .. heads * ctx.row], ctx.rows[0..heads], ctx.row, md.readers, md.table_seen);
         } else {
             // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
             os.parallelFor(count, &ctx, struct {
