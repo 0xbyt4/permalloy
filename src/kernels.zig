@@ -245,16 +245,14 @@ pub const Kernels = struct {
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
-            .{ .name = "TY", .value = @backingInt(o.ty) },      .{ .name = "K", .value = @intCast(o.k) },
-            .{ .name = "N", .value = @intCast(o.n) },           .{ .name = "M", .value = @intCast(o.m) },
-            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intCast(cols) },
-            .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
-            .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
-            .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
-            .{ .name = "PAIR", .value = @intFromBool(o.pair) },
-            .{ .name = "LIST", .value = @intFromBool(o.list) },
-            .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },
-            .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
+            .{ .name = "TY", .value = @backingInt(o.ty) },                      .{ .name = "K", .value = @intCast(o.k) },
+            .{ .name = "N", .value = @intCast(o.n) },                           .{ .name = "M", .value = @intCast(o.m) },
+            .{ .name = "RPT", .value = @intCast(rpt) },                         .{ .name = "COLS", .value = @intCast(cols) },
+            .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @backingInt(o.act) },
+            .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
+            .{ .name = "PICKS", .value = @intCast(o.picks) },                   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
+            .{ .name = "PAIR", .value = @intFromBool(o.pair) },                 .{ .name = "LIST", .value = @intFromBool(o.list) },
+            .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
         // OPENMX_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
@@ -347,7 +345,7 @@ pub const Kernels = struct {
             .{ .name = "TY", .value = @backingInt(o.ty) },                      .{ .name = "K", .value = @intCast(o.k) },
             .{ .name = "N", .value = @intCast(o.n) },                           .{ .name = "M", .value = @intCast(o.m) },
             .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "OS", .value = @intCast(if (o.os == 0) o.n else o.os) },
-            .{ .name = "ACT", .value = @intFromEnum(o.act) },                   .{ .name = "PAIR", .value = @intFromBool(o.pair) },
+            .{ .name = "ACT", .value = @backingInt(o.act) },                    .{ .name = "PAIR", .value = @intFromBool(o.pair) },
             .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "SPLIT", .value = @intCast(split) },                     .{ .name = "NT", .value = @intCast(nt) },
         });
@@ -400,8 +398,8 @@ pub const Kernels = struct {
     pub fn gdnRank(self: *Kernels, nk: usize, nv: usize, dk: usize, xs: usize, m: usize, slot: usize) !Launch {
         std.debug.assert(dk % 128 == 0);
         const p = try self.get("gdn_rank", &.{
-            .{ .name = "NK", .value = @intCast(nk) }, .{ .name = "NV", .value = @intCast(nv) }, .{ .name = "DK", .value = @intCast(dk) },
-            .{ .name = "XS", .value = @intCast(xs) }, .{ .name = "M", .value = @intCast(m) },   .{ .name = "SLOT", .value = @intCast(slot) },
+            .{ .name = "NK", .value = @intCast(nk) },   .{ .name = "NV", .value = @intCast(nv) },                                .{ .name = "DK", .value = @intCast(dk) },
+            .{ .name = "XS", .value = @intCast(xs) },   .{ .name = "M", .value = @intCast(m) },                                  .{ .name = "SLOT", .value = @intCast(slot) },
             .{ .name = "LOG", .value = model.gdn_log }, .{ .name = "KEYS", .value = model.gdn_log_flush - 1 + MATVEC_MAX_ROWS },
         });
         return .{ .pipeline = p, .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
@@ -413,8 +411,12 @@ pub const Kernels = struct {
         std.debug.assert(mxGroup(ty, dim * hc) == 32);
         const p = try self.get("mx_hc", &.{
             .{ .name = "NT", .value = 32 },
-            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) }, .{ .name = "M", .value = @intCast(m) },
-            .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "HC", .value = @intCast(hc) }, .{ .name = "DIM", .value = @intCast(dim) },
+            .{ .name = "TY", .value = @backingInt(ty) },
+            .{ .name = "K", .value = @intCast(low) },
+            .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "XS", .value = @intCast(xs) },
+            .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "DIM", .value = @intCast(dim) },
         });
         return .{ .pipeline = p, .groups = .{ dim / 32, 1, 1 }, .group = .{ SIMD_WIDTH * hc, 1, 1 } };
     }
@@ -437,10 +439,10 @@ pub const Kernels = struct {
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
-            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) },
-            .{ .name = "N", .value = @intCast(hc * dim) }, .{ .name = "M", .value = @intCast(m) },
-            .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "COLS", .value = 0 },
-            .{ .name = "HC", .value = @intCast(hc) },    .{ .name = "DIM", .value = @intCast(dim) },
+            .{ .name = "TY", .value = @backingInt(ty) },           .{ .name = "K", .value = @intCast(low) },
+            .{ .name = "N", .value = @intCast(hc * dim) },         .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "XS", .value = @intCast(xs) },              .{ .name = "COLS", .value = 0 },
+            .{ .name = "HC", .value = @intCast(hc) },              .{ .name = "DIM", .value = @intCast(dim) },
             .{ .name = "HC_STAGE", .value = @intFromBool(stage) }, .{ .name = "HC_R", .value = @intCast(hc_r) },
         });
         if (!use_wide and want_slices) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
@@ -457,10 +459,10 @@ pub const Kernels = struct {
         const cols: usize = if ((n - 1) % GEMM_COLS < GEMM_COLS / 2) GEMM_COLS / 2 else GEMM_COLS;
         const simdgroups = GEMM_SIMDGROUPS * cols / GEMM_COLS;
         const p = try self.get("gemm", &.{
-            .{ .name = "K", .value = @intCast(k) },         .{ .name = "N", .value = @intCast(n) },
-            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "HC", .value = @intCast(hc) },
-            .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "TM", .value = GEMM_ROWS },
-            .{ .name = "TN", .value = @intCast(cols) },     .{ .name = "SGS", .value = @intCast(simdgroups) },
+            .{ .name = "K", .value = @intCast(k) },               .{ .name = "N", .value = @intCast(n) },
+            .{ .name = "ACT", .value = @backingInt(act) },        .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },           .{ .name = "TM", .value = GEMM_ROWS },
+            .{ .name = "TN", .value = @intCast(cols) },           .{ .name = "SGS", .value = @intCast(simdgroups) },
             .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
             self.run(),
         });
@@ -471,12 +473,12 @@ pub const Kernels = struct {
     /// writes `sk` partial float tiles into buffer 2, reduced by `gemmReduce`.
     pub fn gemmSplitK(self: *Kernels, k: usize, n: usize, tm: usize, tn: usize, sgs: usize, sk: usize, per: usize) !Launch {
         const p = try self.get("gemm", &.{
-            .{ .name = "K", .value = @intCast(k) },       .{ .name = "N", .value = @intCast(n) },
-            .{ .name = "ACT", .value = 0 },               .{ .name = "HC", .value = 0 },
-            .{ .name = "LOW", .value = 0 },               .{ .name = "TM", .value = @intCast(tm) },
-            .{ .name = "TN", .value = @intCast(tn) },     .{ .name = "SGS", .value = @intCast(sgs) },
-            .{ .name = "HOUT", .value = 0 },              .{ .name = "PER", .value = @intCast(per) },
-            .{ .name = "SK", .value = @intCast(sk) },     self.run(),
+            .{ .name = "K", .value = @intCast(k) },   .{ .name = "N", .value = @intCast(n) },
+            .{ .name = "ACT", .value = 0 },           .{ .name = "HC", .value = 0 },
+            .{ .name = "LOW", .value = 0 },           .{ .name = "TM", .value = @intCast(tm) },
+            .{ .name = "TN", .value = @intCast(tn) }, .{ .name = "SGS", .value = @intCast(sgs) },
+            .{ .name = "HOUT", .value = 0 },          .{ .name = "PER", .value = @intCast(per) },
+            .{ .name = "SK", .value = @intCast(sk) }, self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + tn - 1) / tn, 1, sk }, .group = .{ SIMD_WIDTH * sgs, 1, 1 } };
     }
@@ -485,9 +487,9 @@ pub const Kernels = struct {
     /// 3 the control block.
     pub fn gemmReduce(self: *Kernels, n: usize, sk: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
         const p = try self.get("gemm_reduce", &.{
-            .{ .name = "N", .value = @intCast(n) },         .{ .name = "SK", .value = @intCast(sk) },
-            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "HC", .value = @intCast(hc) },
-            .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "HOUT", .value = @intFromBool(half_out) },
+            .{ .name = "N", .value = @intCast(n) },        .{ .name = "SK", .value = @intCast(sk) },
+            .{ .name = "ACT", .value = @backingInt(act) }, .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },    .{ .name = "HOUT", .value = @intFromBool(half_out) },
             .{ .name = "PER", .value = @intCast(per) },
         });
         return .{ .pipeline = p, .groups = .{ (n / 4 + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
@@ -497,12 +499,12 @@ pub const Kernels = struct {
     /// Buffers: 0 a, 1 the weight, 2 out, 3 the gate rows (`.swiglu`), 4 the control block. The grid's y counts
     /// `tr` rows (QGEMM_ROWS or half).
     pub fn qgemm(self: *Kernels, ty: GgmlType, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize, tr: usize) !Launch {
-        std.debug.assert(k % 64 == 0 and @intFromEnum(act) <= @intFromEnum(Act.swiglu));
+        std.debug.assert(k % 64 == 0 and @backingInt(act) <= @backingInt(Act.swiglu));
         const p = try self.get("qgemm", &.{
-            .{ .name = "TY", .value = @backingInt(ty) },   .{ .name = "K", .value = @intCast(k) },
-            .{ .name = "N", .value = @intCast(n) },        .{ .name = "TR", .value = @intCast(tr) },
-            .{ .name = "NK", .value = MOE_SIMD_STEP },     .{ .name = "HC", .value = @intCast(hc) },
-            .{ .name = "LOW", .value = @intCast(low) },    .{ .name = "ACT", .value = @intFromEnum(act) },
+            .{ .name = "TY", .value = @backingInt(ty) },          .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },               .{ .name = "TR", .value = @intCast(tr) },
+            .{ .name = "NK", .value = MOE_SIMD_STEP },            .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },           .{ .name = "ACT", .value = @backingInt(act) },
             .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
         });
         return .{ .pipeline = p, .groups = .{ (n + 63) / 64, 1, 1 }, .group = .{ 128, 1, 1 } };
@@ -522,10 +524,10 @@ pub const Kernels = struct {
         const cols: usize = if (pair) 32 else 64;
         const shape: Macro = if (tile <= MOE_SIMD_TILE_ROWS) .{ .name = "NK", .value = MOE_SIMD_STEP } else self.run();
         const p = try self.get("moe_gather", &.{
-            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
-            .{ .name = "N", .value = @intCast(n) },      .{ .name = "EXPERTS", .value = @intCast(experts) },
-            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
-            .{ .name = "TR", .value = @intCast(tile) },  shape,
+            .{ .name = "TY", .value = @backingInt(ty) },   .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },        .{ .name = "EXPERTS", .value = @intCast(experts) },
+            .{ .name = "ACT", .value = @backingInt(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
+            .{ .name = "TR", .value = @intCast(tile) },    shape,
         });
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
     }
@@ -568,13 +570,11 @@ pub const Kernels = struct {
         while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > room)) ups /= 2;
         std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums + stagedGridBytes(ty) <= 32 << 10);
         const p = try self.get("dense_tile", &.{
-            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
-            .{ .name = "N", .value = @intCast(n) },      .{ .name = "M", .value = @intCast(m) },
-            .{ .name = "TM", .value = @intCast(tm) },    .{ .name = "SGS", .value = @intCast(split) },
-            .{ .name = "SPLIT", .value = @intFromBool(split > 1) },
-            .{ .name = "LO", .value = @intFromBool(lo) },
-            .{ .name = "UPS", .value = @intCast(ups) },
-            self.run(),
+            .{ .name = "TY", .value = @backingInt(ty) },            .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },                 .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "TM", .value = @intCast(tm) },               .{ .name = "SGS", .value = @intCast(split) },
+            .{ .name = "SPLIT", .value = @intFromBool(split > 1) }, .{ .name = "LO", .value = @intFromBool(lo) },
+            .{ .name = "UPS", .value = @intCast(ups) },             self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ 32 * split, 1, 1 } };
     }

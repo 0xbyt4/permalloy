@@ -184,7 +184,6 @@ extern "c" fn dispatch_group_async_f(group: ?*anyopaque, queue: ?*anyopaque, con
 extern "c" fn dispatch_group_wait(group: ?*anyopaque, timeout: u64) isize;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
-
 test "onlyFile takes the one match, none, or refuses to choose among several" {
     const a = std.testing.allocator;
     const c = struct {
