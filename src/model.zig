@@ -1646,7 +1646,7 @@ pub const Model = struct {
     /// A decode forward leaves each row's update of GatedDeltaNet's state, not the state after each row (`State.log`).
     /// The outputs are the same bits. OPENMX_GDN_LAZY=0 (bench) turns it off; in a variant of OPENMX_AB, for its forward. `settle` puts a state together (`copyState`).
     gdn_lazy: bool = false,
-    settle: ?metal.Pipeline = null,
+    settle: ?kernels.Launch = null,
     settle_ctl: ?Buf = null,
     /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
     /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
@@ -2354,10 +2354,9 @@ pub const Model = struct {
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = md.dev.commands();
-            cmds.setBuffer(wt.buf, wt.off, 0);
-            cmds.setBuffer(buf, 0, 1);
-            cmds.launch(try md.ker.mxPack(wt.ty, wt.k, wt.rows));
+            const encoded = cmds.launch(try md.ker.mxPack(wt.ty, wt.k, wt.rows), &.{ .{ .buf = .{ wt.buf, wt.off } }, .of(buf) });
             cmds.commit();
+            try encoded;
             try cmds.wait();
             gop.value_ptr.* = buf;
             md.mx_bytes += size;
@@ -2412,14 +2411,12 @@ pub const Model = struct {
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = d.commands();
-            cmds.setBuffer(wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k), 0);
-            cmds.setBuffer(floats, 0, 1);
-            cmds.launch(try md.ker.dequant(wt.ty, n * wt.k));
+            const floated = cmds.launch(try md.ker.dequant(wt.ty, n * wt.k), &.{ .{ .buf = .{ wt.buf, wt.off + row * kernels.rowBytes(wt.ty, wt.k) } }, .of(floats) });
             cmds.barrier();
-            cmds.setBuffer(floats, 0, 0);
-            cmds.setBuffer(s.coarse, kernels.Kernels.coarseBytes(wt.k, row), 1);
-            cmds.launch(try md.ker.coarsePack(wt.k, n));
+            const coarsened = cmds.launch(try md.ker.coarsePack(wt.k, n), &.{ .of(floats), .{ .buf = .{ s.coarse, kernels.Kernels.coarseBytes(wt.k, row) } } });
             cmds.commit();
+            try floated;
+            try coarsened;
             try cmds.wait();
         }
         md.screen = s;
@@ -2485,7 +2482,14 @@ pub const Model = struct {
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
 
+        /// Every step comes through here: an error if its kernel declares a buffer that `binds` leaves out.
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
+            var bound: u32 = 0;
+            for (binds) |bind| bound |= @as(u32, 1) << @intCast(bind.index);
+            launch.pipeline.check(bound, launch.group) catch |e| {
+                std.debug.print("in the step {s}{s} of a forward of {d} rows\n", .{ b.prefix, name, b.m });
+                return e;
+            };
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
             b.halved = null;
         }
@@ -2499,7 +2503,6 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(p.id == null or group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -2799,9 +2802,10 @@ pub const Model = struct {
                 sl(8, .log, index * hp.gdnLogBytes()),
             };
             // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
-            // one. The sums go in another order, so not in the exact profile.
+            // one. The sums go in another order, so not in the exact profile. Nor where the GPU does not hold its threadgroup.
             const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
-            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
+            const ranked: ?kernels.Launch = if (rank) try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4) else null;
+            if (ranked != null and (ranked.?.pipeline.id == null or ranked.?.pipeline.holds(ranked.?.group))) try b.add("gdn_step", ranked.?, &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
@@ -3302,7 +3306,8 @@ pub const Model = struct {
         const specials = md.hp.vocab - special_from;
         var l: Links = undefined;
         l.pick = try md.ker.get("draft_pick", &.{ mac("DIM", row / 2), mac("STEPS", link_steps), mac("CANDS", sample_cands), mac("KEEP", md.head_keep) });
-        if (l.pick.maxThreads() < wide) return;
+        if (!l.pick.holds(.{ wide, 1, 1 })) return;
+        try l.pick.check(metal.Arg.mask(md.pickArgs()), .{ wide, 1, 1 });
         for (&l.ctl) |*c| c.* = try md.dev.hostBuffer(@sizeOf(Ctl));
         l.picks = try md.dev.hostBuffer(l.ctl.len * @sizeOf(Pick));
         l.drawn = try md.dev.hostBuffer((l.ctl.len + 1) * @sizeOf(Drawn));
@@ -3313,6 +3318,11 @@ pub const Model = struct {
         @memcpy(l.embd.bytes()[md.draft_below * row ..][0 .. specials * row], md.embd.data[special_from * row ..][0 .. specials * row]);
         md.links = l;
         md.gpu_chain = true;
+    }
+
+    /// The buffers kernels/draft_pick.metal takes: the places a screen kept are the last.
+    fn pickArgs(md: *const Model) usize {
+        return if (md.head_keep != 0) 11 else 10;
     }
 
     /// `head_screen` for `keep` places, off `screen`'s copy.
@@ -3423,18 +3433,16 @@ pub const Model = struct {
                 if (k == 0) cmds.dispatch(headGrid(step, blocks, sparse), step.launch.group) else cmds.dispatchFrom(l.grids, ((k - 1) * link_steps + i) * 12, step.launch.group);
             }
             cmds.setPipeline(l.pick);
-            cmds.setBuffer(if (md.head_keep != 0) md.head_screen.?.fine else md.scratch.logits, 0, 0);
-            if (md.head_keep != 0) cmds.setBuffer(md.head_screen.?.kept, 0, 10);
-            cmds.setBuffer(st.far, 0, 1);
-            cmds.setBuffer(l.picks, k * @sizeOf(Pick), 2);
-            cmds.setBuffer(l.drawn, (k + 1) * @sizeOf(Drawn), 3);
-            cmds.setBuffer(l.drawn, k * @sizeOf(Drawn), 4);
-            cmds.setBuffer(l.embd, 0, 5);
-            cmds.setBuffer(st.far_embd.?, 0, 6);
-            cmds.setBuffer(md.scratch.embd_rows, row_at, 7);
             const to = k * link_steps * 12;
-            cmds.setBuffer(l.plan, to, 8);
-            cmds.setBuffer(l.grids, k * link_steps * 12, 9);
+            const args = [_]metal.Arg{
+                .of(if (md.head_keep != 0) md.head_screen.?.fine else md.scratch.logits), .of(st.far),
+                .{ .buf = .{ l.picks, k * @sizeOf(Pick) } },                              .{ .buf = .{ l.drawn, (k + 1) * @sizeOf(Drawn) } },
+                .{ .buf = .{ l.drawn, k * @sizeOf(Drawn) } },                             .of(l.embd),
+                .of(st.far_embd.?),                                                       .{ .buf = .{ md.scratch.embd_rows, row_at } },
+                .{ .buf = .{ l.plan, to } },                                              .{ .buf = .{ l.grids, to } },
+                if (md.head_keep != 0) .of(md.head_screen.?.kept) else .none,
+            };
+            cmds.setArgs(args[0..md.pickArgs()]);
             cmds.barrier();
             if (k == 0) cmds.dispatch(.{ 1, 1, 1 }, .{ wide, 1, 1 }) else cmds.dispatchFrom(l.grids, (k * link_steps - 1) * 12, .{ wide, 1, 1 });
             if (k == 0) committed = metal.hostSeconds();
@@ -3556,6 +3564,7 @@ pub const Model = struct {
     }
 
     fn buildEach(md: *Model) !void {
+        try md.makeSettle();
         for (0..Program.count) |i| {
             const p: Program = @fromBackingInt(@intCast(i));
             if (p.drafting() and !md.hp.mtp) continue;
@@ -3595,10 +3604,11 @@ pub const Model = struct {
         for (md.dense_halfs.values()) |*h| {
             h.buf = try md.dev.buffer(h.wt.k * h.wt.rows * 2);
             const l = try md.ker.dequantHalf(h.wt.ty, h.wt.k * h.wt.rows);
-            cmds.setPipeline(l.pipeline);
-            cmds.setBuffer(h.wt.buf, h.wt.off, 0);
-            cmds.setBuffer(h.buf.?, 0, 1);
-            cmds.dispatch(l.groups, l.group);
+            // An encoder must end, whatever became of its dispatches.
+            cmds.launch(l, &.{ .{ .buf = .{ h.wt.buf, h.wt.off } }, .of(h.buf.?) }) catch |e| {
+                cmds.commit();
+                return e;
+            };
         }
         cmds.commit();
         try cmds.wait();
@@ -4117,8 +4127,7 @@ pub const Model = struct {
         if (!counted) cmds.commit();
         const idle = md.dev.commands();
         idle.setPipeline(a.pipeline);
-        idle.setBuffer(a.marks[a.turn], 0, 0);
-        idle.setBuffer(a.to, 0, 1);
+        idle.setArgs(&.{ .of(a.marks[a.turn]), .of(a.to) });
         idle.dispatch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         idle.commit();
         a.turn +%= 1;
@@ -4437,24 +4446,33 @@ pub const Model = struct {
         const hp = md.hp;
         const pool = metal.Pool.open();
         defer pool.close();
-        const lanes = gdnLanes(hp);
-        if (md.settle == null) md.settle = try md.ker.get("gdn_settle", &.{
-            mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("LANES", lanes), mac("LOG", gdn_log), mac("SLOT", hp.gdnState() / 4), mac("CONV", hp.gdnBytes() / 4 - hp.nv * hp.dk * hp.dk),
-        });
+        if (md.settle == null) try md.makeSettle();
         if (md.settle_ctl == null) md.settle_ctl = try md.dev.hostBuffer(16);
         md.settle_ctl.?.as(u32)[0..4].* = .{ st.base, st.cur, st.log_at, st.waiting(md.slots) };
         md.dev.publish(md.settle_ctl.?, 0, 16);
         var cmds = md.dev.concurrent();
-        cmds.setPipeline(md.settle.?);
+        const l = md.settle.?;
+        cmds.setPipeline(l.pipeline);
         for (0..hp.gdnState() / hp.gdnBytes()) |i| {
-            cmds.setBuffer(st.gdn, i * hp.gdnBytes(), 0);
-            cmds.setBuffer(st.log, i * hp.gdnLogBytes(), 1);
-            cmds.setBuffer(out, at + i * hp.gdnBytes(), 2);
-            cmds.setBuffer(md.settle_ctl.?, 0, 3);
-            cmds.dispatch(.{ hp.nv + 1, 1, 1 }, .{ hp.dk * lanes, 1, 1 });
+            const args = [settle_args]metal.Arg{ .{ .buf = .{ st.gdn, i * hp.gdnBytes() } }, .{ .buf = .{ st.log, i * hp.gdnLogBytes() } }, .{ .buf = .{ out, at + i * hp.gdnBytes() } }, .of(md.settle_ctl.?) };
+            cmds.setArgs(&args);
+            cmds.dispatch(l.groups, l.group);
         }
         cmds.commit();
         try cmds.wait();
+    }
+
+    const settle_args = 4;
+
+    fn makeSettle(md: *Model) !void {
+        const hp = md.hp;
+        const lanes = gdnLanes(hp);
+        const p = try md.ker.get("gdn_settle", &.{
+            mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("LANES", lanes), mac("LOG", gdn_log), mac("SLOT", hp.gdnState() / 4), mac("CONV", hp.gdnBytes() / 4 - hp.nv * hp.dk * hp.dk),
+        });
+        const group = [3]usize{ hp.dk * lanes, 1, 1 };
+        try p.check(metal.Arg.mask(settle_args), group);
+        md.settle = .{ .pipeline = p, .groups = .{ hp.nv + 1, 1, 1 }, .group = group };
     }
 
     /// The recurrent state a chunk forward left for its `keep` row.

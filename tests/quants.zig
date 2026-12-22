@@ -54,9 +54,11 @@ const Gpu = struct {
     /// Runs one launch over `bufs` (bound in order, at `offsets`) and waits.
     fn run(g: *Gpu, l: kernels.Launch, bufs: []const metal.Buffer, offsets: []const usize) !void {
         const c = g.dev.commands();
-        for (bufs, offsets, 0..) |b, off, i| c.setBuffer(b, off, i);
-        c.launch(l);
+        var args: [31]metal.Arg = undefined;
+        for (bufs, offsets, args[0..bufs.len]) |b, off, *arg| arg.* = .{ .buf = .{ b, off } };
+        const encoded = c.launch(l, args[0..bufs.len]);
         c.commit();
+        try encoded;
         try c.wait();
     }
 };
@@ -2665,6 +2667,26 @@ test "logits that are not finite numbers: draft_screen keeps no place, draft_pic
             for (b.grids.as(u32)) |v| try std.testing.expectEqual(@as(u32, 0), v);
         }
     }
+}
+
+test "a dispatch that leaves out a buffer its kernel declares, or whose threadgroup the pipeline does not hold, is an error, not a run" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const b = try g.dev.buffer(4096);
+    defer b.deinit();
+    const p = try g.ks.get("keep_awake", &.{.{ .name = "ROUNDS", .value = 1 }});
+    try std.testing.expectEqual(@as(u32, 3), p.buffers);
+    try std.testing.expectEqual(@as(u32, 2), p.writes);
+    const one = kernels.Launch{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try g.run(one, &.{ b, b }, &.{ 0, 16 });
+    try std.testing.expectError(error.KernelBufferUnbound, g.run(one, &.{b}, &.{0}));
+    const c = g.dev.commands();
+    const encoded = c.launch(one, &.{ .none, .of(b) });
+    c.commit();
+    try std.testing.expectError(error.KernelBufferUnbound, encoded);
+    try std.testing.expectError(error.KernelTooLarge, g.run(.{ .pipeline = p, .groups = .{ 1, 1, 1 }, .group = .{ 1 << 20, 1, 1 } }, &.{ b, b }, &.{ 0, 16 }));
 }
 
 test "a weight at 2 bits: the packed values are near the rows, and the matvec multiplies the packed values, for a run of rows too" {

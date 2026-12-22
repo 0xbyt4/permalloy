@@ -5,6 +5,10 @@
 #include "quant.h"
 #include "model.h"
 
+#if M * 8 > HC * 32
+#error a row's 32 outputs are 8 threads' in fours: M rows need as many threads
+#endif
+
 kernel void mx_hc(const device uchar *w [[buffer(0)]], const device float *a [[buffer(1)]],
                   const device float *hn [[buffer(2)]], device float *out [[buffer(3)]], GG_ARGS) {
     MX_STAGE
