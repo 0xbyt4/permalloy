@@ -116,7 +116,8 @@ this:
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
 
-The other parts of the `fast` profile change only how many drafts run and where they come from. The engine
+The other parts of the `fast` profile change only how many drafts run and where they come from. One of them is a
+draft head trained for the pack, if its file is beside the weights ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)). The engine
 verifies every draft. All numbers in [Measurements](#measurements) use the
 `fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
 Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of

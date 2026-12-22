@@ -100,7 +100,8 @@ They write their logs to `/tmp/openmx-*.log`.
 
 `tests/quality.py` measures what the lossy parts of `--profile fast` change, against the exact model.
 It uses the bench build (`./build.sh bench`, `out/openmx-bench`).
-`python3 -I tests/test_quality.py` tests its arithmetic without a model.
+`python3 -I tests/test_quality.py` tests its arithmetic without a model, and `python3 -I tests/test_draft_head.py` the
+files that `tools/draft_head.py` reads and writes.
 
 | Command | What it measures |
 |---|---|
