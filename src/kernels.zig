@@ -378,6 +378,18 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
     }
 
+    /// GatedDeltaNet's step off the base and the log (kernels/gdn_rank.metal), for `m` rows of `xs` floats and a state of
+    /// `slot` floats: gdn_step's buffers. It takes key dims in whole simdgroups of vectors, and a simdgroup a key held.
+    pub fn gdnRank(self: *Kernels, nk: usize, nv: usize, dk: usize, xs: usize, m: usize, slot: usize) !Launch {
+        std.debug.assert(dk % 128 == 0);
+        const p = try self.get("gdn_rank", &.{
+            .{ .name = "NK", .value = @intCast(nk) }, .{ .name = "NV", .value = @intCast(nv) }, .{ .name = "DK", .value = @intCast(dk) },
+            .{ .name = "XS", .value = @intCast(xs) }, .{ .name = "M", .value = @intCast(m) },   .{ .name = "SLOT", .value = @intCast(slot) },
+            .{ .name = "LOG", .value = model.gdn_log }, .{ .name = "KEYS", .value = model.gdn_log_flush - 1 + MATVEC_MAX_ROWS },
+        });
+        return .{ .pipeline = p, .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
+    }
+
     /// `hcMix` of a packed up projection (kernels/mx_hc.metal): the same buffers.
     pub fn mxHc(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
         std.debug.assert(dim % 32 == 0);

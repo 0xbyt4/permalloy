@@ -2621,7 +2621,11 @@ pub const Model = struct {
                 try b.param(4, "ssm_norm.weight"), sl(5, .gdn, state), fx(6, s.gdn_out), fx(7, b.ctl),
                 sl(8, .log, index * hp.gdnLogBytes()),
             };
-            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
+            // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
+            // one. The sums go in another order, so not in the exact profile.
+            const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
+            if (rank) try b.add("gdn_step", try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4), &step_binds) else
+                try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0 .. if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
         }
 
