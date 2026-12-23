@@ -1464,6 +1464,17 @@ fn dropped(kind: u8, layer: usize) bool {
     return false;
 }
 
+/// The experts a row runs in layer `layer`: `most`, or what OPENMX_LAYER_PICKS ("17:4,*:6", the first that fits) says.
+fn layerPicks(layer: usize, most: usize) usize {
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_LAYER_PICKS") orelse return most), ',');
+    while (it.next()) |p| {
+        const colon = std.mem.indexOfScalar(u8, p, ':') orelse continue;
+        if (p[0] != '*' and (std.fmt.parseInt(usize, p[0..colon], 10) catch continue) != layer) continue;
+        return std.math.clamp(std.fmt.parseInt(usize, p[colon + 1 ..], 10) catch continue, 1, most);
+    }
+    return most;
+}
+
 /// Whether a knob is set to 0.
 fn turnedOff(comptime name: [:0]const u8) bool {
     return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
@@ -1785,6 +1796,7 @@ pub const Drawn = extern struct {
     more: u32,
     run: f32,
     kept: u32,
+    wide: u32,
     ids: [sample_cands]u32,
     p: [sample_cands]f32,
 };
@@ -3003,11 +3015,16 @@ pub const Model = struct {
         if (bytes > 0) std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
     }
 
-    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more, packed
-    /// at load beside the file's, or null.
+    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
+    /// (OPENMX_BANK_IQ2: an IQ2 bank), packed at load beside the file's, or null.
     fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
         if (wt.banked) return wt;
-        const from = std.fmt.parseInt(usize, std.mem.span(knob("OPENMX_BANK") orelse return null), 10) catch 1;
+        const all = knob("OPENMX_BANK") orelse return null;
+        const own = switch (wt.ty) {
+            .iq2_xxs, .iq2_xs, .iq2_s => knob("OPENMX_BANK_IQ2"),
+            else => null,
+        };
+        const from = std.fmt.parseInt(usize, std.mem.span(own orelse all), 10) catch 1;
         if (from == 0 or m > max_rows or m < from or !md.ker.banks(wt.ty, wt.k, wt.rows / md.hp.experts, md.hp.picks)) return null;
         const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = 0 };
         if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
@@ -4468,6 +4485,8 @@ pub const Model = struct {
             }
             if (!dropped('m', layer)) {
                 try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", pending);
+                // Behind `hcRead`, which adds the block before this one with the picks that one had.
+                b.picks = layerPicks(layer, hp.picks);
                 try b.moe();
                 pending = true;
             }

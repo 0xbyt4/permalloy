@@ -13,6 +13,10 @@ const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
 var lenient_tv_knob: ?f32 = null;
+var blend_knob: f32 = 0;
+var bend_knob: f32 = 0;
+var keep_repeats_knob: usize = 2;
+var mix_knob: [8]f32 = @splat(0);
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -20,6 +24,13 @@ fn readKnobs() void {
     knobs_read = true;
     if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+    if (knob("OPENMX_BLEND")) |t| blend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
+    if (knob("OPENMX_KEEP_REPEATS")) |t| keep_repeats_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 2;
+    if (knob("OPENMX_BEND")) |t| bend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
+    if (knob("OPENMX_MIX")) |t| {
+        var parts = std.mem.splitScalar(u8, std.mem.span(t), ',');
+        for (&mix_knob, 0..) |*m, i| m.* = if (parts.next()) |v| std.fmt.parseFloat(f32, v) catch 0 else mix_knob[i -| 1];
+    }
     if (knob("OPENMX_LENIENT_TV")) |t| {
         // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
         const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
@@ -53,6 +64,23 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
+/// OPENMX_MIX=a,b,.. (bench, lossy): the share of q in the distribution that a row with the run's first, second, ..
+/// draft behind it draws from, the last one for the rest (`mixIn`). Not where `share` is exact
+/// for a repeat of the text.
+pub fn mixAt(row: usize, run: usize) f32 {
+    readKnobs();
+    const least = repeatRun();
+    if (least != 0 and run >= least) return 0;
+    return mix_knob[@min(row, mix_knob.len - 1)];
+}
+
+/// Whether a row's distribution is bent towards the draft's (OPENMX_BEND): not where the draft goes on with a repeat of
+/// the text of `run` tokens or more, as there it would feed a loop.
+pub fn bendsAt(run: usize) bool {
+    const least = repeatRun();
+    return least == 0 or run < least;
+}
+
 /// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or OPENMX_LENIENT (bench) where
 /// that is set.
 fn lenient() f32 {
@@ -78,6 +106,12 @@ pub const Sampler = struct {
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
     order: []const Stage = &default_order,
+    /// The draft's distribution's share in what `speculateAt` draws from (`mixIn`); 0: the row's own alone.
+    mix: f32 = 0,
+    /// The text up to the row, its own token included, for `repeating`: read only where `mix` or `bends` is on.
+    said: []const u32 = &.{},
+    /// Whether OPENMX_BEND applies to the row (`bendsAt`).
+    bends: bool = false,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
     bias: []const Bias = &.{},
@@ -141,11 +175,13 @@ pub const Sampler = struct {
         const cands = self.adjusted(raw, history, &buf);
         if (cands.len == 0) {
             q.n = 0;
+            q.wide = 0;
             return;
         }
         var p: [max_cands]f32 = undefined;
         const n = self.dist(cands, null, &p);
         q.n = n;
+        q.wide = 0;
         for (cands[0..n], p[0..n], q.ids[0..n], q.p[0..n]) |c, w, *id, *qp| {
             id.* = c.id;
             qp.* = w;
@@ -241,6 +277,12 @@ pub const Sampler = struct {
         const q_draft = q.of(draft_id);
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
+        // Not where the draft is the text's own (q all on one token), nor at temperature 0.
+        readKnobs();
+        if (blend_knob > 0 and @max(q.n, q.wide) > 1 and n > 1) blend(cands[0..n], p[0..n], q, blend_knob);
+        // As lenient acceptance, not where the draft goes on with a repeat of the text (`share` is 1 there).
+        if (bend_knob > 1 and q.n > 1 and n > 1 and self.bends) bend(cands[0..n], p[0..n], q, bend_knob, repeating(self.said, cands[0..n], keep_repeats_knob));
+        if (self.mix > 0 and @max(q.n, q.wide) > 1 and n > 1) mixIn(cands[0..n], p[0..n], q, self.mix, repeating(self.said, cands[0..n], keep_repeats_knob));
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
@@ -462,6 +504,8 @@ fn boundedStand(cands: []const Cand, p: []const f32, q: *const Proposal, at: usi
 /// The distribution a draft was drawn from: the tokens it could have been and their chances.
 pub const Proposal = struct {
     n: usize = 0,
+    /// The tokens listed, where the drafter gave more than it drew from: those the chain cut off, on the same scale.
+    wide: usize = 0,
     ids: [max_cands]u32 = undefined,
     p: [max_cands]f32 = undefined,
 
@@ -477,12 +521,169 @@ pub const Proposal = struct {
         for (q.ids[0..q.n], q.p[0..q.n]) |i, w| if (i == id) return w;
         return 0;
     }
+
+    /// q's weight of `id` where the chain's cut does not count, never 0: for a token not listed, half the least listed.
+    fn weight(q: *const Proposal, id: u32) f32 {
+        const n = @max(q.n, q.wide);
+        var least: f32 = 1;
+        for (q.ids[0..n], q.p[0..n]) |i, w| {
+            if (i == id and w > 0) return w;
+            if (w > 0) least = @min(least, w);
+        }
+        return @max(least / 2, 1e-12);
+    }
 };
+
+/// p becomes (1 - a g) p + a q over the tokens p keeps, g their share of q: a mean of two predictors, whose errors are
+/// partly their own. A token that p's chain cut off gets nothing, and a row that p gives to one token stays as it is.
+/// The draft is then held to the mixture by the exact rule. On held-out human text a = 0.3 lowers the loss a token.
+fn mixIn(cands: []const Cand, p: []f32, q: *const Proposal, a: f32, kept: Repeats) void {
+    var got: f32 = 0;
+    var mass: f32 = 0;
+    for (cands, p, 0..) |c, w, i| if (!kept.isSet(i)) {
+        got += q.of(c.id);
+        mass += w;
+    };
+    if (got <= 0 or mass <= 0) return;
+    // The draft's part moves only what the other candidates have.
+    const by = @min(1, a * got / mass);
+    for (cands, p, 0..) |c, *w, i| if (!kept.isSet(i)) {
+        w.* = (1 - by) * w.* + by * mass / got * q.of(c.id);
+    };
+}
+
+const Repeats = std.StaticBitSet(max_cands);
+
+/// The candidates that went on from the last `n` tokens of `said` where they stood before. The draft head likes a repeat
+/// more than the model does, so a rule that lends the draft's distribution weight feeds loops: these keep the chance
+/// that the model gives them. 0: none.
+fn repeating(said: []const u32, cands: []const Cand, n: usize) Repeats {
+    var out: Repeats = .empty;
+    if (n == 0 or said.len <= n) return out;
+    const tail = said[said.len - n ..];
+    var from: usize = 0;
+    while (std.mem.indexOfScalarPos(u32, said[0 .. said.len - 1], from, tail[n - 1])) |at| : (from = at + 1) {
+        if (at + 1 < n or !std.mem.eql(u32, said[at + 1 - n .. at + 1], tail)) continue;
+        for (cands, 0..) |c, i| if (c.id == said[at + 1]) out.set(i);
+    }
+    return out;
+}
+
+/// OPENMX_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that makes it sum to 1.
+/// Of all distributions this one gives the draft the most chance to stand, sum min(p', q), for its distance KL(p' || p):
+/// where p' < q a token's gain is the same per unit, so p' / p is one constant there (c k), and another where p' > q (c).
+/// No token gets more than k times its chance under p, and one that p gives nothing stays at nothing. The draft is then
+/// held to p' by the exact rule.
+fn bend(cands: []const Cand, p: []f32, q: *const Proposal, k: f32, kept: Repeats) void {
+    var qs: [max_cands]f32 = undefined;
+    var ps: [max_cands]f32 = undefined;
+    // The kept candidates are out of it, and the others share what p gives them.
+    var mass: f32 = 0;
+    for (cands, p, qs[0..cands.len], ps[0..cands.len], 0..) |c, w, *d, *o, i| {
+        d.* = if (kept.isSet(i)) 0 else q.of(c.id);
+        o.* = if (kept.isSet(i)) 0 else w;
+        mass += o.*;
+    }
+    if (mass <= 0) return;
+    var lo = 1 / k;
+    var hi: f32 = 1;
+    for (0..24) |_| {
+        const c = (lo + hi) / 2;
+        var sum: f32 = 0;
+        for (ps[0..p.len], qs[0..p.len]) |w, d| sum += @min(@max(d, c * w), c * k * w);
+        if (sum > mass) hi = c else lo = c;
+    }
+    var sum: f32 = 0;
+    for (ps[0..p.len], qs[0..p.len]) |*w, d| {
+        w.* = @min(@max(d, lo * w.*), lo * k * w.*);
+        sum += w.*;
+    }
+    for (p, ps[0..p.len], 0..) |*w, o, i| if (!kept.isSet(i)) {
+        w.* = o * mass / sum;
+    };
+}
+
+/// OPENMX_BLEND (bench, lossy): the row's distribution becomes p^(1 - by) q^by, normed over the tokens p keeps. Two
+/// predictors' product, not a favour to the draft: the draft is then held to all of it by the exact rule.
+fn blend(cands: []const Cand, p: []f32, q: *const Proposal, by: f32) void {
+    var total: f32 = 0;
+    for (cands, p) |c, *w| {
+        w.* = @exp((1 - by) * @log(@max(w.*, 1e-30)) + by * @log(q.weight(c.id)));
+        total += w.*;
+    }
+    for (p) |*w| w.* /= total;
+}
 
 fn testCands(comptime n: usize, step: f32) [n]Cand {
     var out: [n]Cand = undefined;
     for (&out, 0..) |*c, i| c.* = .{ .id = @intCast(i), .logit = -step * @as(f32, @floatFromInt(i)) };
     return out;
+}
+
+test "the candidates that repeat the text keep the model's chance under a mixture and a bend" {
+    const cands = testCands(4, 1);
+    // "7 8" stood before 0 and before 2, and 8 behind another token before 3.
+    const said = [_]u32{ 7, 8, 0, 7, 8, 2, 5, 8, 3, 7, 8 };
+    const kept = repeating(&said, &cands, 2);
+    for ([_]bool{ true, false, true, false }, 0..) |want, i| try std.testing.expectEqual(want, kept.isSet(i));
+    try std.testing.expectEqual(@as(usize, 0), repeating(&said, &cands, 0).count());
+    try std.testing.expectEqual(@as(usize, 0), repeating(said[0..2], &cands, 2).count());
+    try std.testing.expectEqual(@as(usize, 3), repeating(&said, &cands, 1).count());
+    var q = Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 0, 1, 9 };
+    q.p[0..3].* = .{ 0.5, 0.4, 0.1 };
+    const was = [_]f32{ 0.4, 0.2, 0.1, 0.3 };
+    for (0..2) |rule| {
+        var p = was;
+        if (rule == 0) mixIn(&cands, &p, &q, 0.3, kept) else bend(&cands, &p, &q, 1.5, kept);
+        try std.testing.expectEqual(was[0], p[0]);
+        try std.testing.expectEqual(was[2], p[2]);
+        try std.testing.expectApproxEqAbs(0.5, p[1] + p[3], 1e-5);
+        try std.testing.expect(p[1] > 0.22 and p[3] < 0.28);
+    }
+}
+
+test "a mixture keeps p's tokens and its sum, and a row given to one token stays as it is" {
+    const cands = testCands(3, 1);
+    var q = Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 1, 2, 9 };
+    q.p[0..3].* = .{ 0.5, 0.2, 0.3 };
+    var p = [_]f32{ 0.6, 0.3, 0.1 };
+    mixIn(&cands, &p, &q, 0.3, .empty);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), p[0] + p[1] + p[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.79 * 0.3 + 0.3 * 0.5), p[1], 1e-6);
+    var one = [_]f32{1};
+    mixIn(cands[0..1], &one, &q, 0.3, .empty);
+    try std.testing.expectEqual(@as(f32, 1), one[0]);
+}
+
+test "a bent row sums to 1, gives no token over k times its chance, and lets the draft stand more often" {
+    const cands = testCands(4, 1);
+    var q = Proposal{ .n = 4 };
+    q.ids[0..4].* = .{ 1, 2, 3, 9 };
+    q.p[0..4].* = .{ 0.7, 0.1, 0.1, 0.1 };
+    const was = [_]f32{ 0.6, 0.3, 0.1, 0 };
+    var p = was;
+    bend(&cands, &p, &q, 1.5, .empty);
+    var sum: f32 = 0;
+    var exact: f32 = 0;
+    var bent: f32 = 0;
+    for (cands, was, p) |c, a, b| {
+        sum += b;
+        exact += @min(a, q.of(c.id));
+        bent += @min(b, q.of(c.id));
+        try std.testing.expect(b <= 1.5 * a + 1e-6);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-6);
+    try std.testing.expect(bent > exact + 0.05);
+    // Where p and q agree nothing moves.
+    var same = [_]f32{ 0, 0.7, 0.1, 0.1 };
+    for (&same) |*w| w.* /= 0.9;
+    q.p[3] = 0;
+    for (q.p[0..3]) |*w| w.* /= 0.9;
+    const before = same;
+    bend(&cands, &same, &q, 2, .empty);
+    for (before, same) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
 }
 
 test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's" {

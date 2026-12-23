@@ -348,7 +348,7 @@ pub const Kernels = struct {
         const unit: usize = switch (ty) {
             .q8_0, .q4_1, .bf16 => 32,
             .i4 => 128,
-            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
             else => return false,
         };
         return k % unit == 0 and self.dev.matrixUnits() and self.dev.metal41();
@@ -365,6 +365,7 @@ pub const Kernels = struct {
             .q6_k => 192 + 16 + 2,
             .iq4_xs => 128 + 8 + 2,
             .i4 => 128 + 4,
+            .i4s => 128 + 8 + 2,
             else => return 0,
         };
         const nt = mxGroup(ty, n);
@@ -376,7 +377,7 @@ pub const Kernels = struct {
     /// 0.14 ms a forward at 3 to 5 rows; weights of 512 rows and more gained nothing).
     pub fn mxGroup(ty: GgmlType, n: usize) usize {
         return switch (ty) {
-            .q8_0, .q4_1, .q4_k, .i4 => if (n <= MX_FEW_ROWS) 16 else 32,
+            .q8_0, .q4_1, .q4_k, .i4, .i4s => if (n <= MX_FEW_ROWS) 16 else 32,
             else => 32,
         };
     }
@@ -396,7 +397,7 @@ pub const Kernels = struct {
         const want = if (model.knob("OPENMX_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
         const least: usize = switch (ty) {
             .i4 => 128,
-            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
             else => 32,
         };
         var split: usize = 1;
@@ -407,7 +408,7 @@ pub const Kernels = struct {
     /// Steps a packed weight's lanes load in one go (kernels/mx_walk.h MX_AHEAD): a lane then waits for memory half as
     /// often, but keeps twice the weights in registers. Where that was faster on an M5 Pro, over cold weights: 6 bits
     /// (4096 x 2048: 35 to 28 us), iq4 up to 8192 rows (8192 x 2048: 50 to 40 us) and the hyper-connections' few long
-    /// rows (11.2 to 10.4 us). Others lost, up to twice the time. Four steps lost everywhere. The sums are the same.
+    /// rows (11.2 to 10.4 us). Others lost, up to twice the time. Four steps lost everywhere but for i4. The sums are the same. A simdgroup of a split K has at least as many steps.
     /// OPENMX_MX_AHEAD=1 (bench): one step for all.
     fn mxAhead(ty: GgmlType, n: usize) usize {
         if (model.knob("OPENMX_MX_AHEAD")) |v| if (v[0] == '1') return 1;
@@ -416,6 +417,7 @@ pub const Kernels = struct {
             .iq4_xs => if (n <= 8192) 2 else 1,
             .q8_0 => if (n <= MX_FEW_ROWS) 2 else 1,
             .i4 => if (n <= MX_FEW_ROWS) 4 else 1,
+            .i4s => if (n <= MX_FEW_ROWS) 2 else 1,
             else => 1,
         };
     }
@@ -436,7 +438,7 @@ pub const Kernels = struct {
             .{ .name = "ACT", .value = @backingInt(o.act) },                    .{ .name = "PAIR", .value = @intFromBool(o.pair) },
             .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "SPLIT", .value = @intCast(split) },                     .{ .name = "NT", .value = @intCast(nt) },
-            .{ .name = "MX_AHEAD", .value = @intCast(mxAhead(o.ty, o.n)) },
+            .{ .name = "MX_AHEAD", .value = @intCast(@min(mxAhead(o.ty, o.n), o.k / 32 / split)) },
         });
         if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
             .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },

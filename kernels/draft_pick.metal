@@ -40,8 +40,9 @@ struct Drawn {
     uint more;     // a pass follows
     float run;     // the product of the drafts' chances so far
     uint kept;     // the draft goes into the forward
+    uint wide;     // the candidates listed: the `n` it was drawn from, then those that the sampler cut off
     uint ids[CANDS];
-    float p[CANDS];
+    float p[CANDS]; // of the first `n` a share of 1, of the others on the same scale
 };
 
 #if KEEP
@@ -121,6 +122,7 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
     if (tid == 0 && n == 0) {
         out.id = 0;
         out.n = 0;
+        out.wide = 0;
         out.p[0] = 0;
         out.run = 0;
         out.kept = 0;
@@ -164,7 +166,12 @@ kernel void draft_pick(const device float *logits [[buffer(0)]], const device ui
             done = left < 0;
         }
         const float run = before.run * chance;
+        for (uint i = kept; i < n; i++) {
+            out.ids[i] = ID(place[i]);
+            out.p[i] = exp((list[i] - list[0]) / t) / total;
+        }
         out.n = kept;
+        out.wide = n;
         out.id = out.ids[won];
         out.run = run;
         // By the distribution alone, not by the draft drawn from it: so the sampling stays exact.
