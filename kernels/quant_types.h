@@ -187,6 +187,13 @@
 #define BB 66
 #define GG_DEQ deq_i4
 
+#elif TY == 42
+#include "blocks/i4.h"
+#undef BE
+#define BE 256
+#define BB 138
+#define GG_DEQ deq_i4s
+
 #else
 #error "quant.h: no decoder for this TY"
 #endif

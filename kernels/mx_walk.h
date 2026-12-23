@@ -81,6 +81,15 @@ typedef char4 MX_S4;
 #define MX_BITS 4
 typedef int4b_format MX_T;
 typedef uchar4 MX_S4;
+#elif TY == 42
+// 4 bits from -8 up with an 8-bit scale a step and a half a block of 256: the layout of `i4s` (src/quants.zig).
+#define MX_NATIVE 1
+#define MX_KS 32
+#define MX_BLOCK 8
+#define MX_MIN 0
+#define MX_BITS 4
+typedef int4b_format MX_T;
+typedef char4 MX_S4;
 #elif TY == 30
 // Straight off the file's rows: no scales, no packing.
 #define MX_RAW 1
@@ -99,6 +108,8 @@ typedef bfloat MX_T;
 #ifndef MX_RAW
 #define MX_RAW 0
 #endif
+// Integers of 4 bits from -8 up, not from 0.
+#define MX_SIGNED (TY == 40 || TY == 42)
 #ifndef MX_PLAIN
 #define MX_PLAIN 0
 #endif
@@ -351,7 +362,7 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
     MxOp op;
     // 4-bit weights sit in registers as bytes.
 #if MX_NATIVE && MX_BITS == 4
-    typedef metal::conditional_t<TY == 40, int8_t, uint8_t> R;
+    typedef metal::conditional_t<MX_SIGNED, int8_t, uint8_t> R;
 #else
     typedef MX_T R;
 #endif
@@ -428,7 +439,7 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
             for (uint e = 0; e < 4 * MX_RUNS; e++) b[e] = t[u].q[e / 4][e % 4];
 #elif MX_NATIVE
 #pragma unroll
-            for (uint e = 0; e < 4 * MX_RUNS; e++) b[e] = R(TY == 40 ? int((t[u].q[e / 4] >> (4 * (e % 4))) & 15) << 28 >> 28 : int((t[u].q[e / 4] >> (4 * (e % 4))) & 15));
+            for (uint e = 0; e < 4 * MX_RUNS; e++) b[e] = R(MX_SIGNED ? int((t[u].q[e / 4] >> (4 * (e % 4))) & 15) << 28 >> 28 : int((t[u].q[e / 4] >> (4 * (e % 4))) & 15));
 #else
             mx_put(b, t[u].q, t[u].top MX_LUT_USE);
 #endif

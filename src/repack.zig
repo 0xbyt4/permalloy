@@ -15,7 +15,7 @@ pub fn bits(ty: GgmlType) f32 {
 /// Whether `quantize` makes blocks of `ty`.
 pub fn makes(ty: GgmlType) bool {
     return switch (ty) {
-        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16, .bf16, .i4 => true,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16, .bf16, .i4, .i4s => true,
         else => false,
     };
 }
@@ -56,6 +56,30 @@ pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
             const q = levels(128, src[b * 128 ..][0..128], 8);
             std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
             for (out[2..66], 0..) |*o, j| o.* = @as(u4, @bitCast(@as(i4, @intCast(q.q[2 * j])))) | @as(u8, @as(u4, @bitCast(@as(i4, @intCast(q.q[2 * j + 1]))))) << 4;
+        }
+        return;
+    }
+    if (ty == .i4s) {
+        for (0..src.len / 256) |b| {
+            const out = dst[b * bb ..][0..bb];
+            var max: f32 = 0;
+            var ds: [8]f32 = undefined;
+            for (&ds, 0..) |*d, u| {
+                d.* = levels(32, src[b * 256 + 32 * u ..][0..32], 8).d;
+                max = @max(max, @abs(d.*));
+            }
+            const step: f16 = @floatCast(max / 127);
+            std.mem.writeInt(u16, out[0..2], @bitCast(step), .little);
+            for (ds, 0..) |d, u| {
+                const s: i8 = if (step != 0) @intFromFloat(std.math.clamp(@round(d / @as(f32, step)), -127, 127)) else 0;
+                out[2 + u] = @bitCast(s);
+                const by = @as(f32, step) * @as(f32, @floatFromInt(s));
+                for (out[10 + 16 * u ..][0..16], 0..) |*o, j| {
+                    var two: [2]u4 = undefined;
+                    for (&two, src[b * 256 + 32 * u + 2 * j ..][0..2]) |*q, v| q.* = @bitCast(@as(i4, if (by != 0) @intFromFloat(std.math.clamp(@round(v / by), -8, 7)) else 0));
+                    o.* = two[0] | @as(u8, two[1]) << 4;
+                }
+            }
         }
         return;
     }
@@ -221,7 +245,7 @@ test "a repacked block decodes to its weights within the type's step" {
     var rng = std.Random.DefaultPrng.init(5);
     var x: [32 * 64]f32 = undefined;
     for (&x) |*v| v.* = rng.random().floatNorm(f32) * 0.02;
-    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16, GgmlType.i4 }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005, 0.13 }) |ty, bound| {
+    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16, GgmlType.i4, GgmlType.i4s }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005, 0.13, 0.1 }) |ty, bound| {
         var packed_: [x.len * 2]u8 = undefined;
         const n = x.len / ty.blockElems() * ty.blockBytes();
         quantize(ty, &x, packed_[0..n]);

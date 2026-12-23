@@ -10,6 +10,8 @@ inline uint raw_q(const device uchar *b, uint k) { return b[k / 32 * 34 + 2 + k 
 inline uint raw_q(const device uchar *b, uint k) { return (b[k / 32 * 20 + 4 + k % 16] >> (k % 32 / 16 * 4)) & 15; }
 #elif TY == 40
 inline uint raw_q(const device uchar *b, uint k) { return (b[k / 128 * BB + 2 + k % 128 / 2] >> (4 * (k % 2))) & 15; }
+#elif TY == 42
+inline uint raw_q(const device uchar *b, uint k) { return (b[k / 256 * BB + 10 + k % 256 / 2] >> (4 * (k % 2))) & 15; }
 #elif TY == 12 || TY == 13
 inline uint raw_q(const device uchar *b, uint k) {
     b += k / 256 * BB;
@@ -49,6 +51,8 @@ inline char2 raw_scale(const device uchar *b, uint k) {
     return char2(char(s), char(m));
 #elif TY == 14
     return char2(char(b[192 + k % 256 / 16]), 0);
+#elif TY == 42
+    return char2(char(b[2 + k % 256 / 32]), 0);
 #else
     const uint u = k % 256 / 32;
     return char2(char(int(((b[4 + u / 2] >> (4 * (u & 1))) & 15) | (((b[2 + u / 4] >> (2 * (u & 3))) & 3) << 4)) - 32), 0);
@@ -58,7 +62,7 @@ inline half2 raw_floats(const device uchar *b, uint k) {
     b += k / 256 * BB;
 #if TY == 14
     return half2(*(const device half *)(b + 208), 0.0h);
-#elif TY == 23
+#elif TY == 23 || TY == 42
     return half2(*(const device half *)b, 0.0h);
 #else
     return *(const device half2 *)b;
