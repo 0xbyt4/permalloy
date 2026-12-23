@@ -105,11 +105,11 @@ pub const speed_profile = struct {
     /// times the time of a pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses
     /// 1-3% of the head's drafts there and under 0.5% in the long conversations (OPENMX_TIMING shortlists).
     pub const seen_far: usize = 8;
-    /// The most rows of a wide copy round (`Model.wide`): 0, none. A write_file call that saves a file again ran at
-    /// 506-520 tokens a second with 64 against 197 without, 352 with 32 and 556-581 with 104; replayed turns of a
-    /// tool-calling conversation that quotes its files ran at 144-150 against 133-138, and at 142 with 104 (a break
-    /// loses more rows).
-    pub const wide: usize = 64;
+    /// The most rows of a wide copy round (`Model.wide`): 0, none. How wide a round is comes from how far apart the
+    /// copy's breaks lie (`Slot.wideOut`). Files given back with one name changed (120 to 150 lines, 6 of them, sampled
+    /// at temperature 1) ran at 561 tokens a second with 256 against 465 with 64; a file with a change every ten lines
+    /// or so at 366 against 346, and with 512 no faster. 256 rows of logits take 243 MB, 64 take 61.
+    pub const wide: usize = 256;
     /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
     pub const head_file = true;
     /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`). From 4 rows on
