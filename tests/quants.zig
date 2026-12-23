@@ -2867,7 +2867,25 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         // A hyper-connection's rank is 256: the first of the same bytes.
         try weights.append(gpa, .{ .ty = ty, .k = if (hc) 256 else k, .rows = rows, .data = bytes, .hc = hc });
     };
-    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, 4, k, true));
+    var banks: std.ArrayList(openmx.units.Bank) = .empty;
+    defer banks.deinit(gpa);
+    defer for (banks.items) |b| {
+        gpa.free(b.data);
+        if (b.up) |u| gpa.free(u);
+    };
+    inline for (.{ GgmlType.iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for ([_]bool{ true, false }) |pair| {
+        const bk: usize = if (pair) 2048 else 512;
+        const rows = 11 * 32;
+        const ref = try gpa.alloc(f32, bk * rows);
+        defer gpa.free(ref);
+        var halves: [2][]u8 = undefined;
+        for (halves[0 .. 1 + @as(usize, @intFromBool(pair))]) |*h| {
+            h.* = try gpa.alloc(u8, kernels.rowBytes(ty, bk) * rows);
+            try makeWeight(ty, prng.random(), bk, rows, h.*, ref);
+        }
+        try banks.append(gpa, .{ .ty = ty, .k = bk, .data = halves[0], .up = if (pair) halves[1] else null });
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, banks.items, 4, k, true));
 
     // Each kernel with the elements of its result read in another order: the sources are the engine's but for that.
     for ([_]struct { file: []const u8, from: []const u8, to: []const u8, name: []const u8 }{
@@ -2875,13 +2893,14 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         .{ .file = "gemm.metal", .from = "uint(at[0])", .to = "(uint(at[0]) ^ 4)", .name = "a chunk's product" },
         .{ .file = "mx_matvec.metal", .from = "[s.m][s.n] =", .to = "[s.m][s.n ^ 4] =", .name = "q8_0" },
         .{ .file = "mx_hc.metal", .from = "part[sg][s.m][s.n / 4] =", .to = "part[sg][s.m][(s.n / 4) ^ 1] =", .name = "q8_0" },
+        .{ .file = "mx_bank.metal", .from = "[rm[i]][rn[i] * 4] =", .to = "[rm[i]][(rn[i] ^ 1) * 4] =", .name = "a packed gate and up bank" },
     }) |swap| {
         const other = try Gpu.init();
         defer other.deinit();
         const src = try other.ks.source(swap.file);
         try std.testing.expect(std.mem.indexOf(u8, src, swap.from) != null);
         try other.ks.sources.put(other.arena.allocator(), swap.file, try std.mem.replaceOwned(u8, other.arena.allocator(), src, swap.from, swap.to));
-        const found = try openmx.units.differs(gpa, &other.ks, weights.items, 4, k, true);
+        const found = try openmx.units.differs(gpa, &other.ks, weights.items, banks.items, 4, k, true);
         try std.testing.expectEqualStrings(swap.name, found orelse "none");
     }
 }
