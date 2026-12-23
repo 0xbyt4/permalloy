@@ -1783,6 +1783,7 @@ pub const Drawn = extern struct {
     more: u32,
     run: f32,
     kept: u32,
+    wide: u32,
     ids: [sample_cands]u32,
     p: [sample_cands]f32,
 };

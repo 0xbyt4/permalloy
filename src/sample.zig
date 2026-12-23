@@ -13,6 +13,8 @@ const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
 var lenient_tv_knob: ?f32 = null;
+var blend_knob: f32 = 0;
+var mix_knob: [8]f32 = @splat(0);
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -20,6 +22,11 @@ fn readKnobs() void {
     knobs_read = true;
     if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+    if (knob("OPENMX_BLEND")) |t| blend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
+    if (knob("OPENMX_MIX")) |t| {
+        var parts = std.mem.splitScalar(u8, std.mem.span(t), ',');
+        for (&mix_knob, 0..) |*m, i| m.* = if (parts.next()) |v| std.fmt.parseFloat(f32, v) catch 0 else mix_knob[i -| 1];
+    }
     if (knob("OPENMX_LENIENT_TV")) |t| {
         // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
         const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
@@ -53,6 +60,16 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
+/// OPENMX_MIX=a,b,.. (bench, lossy): the share of q in the distribution that a row with the run's first, second, ..
+/// draft behind it draws from, the last one for the rest: (1 - a) p + a q (`Sampler.mix`). Not where `share` is exact
+/// for a repeat of the text.
+pub fn mixAt(row: usize, run: usize) f32 {
+    readKnobs();
+    const least = repeatRun();
+    if (least != 0 and run >= least) return 0;
+    return mix_knob[@min(row, mix_knob.len - 1)];
+}
+
 /// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or OPENMX_LENIENT (bench) where
 /// that is set.
 fn lenient() f32 {
@@ -78,6 +95,9 @@ pub const Sampler = struct {
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
     order: []const Stage = &default_order,
+    /// The draft's distribution's share a in what `speculateAt` draws from, (1 - a) p + a q: the exact rule for that
+    /// mixture lets the draft stand with chance min(1, a + (1 - a) p / q), and what is left after a fall is p's own.
+    mix: f32 = 0,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
     bias: []const Bias = &.{},
@@ -141,11 +161,13 @@ pub const Sampler = struct {
         const cands = self.adjusted(raw, history, &buf);
         if (cands.len == 0) {
             q.n = 0;
+            q.wide = 0;
             return;
         }
         var p: [max_cands]f32 = undefined;
         const n = self.dist(cands, null, &p);
         q.n = n;
+        q.wide = 0;
         for (cands[0..n], p[0..n], q.ids[0..n], q.p[0..n]) |c, w, *id, *qp| {
             id.* = c.id;
             qp.* = w;
@@ -241,6 +263,16 @@ pub const Sampler = struct {
         const q_draft = q.of(draft_id);
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
+        // Not where the draft is the text's own (q all on one token), nor at temperature 0.
+        readKnobs();
+        if (blend_knob > 0 and @max(q.n, q.wide) > 1 and n > 1) blend(cands[0..n], p[0..n], q, blend_knob);
+        if (self.mix > 0 and @max(q.n, q.wide) > 1) if (at orelse for (cands, 0..) |c, i| {
+            if (c.id == draft_id) break i;
+        } else null) |i| {
+            const w = if (at != null) p[i] else 0;
+            if (self.rng.random().float(f32) < self.mix + (1 - self.mix) * w / q_draft) return i;
+            return self.rejected(cands[0..n], p[0..n], q, at);
+        };
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
@@ -462,6 +494,8 @@ fn boundedStand(cands: []const Cand, p: []const f32, q: *const Proposal, at: usi
 /// The distribution a draft was drawn from: the tokens it could have been and their chances.
 pub const Proposal = struct {
     n: usize = 0,
+    /// The tokens listed, where the drafter gave more than it drew from: those the chain cut off, on the same scale.
+    wide: usize = 0,
     ids: [max_cands]u32 = undefined,
     p: [max_cands]f32 = undefined,
 
@@ -477,7 +511,29 @@ pub const Proposal = struct {
         for (q.ids[0..q.n], q.p[0..q.n]) |i, w| if (i == id) return w;
         return 0;
     }
+
+    /// q's weight of `id` where the chain's cut does not count, never 0: for a token not listed, half the least listed.
+    fn weight(q: *const Proposal, id: u32) f32 {
+        const n = @max(q.n, q.wide);
+        var least: f32 = 1;
+        for (q.ids[0..n], q.p[0..n]) |i, w| {
+            if (i == id and w > 0) return w;
+            if (w > 0) least = @min(least, w);
+        }
+        return @max(least / 2, 1e-12);
+    }
 };
+
+/// OPENMX_BLEND (bench, lossy): the row's distribution becomes p^(1 - by) q^by, normed over the tokens p keeps. Two
+/// predictors' product, not a favour to the draft: the draft is then held to all of it by the exact rule.
+fn blend(cands: []const Cand, p: []f32, q: *const Proposal, by: f32) void {
+    var total: f32 = 0;
+    for (cands, p) |c, *w| {
+        w.* = @exp((1 - by) * @log(@max(w.*, 1e-30)) + by * @log(q.weight(c.id)));
+        total += w.*;
+    }
+    for (p) |*w| w.* /= total;
+}
 
 fn testCands(comptime n: usize, step: f32) [n]Cand {
     var out: [n]Cand = undefined;
