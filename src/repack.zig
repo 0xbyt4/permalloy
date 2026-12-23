@@ -15,7 +15,7 @@ pub fn bits(ty: GgmlType) f32 {
 /// Whether `quantize` makes blocks of `ty`.
 pub fn makes(ty: GgmlType) bool {
     return switch (ty) {
-        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16, .bf16 => true,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .f16, .bf16, .i4 => true,
         else => false,
     };
 }
@@ -50,18 +50,27 @@ pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
         for (src, 0..) |v, i| std.mem.writeInt(u16, dst[2 * i ..][0..2], bf16Bits(v), .little);
         return;
     }
+    if (ty == .i4) {
+        for (0..src.len / 128) |b| {
+            const out = dst[b * bb ..][0..bb];
+            const q = levels(128, src[b * 128 ..][0..128], 8);
+            std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
+            for (out[2..66], 0..) |*o, j| o.* = @as(u4, @bitCast(@as(i4, @intCast(q.q[2 * j])))) | @as(u8, @as(u4, @bitCast(@as(i4, @intCast(q.q[2 * j + 1]))))) << 4;
+        }
+        return;
+    }
     var i: usize = 0;
     while (i < src.len / 32) : (i += 1) {
         const x = src[i * 32 ..][0..32];
         const out = dst[i * bb ..][0..bb];
         switch (ty) {
             .q4_0 => {
-                const q = levels(x, 8);
+                const q = levels(32, x, 8);
                 std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
                 for (out[2..18], 0..) |*b, j| b.* = @as(u8, @intCast(q.q[j] + 8)) | (@as(u8, @intCast(q.q[j + 16] + 8)) << 4);
             },
             .q5_0 => {
-                const q = levels(x, 16);
+                const q = levels(32, x, 16);
                 std.mem.writeInt(u16, out[0..2], @bitCast(q.d), .little);
                 var qh: u32 = 0;
                 for (out[6..22], 0..) |*b, j| {
@@ -104,25 +113,28 @@ pub fn quantize(ty: GgmlType, src: []const f32, dst: []u8) void {
     }
 }
 
-const Levels = struct { d: f16, q: [32]i8 };
+fn Levels(comptime n: usize) type {
+    return struct { d: f16, q: [n]i8 };
+}
 
-/// 32 weights as d * q, q in [-half, half): the scale of least squared error among those that put the weight
+/// `n` weights as d * q, q in [-half, half): the scale of least squared error among those that put the weight
 /// largest in magnitude between 0.8 and 1.2 of the range's end, each refitted to its own levels.
-fn levels(x: *const [32]f32, half: f32) Levels {
+fn levels(comptime n: usize, x: *const [n]f32, half: f32) Levels(n) {
     var amax: f32 = 0;
     var max: f32 = 0;
     for (x) |v| if (@abs(v) > amax) {
         amax = @abs(v);
         max = v;
     };
-    var out = Levels{ .d = 0, .q = @splat(0) };
+    var out = Levels(n){ .d = 0, .q = @splat(0) };
     if (amax == 0) return out;
     var best = std.math.inf(f32);
-    var step: i32 = -4;
-    while (step <= 4) : (step += 1) {
+    // 128 weights have a larger largest one: more of the best scales cut it.
+    var step: i32 = if (n > 32) -2 else -4;
+    while (step <= @as(i32, if (n > 32) 14 else 4)) : (step += 1) {
         // The largest weight at the range's wider end, -half, or as far past or short of it as `step` says.
         const inv = -half * (1 + 0.05 * @as(f32, @floatFromInt(step))) / max;
-        var q: [32]i8 = undefined;
+        var q: [n]i8 = undefined;
         var xq: f32 = 0;
         var qq: f32 = 0;
         for (x, &q) |v, *l| {
@@ -209,7 +221,7 @@ test "a repacked block decodes to its weights within the type's step" {
     var rng = std.Random.DefaultPrng.init(5);
     var x: [32 * 64]f32 = undefined;
     for (&x) |*v| v.* = rng.random().floatNorm(f32) * 0.02;
-    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16 }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005 }) |ty, bound| {
+    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16, GgmlType.i4 }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005, 0.13 }) |ty, bound| {
         var packed_: [x.len * 2]u8 = undefined;
         const n = x.len / ty.blockElems() * ty.blockBytes();
         quantize(ty, &x, packed_[0..n]);

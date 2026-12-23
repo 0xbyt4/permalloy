@@ -2318,6 +2318,7 @@ pub const Model = struct {
         try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         if (patch) |p| try md.trainedMatrices(p);
+        if (knob("OPENMX_WEIGHTS")) |v| try md.otherWeights(std.mem.span(v));
         try md.loadParams();
         if (patch) |p| try md.trainedNorms(p);
         loadPhase("params", &phase);
@@ -2369,6 +2370,10 @@ pub const Model = struct {
         .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
         .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
         .{ .name = "out", .leaves = &.{"output.weight"} },
+        .{ .name = "qkv", .leaves = &.{"attn_qkv_gate.weight"} },
+        .{ .name = "q", .leaves = &.{"attn_q.weight"} },
+        .{ .name = "ssm", .leaves = &.{"ssm_out.weight"} },
+        .{ .name = "attnout", .leaves = &.{"attn_output.weight"} },
     };
 
     /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, what `spec` makes of it
@@ -2496,7 +2501,8 @@ pub const Model = struct {
 
     /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
     /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
-    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
+    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it), qkv and ssm (linear
+    /// attention's two large ones), q and attnout (full attention's query and output). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
     /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
     /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
@@ -2605,6 +2611,37 @@ pub const Model = struct {
         }
         md.dev.publish(buf, 0, total);
         std.debug.print("draft head: the one trained for this pack, {d:.0} MB\n", .{@as(f64, @floatFromInt(total)) / 1e6});
+    }
+
+    /// OPENMX_WEIGHTS (bench): files, separated by commas, whose tensors stand in for the pack's: u32 magic ("OWT1"), u32
+    /// count, then a tensor each: u32 bytes of the name, u32 type, u64 bytes of data, the name, the data.
+    fn otherWeights(md: *Model, list: []const u8) !void {
+        var files = std.mem.tokenizeScalar(u8, list, ',');
+        while (files.next()) |path| {
+            const bytes = try os.readFile(md.gpa, path);
+            defer md.gpa.free(bytes);
+            if (bytes.len < 8 or std.mem.readInt(u32, bytes[0..4], .little) != 0x3154574f) return error.BadWeights;
+            const buf = try md.dev.hostBuffer(bytes.len + 64 * @as(usize, std.mem.readInt(u32, bytes[4..8], .little)));
+            var from: usize = 8;
+            var at: usize = 0;
+            var was: usize = 0;
+            for (0..std.mem.readInt(u32, bytes[4..8], .little)) |_| {
+                const n: usize = std.mem.readInt(u32, bytes[from..][0..4], .little);
+                const ty: quants.GgmlType = @enumFromInt(std.mem.readInt(u32, bytes[from + 4 ..][0..4], .little));
+                const len: usize = @intCast(std.mem.readInt(u64, bytes[from + 8 ..][0..8], .little));
+                const name = bytes[from + 16 ..][0..n];
+                const own = md.file.tensors.getEntry(name) orelse return error.BadWeights;
+                const elems: usize = @intCast(own.value_ptr.elems());
+                if (len != elems / ty.blockElems() * ty.blockBytes()) return error.BadWeights;
+                @memcpy(buf.bytes()[at..][0..len], bytes[from + 16 + n ..][0..len]);
+                try md.repacked.put(md.gpa, own.key_ptr.*, .{ .buf = buf, .off = at, .ty = ty });
+                was += own.value_ptr.data.len;
+                at += (len + 63) / 64 * 64;
+                from += 16 + n + len;
+            }
+            md.dev.publish(buf, 0, at);
+            std.debug.print("weights of {s}: {d:.1} MB for {d:.1} MB\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(at)) / 1e6, @as(f64, @floatFromInt(was)) / 1e6 });
+        }
     }
 
     fn headPath(buf: []u8, path: []const u8) ![]const u8 {

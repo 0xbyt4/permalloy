@@ -11,7 +11,9 @@ const gpa = std.testing.allocator;
 
 const quantized = [_]GgmlType{ .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs, .iq1_s, .iq1_m };
 const floats = [_]GgmlType{ .f32, .f16, .bf16 };
-const all_types = quantized ++ floats;
+/// The engine's own type: no ggml output to hold it to, any bytes with a scale of a fair size are a block of it.
+const own_types = [_]GgmlType{.i4};
+const all_types = quantized ++ floats ++ own_types;
 
 /// A fixture is N raw blocks followed by ggml's own f32 dequant of them.
 fn fixture(comptime ty: GgmlType) struct { blocks: []const u8, want: []const u8 } {
@@ -67,7 +69,10 @@ const Gpu = struct {
 /// `ref` receives the CPU reference.
 fn makeWeight(comptime ty: GgmlType, rng: std.Random, k: usize, rows: usize, bytes: []u8, ref: []f32) !void {
     const bb = ty.blockBytes();
-    if (comptime ty.isQuantized()) {
+    if (ty == .i4) {
+        rng.bytes(bytes[0 .. rows * k / 128 * bb]);
+        for (0..rows * k / 128) |b| std.mem.writeInt(u16, bytes[b * bb ..][0..2], @bitCast(@as(f16, @floatCast(rng.float(f32) - 0.5))), .little);
+    } else if (comptime ty.isQuantized()) {
         const fx = fixture(ty);
         const n_fx = fx.blocks.len / bb;
         for (0..rows * k / ty.blockElems()) |b| {
@@ -2046,7 +2051,7 @@ fn mxPacked(g: *Gpu, ty: GgmlType, k: usize, n: usize, w: metal.Buffer) !metal.B
     return out;
 }
 
-const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16 };
+const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16, .i4 };
 
 test "mx_matvec off a packed weight equals a CPU dot product and gives a row the same bits whatever the rows beside it: every packed type, 1-8 rows, ragged outputs, a SwiGLU's pair" {
     const pool = metal.Pool.open();
