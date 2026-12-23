@@ -8,6 +8,10 @@
 inline uint raw_q(const device uchar *b, uint k) { return b[k / 32 * 34 + 2 + k % 32]; }
 #elif TY == 3
 inline uint raw_q(const device uchar *b, uint k) { return (b[k / 32 * 20 + 4 + k % 16] >> (k % 32 / 16 * 4)) & 15; }
+#elif TY == 40
+inline uint raw_q(const device uchar *b, uint k) { return (b[k / 128 * BB + 2 + k % 128 / 2] >> (4 * (k % 2))) & 15; }
+#elif TY == 42
+inline uint raw_q(const device uchar *b, uint k) { return (b[k / 256 * BB + 10 + k % 256 / 2] >> (4 * (k % 2))) & 15; }
 #elif TY == 12 || TY == 13
 inline uint raw_q(const device uchar *b, uint k) {
     b += k / 256 * BB;
@@ -31,7 +35,9 @@ inline uint raw_q(const device uchar *b, uint k) {
 }
 #endif
 
-#if MX_BLOCK == 1
+#if MX_PLAIN
+inline half2 raw_floats(const device uchar *b, uint k) { return half2(*(const device half *)(b + k / 128 * BB), 0.0h); }
+#elif MX_BLOCK == 1
 inline half2 raw_scale(const device uchar *b, uint k) {
     const device half *h = (const device half *)(b + k / 32 * BB);
     return half2(h[0], MX_MIN ? h[1] : 0.0h);
@@ -45,6 +51,8 @@ inline char2 raw_scale(const device uchar *b, uint k) {
     return char2(char(s), char(m));
 #elif TY == 14
     return char2(char(b[192 + k % 256 / 16]), 0);
+#elif TY == 42
+    return char2(char(b[2 + k % 256 / 32]), 0);
 #else
     const uint u = k % 256 / 32;
     return char2(char(int(((b[4 + u / 2] >> (4 * (u & 1))) & 15) | (((b[2 + u / 4] >> (2 * (u & 3))) & 3) << 4)) - 32), 0);
@@ -54,7 +62,7 @@ inline half2 raw_floats(const device uchar *b, uint k) {
     b += k / 256 * BB;
 #if TY == 14
     return half2(*(const device half *)(b + 208), 0.0h);
-#elif TY == 23
+#elif TY == 23 || TY == 42
     return half2(*(const device half *)b, 0.0h);
 #else
     return *(const device half2 *)b;
@@ -85,9 +93,11 @@ kernel void mx_pack(const device uchar *w [[buffer(0)]], device uchar *out [[buf
             if (mine && MX_MIN) ((device half *)p)[NT + lane] = f.y;
             p += MX_FLOATS;
         }
+#if !MX_PLAIN
         const char2 sc = live ? raw_scale(wr, k0) : char2(0);
         if (mine) ((device char *)p)[lane] = sc.x;
         if (mine && MX_MIN) ((device char *)p)[NT + lane] = sc.y;
+#endif
 #else
         const half2 sc = live ? raw_scale(wr, k0) : half2(0);
         if (mine) ((device half *)p)[lane] = sc.x;
@@ -97,7 +107,7 @@ kernel void mx_pack(const device uchar *w [[buffer(0)]], device uchar *out [[buf
 #if MX_NATIVE && MX_BITS == 8
         for (uint k = 0; mine && k < 32; k++) p[lane * 32 + k] = live ? uchar(raw_q(wr, k0 + k)) : 0;
 #elif MX_NATIVE
-        for (uint k = 0; mine && k < 16; k++) p[lane * 16 + k] = live ? uchar(raw_q(wr, k0 + 2 * k) | (raw_q(wr, k0 + 2 * k + 1) << 4)) : 0;
+        for (uint k = 0; mine && k < MX_KS / 2; k++) p[lane * (MX_KS / 2) + k] = live ? uchar(raw_q(wr, k0 + 2 * k) | (raw_q(wr, k0 + 2 * k + 1) << 4)) : 0;
 #else
         uint q[MX_KS];
         for (uint e = 0; e < MX_KS; e++) {

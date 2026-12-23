@@ -15,7 +15,7 @@ kernel void mx_hc(const device uchar *w [[buffer(0)]], const device float *a [[b
     const uint sg = simdgroup_index_in_threadgroup;
     const uint g = threadgroup_position_in_grid.x;
     threadgroup float4 part[HC][M][8];
-    const MxSums s = mx_walk(w + size_t(sg * (DIM / 32) + g) * MX_GROUP, a, XS, M, 0, K / MX_KS, thread_index_in_simdgroup MX_LUT_PASS);
+    const MxSums s = MX_WALK(w + size_t(sg * (DIM / 32) + g) * MX_GROUP, a, XS, M, 0, K / MX_KS, thread_index_in_simdgroup MX_LUT_PASS);
     if (s.m < M) {
         const device float *h = hn + size_t(s.m * HC + sg) * DIM + g * 32 + s.n;
         part[sg][s.m][s.n / 4] = sigmoid(s.v[0]) * *(const device float4 *)h;
