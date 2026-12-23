@@ -112,6 +112,9 @@ pub const speed_profile = struct {
     pub const wide: usize = 64;
     /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
     pub const head_file = true;
+    /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`). From 4 rows on
+    /// a bank's activations go in as halfs: a mean KL of 1.1e-3 a row of logits.
+    pub const bank_one = true;
 };
 
 /// `Model.room_step`: 8,192 tokens are 0.25 GB of Qwen4 35B-A3B's histories.
@@ -172,6 +175,7 @@ pub const Tuning = struct {
     head_keep: usize = 0,
     copy_max: usize = 0,
     head_file: bool = false,
+    bank_one: bool = false,
 
     pub fn resolve() Tuning {
         var t: Tuning = .{};
@@ -194,6 +198,7 @@ pub const Tuning = struct {
             t.mx = speed_profile.mx;
             t.wide = speed_profile.wide;
             t.head_file = speed_profile.head_file;
+            t.bank_one = speed_profile.bank_one;
             t.repack = speed_profile.repack;
         }
         if (knob("OPENMX_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
@@ -219,6 +224,7 @@ pub const Tuning = struct {
         if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
         if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("OPENMX_BANK_ONE")) |v| t.bank_one = v[0] != '0';
         if (knob("OPENMX_WAKE")) |v| t.wake = v[0] != '0';
         if (knob("OPENMX_AWAKE")) |v| t.awake = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
         if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -1995,7 +2001,9 @@ pub const Model = struct {
     /// and the time it took, the kernels' compiling included.
     mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
-    /// OPENMX_BANK_ONE (bench): the MoE banks that every forward reads packed (`bankOf`), by name; the GPU does not hold
+    /// `speed_profile.bank_one`, OPENMX_BANK_ONE (bench).
+    bank_one: bool,
+    /// With `bank_one`: the MoE banks that every forward reads packed (`bankOf`), by name; the GPU does not hold
     /// the file's.
     banked: std.StringHashMapUnmanaged(Repacked) = .empty,
     mx_seconds: f64 = 0,
@@ -2279,6 +2287,7 @@ pub const Model = struct {
             .inv_freq = undefined,
             .nax = undefined,
             .cores = dev.cores(),
+            .bank_one = tuning.bank_one,
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (os.setting("OPENMX_PROFILE") != null) @splat(.empty) else null,
@@ -2984,7 +2993,7 @@ pub const Model = struct {
     }
 
     fn banksOne(md: *const Model) bool {
-        return md.ker.dev.matrixUnits() and knob("OPENMX_BANK_ONE") != null;
+        return md.bank_one and md.ker.dev.matrixUnits();
     }
 
     /// Whether `packBanks` takes this tensor: a trunk block's bank of a type that packs, its gate and up banks of one type.
@@ -3002,37 +3011,77 @@ pub const Model = struct {
         return true;
     }
 
-    /// Packs every bank of `banksOnly` from the mapping: its pages are the file cache's again afterwards.
+    /// Packs every bank of `banksOnly` from the mapping: its pages are the file cache's again afterwards. The next
+    /// bank's pages come in while the GPU packs the one before.
     fn packBanks(md: *Model) !void {
         const start = metal.hostSeconds();
         const page = std.heap.pageSize();
+        const pool = metal.Pool.open();
+        defer pool.close();
+        const Pending = struct { cmds: metal.Commands, file: Buf };
+        var pending: ?Pending = null;
+        errdefer if (pending) |p| {
+            p.cmds.wait() catch {};
+            p.file.deinit();
+        };
         var bytes: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!md.banksOnly(name, t)) continue;
-            const pool = metal.Pool.open();
-            defer pool.close();
             const map = md.file.maps[t.shard];
-            const from = @as(usize, @intCast(t.offset)) / page * page;
-            const end = (@as(usize, @intCast(t.offset)) + t.data.len + page - 1) / page * page;
-            const file = try md.dev.bufferNoCopy(@alignCast(map.ptr[from..end]));
-            defer file.deinit();
-            var touched: u64 = 0;
-            var at = from;
-            while (at < map.len and at < end) : (at += page) touched += map[at];
-            std.mem.doNotOptimizeAway(touched);
+            const offset: usize = @intCast(t.offset);
+            const from = offset / page * page;
+            const end = (offset + t.data.len + page - 1) / page * page;
+            touchPages(map[from..@min(end, map.len)]);
             const k: usize = @intCast(t.dims[0]);
             const rows: usize = @intCast(t.elems() / t.dims[0]);
             const size = kernels.Kernels.bankBytes(t.ty, k, rows).?;
+            const pack = try md.ker.mxBankPack(t.ty, k, rows);
             const buf = try md.dev.buffer(size);
-            const cmds = md.dev.commands();
-            const encoded = cmds.launch(try md.ker.mxBankPack(t.ty, k, rows), &.{ .{ .buf = .{ file, @as(usize, @intCast(t.offset)) - from } }, .of(buf) });
-            cmds.commit();
-            try encoded;
-            try cmds.wait();
             try md.banked.put(md.gpa, name, .{ .buf = buf, .off = 0, .ty = t.ty });
+            const file = try md.dev.bufferNoCopy(@alignCast(map.ptr[from..end]));
+            const cmds = md.dev.commands();
+            const encoded = cmds.launch(pack, &.{ .{ .buf = .{ file, offset - from } }, .of(buf) });
+            cmds.commit();
+            const before = pending;
+            pending = .{ .cmds = cmds, .file = file };
+            if (before) |p| {
+                defer p.file.deinit();
+                try p.cmds.wait();
+            }
+            try encoded;
             bytes += size;
         }
+        if (pending) |p| {
+            pending = null;
+            defer p.file.deinit();
+            try p.cmds.wait();
+        }
         if (bytes > 0) std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
+    }
+
+    /// Reads a byte of every page of `span`, on a few threads: the mapping faults page by page.
+    fn touchPages(span: []const u8) void {
+        const touch = struct {
+            fn run(part: []const u8) void {
+                var sum: u64 = 0;
+                var at: usize = 0;
+                while (at < part.len) : (at += std.heap.pageSize()) sum += part[at];
+                std.mem.doNotOptimizeAway(sum);
+            }
+        }.run;
+        const page = std.heap.pageSize();
+        const each = (span.len / 4 + page - 1) / page * page;
+        var threads: [3]?std.Thread = @splat(null);
+        for (&threads, 1..) |*t, i| {
+            const part = span[@min(i * each, span.len)..@min((i + 1) * each, span.len)];
+            if (part.len == 0) continue;
+            t.* = std.Thread.spawn(.{}, touch, .{part}) catch blk: {
+                touch(part);
+                break :blk null;
+            };
+        }
+        touch(span[0..@min(each, span.len)]);
+        for (threads) |t| if (t) |x| x.join();
     }
 
     /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
@@ -5723,6 +5772,7 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     try std.testing.expectEqual(speed_profile.screen, plain.screen);
     try std.testing.expectEqual(speed_profile.head_keep, plain.head_keep);
     try std.testing.expectEqual(@as(?usize, speed_profile.draft_below), plain.draft_below);
+    try std.testing.expectEqual(speed_profile.bank_one, plain.bank_one);
     try std.testing.expectEqual(speed_profile.wide, plain.wide);
     try std.testing.expectEqualStrings(speed_profile.mx, plain.mx.?);
     // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
