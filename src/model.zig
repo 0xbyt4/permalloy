@@ -1679,6 +1679,8 @@ const Weight = struct {
     /// Weights per row, and rows over every further dim.
     k: usize,
     rows: usize,
+    /// An MoE bank that is held only as kernels/mx_bank.metal reads it (`Model.packBanks`).
+    banked: bool = false,
 };
 
 pub const Cand = struct {
@@ -1981,6 +1983,9 @@ pub const Model = struct {
     /// and the time it took, the kernels' compiling included.
     mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
+    /// OPENMX_BANK_ONE (bench): the MoE banks that every forward reads packed (`bankOf`), by name; the GPU does not hold
+    /// the file's.
+    banked: std.StringHashMapUnmanaged(Repacked) = .empty,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
     /// OPENMX_PICK_NORM the rest weigh 1 in all again.
@@ -2274,6 +2279,7 @@ pub const Model = struct {
             loadPhase("map and touch the weights", &phase);
         }
         md.nax = dev.matrixUnits();
+        try md.packBanks();
         loadPhase("wait for the trial of the matrix units", &phase);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
@@ -2524,6 +2530,7 @@ pub const Model = struct {
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
                 if (t.shard != shard or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
                 if ((!tied and std.mem.eql(u8, name, "token_embd.weight")) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+                if (md.banksOnly(name, t)) continue;
                 try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
             }
             std.mem.sort(Span, spans.items, {}, Span.before);
@@ -2533,7 +2540,7 @@ pub const Model = struct {
                 const start = spans.items[i].start / page * page;
                 var end = (spans.items[i].end + page - 1) / page * page;
                 i += 1;
-                while (i < spans.items.len and (spans.items[i].end + page - 1) / page * page - start <= cap) : (i += 1) end = @max(end, (spans.items[i].end + page - 1) / page * page);
+                while (i < spans.items.len and (!md.banksOne() or spans.items[i].start < end + page) and (spans.items[i].end + page - 1) / page * page - start <= cap) : (i += 1) end = @max(end, (spans.items[i].end + page - 1) / page * page);
                 try windows.append(md.gpa, .{ .shard = @intCast(shard), .start = start, .end = end, .buf = try md.dev.bufferNoCopy(@alignCast(map.ptr[start..end])) });
                 var at = start;
                 while (at < map.len and at < end) : (at += page) touched += map[at];
@@ -2944,9 +2951,62 @@ pub const Model = struct {
         return out;
     }
 
+    fn banksOne(md: *const Model) bool {
+        return md.ker.dev.matrixUnits() and knob("OPENMX_BANK_ONE") != null;
+    }
+
+    /// Whether `packBanks` takes this tensor: a trunk block's bank of a type that packs, its gate and up banks of one type.
+    fn banksOnly(md: *const Model, name: []const u8, t: gguf.Tensor) bool {
+        if (!md.banksOne() or !std.mem.startsWith(u8, name, "blk.") or !std.mem.endsWith(u8, name, "_exps.weight")) return false;
+        const dot = std.mem.indexOfScalarPos(u8, name, 4, '.').?;
+        if ((std.fmt.parseInt(usize, name[4..dot], 10) catch return false) >= md.hp.layers) return false;
+        if (!md.ker.banks(t.ty, @intCast(t.dims[0]), @intCast(t.dims[1]), md.hp.picks)) return false;
+        if (std.mem.endsWith(u8, name, "ffn_down_exps.weight")) return true;
+        var buf: [64]u8 = undefined;
+        for ([_][]const u8{ "gate", "up" }) |half| {
+            const other = md.file.tensors.get(std.fmt.bufPrint(&buf, "{s}ffn_{s}_exps.weight", .{ name[0 .. dot + 1], half }) catch return false) orelse return false;
+            if (other.ty != t.ty) return false;
+        }
+        return true;
+    }
+
+    /// Packs every bank of `banksOnly` from the mapping: its pages are the file cache's again afterwards.
+    fn packBanks(md: *Model) !void {
+        const start = metal.hostSeconds();
+        const page = std.heap.pageSize();
+        var bytes: usize = 0;
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!md.banksOnly(name, t)) continue;
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const map = md.file.maps[t.shard];
+            const from = @as(usize, @intCast(t.offset)) / page * page;
+            const end = (@as(usize, @intCast(t.offset)) + t.data.len + page - 1) / page * page;
+            const file = try md.dev.bufferNoCopy(@alignCast(map.ptr[from..end]));
+            defer file.deinit();
+            var touched: u64 = 0;
+            var at = from;
+            while (at < map.len and at < end) : (at += page) touched += map[at];
+            std.mem.doNotOptimizeAway(touched);
+            const k: usize = @intCast(t.dims[0]);
+            const rows: usize = @intCast(t.elems() / t.dims[0]);
+            const size = kernels.Kernels.bankBytes(t.ty, k, rows).?;
+            const buf = try md.dev.buffer(size);
+            const cmds = md.dev.commands();
+            const encoded = cmds.launch(try md.ker.mxBankPack(t.ty, k, rows), &.{ .{ .buf = .{ file, @as(usize, @intCast(t.offset)) - from } }, .of(buf) });
+            cmds.commit();
+            try encoded;
+            try cmds.wait();
+            try md.banked.put(md.gpa, name, .{ .buf = buf, .off = 0, .ty = t.ty });
+            bytes += size;
+        }
+        if (bytes > 0) std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
+    }
+
     /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more, packed
     /// at load beside the file's, or null.
     fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
+        if (wt.banked) return wt;
         const from = std.fmt.parseInt(usize, std.mem.span(knob("OPENMX_BANK") orelse return null), 10) catch 1;
         if (from == 0 or m > max_rows or m < from or !md.ker.banks(wt.ty, wt.k, wt.rows / md.hp.experts, md.hp.picks)) return null;
         const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = 0 };
@@ -3055,6 +3115,7 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
+        if (md.banked.get(key)) |r| return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .banked = true };
         if (md.repacked.get(key)) |r| if (!ownWeight(knob("OPENMX_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         return md.windowed(leaf, t);
     }
@@ -3182,6 +3243,7 @@ pub const Model = struct {
                     return;
                 };
             }
+            if (wt.banked) return error.BankPacked;
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
             // The rows of all the tokens, which lie behind one another, go through the weight as many at a time as a
             // matvec takes: it is read once for them, not once for each of a token's rows (OPENMX_PER_ONCE=0).
@@ -3558,7 +3620,7 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile), binds[0 .. nb + 3]);
+            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, wt.banked), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
