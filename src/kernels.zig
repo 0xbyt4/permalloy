@@ -282,6 +282,36 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
+    /// Whether an MoE bank of `ty` runs packed on the matrix units (kernels/mx_bank.metal), an expert read once for all
+    /// the tokens that picked it.
+    pub fn banks(self: *const Kernels, ty: GgmlType, k: usize, n: usize, picks: usize) bool {
+        return ty == .iq3_s and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("OPENMX_PICK_MIN") == null;
+    }
+
+    /// The file's bank packed, in as many bytes: buffers w, out.
+    pub fn mxBankPack(self: *Kernels, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_bank_pack", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// `matvec` of a packed bank: the same buffers.
+    pub fn mxBank(self: *Kernels, o: Mat) !Launch {
+        std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 8 and o.act == (if (o.pair) Act.none else Act.weigh));
+        const num = struct {
+            fn of(comptime name: [:0]const u8, default: usize) usize {
+                return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
+            }
+        }.of;
+        const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", 8) else num("OPENMX_BANK_SPLIT", 4);
+        const p = try self.get("mx_bank", &.{
+            .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },
+            .{ .name = "M", .value = @intCast(o.m) },                    .{ .name = "PICKS", .value = @intCast(o.picks) },
+            .{ .name = "PAIR", .value = @intFromBool(o.pair) },          .{ .name = "SPLIT", .value = @intCast(split) },
+            .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else o.picks) },
+        });
+        return .{ .pipeline = p, .groups = .{ o.n / 32, o.m * o.picks, 1 }, .group = .{ SIMD_WIDTH * split * (@as(usize, 1) + @intFromBool(o.pair)), 1, 1 } };
+    }
+
     /// Whether the matrix units take a weight of `ty` in rows of `k` as kernels/mx_walk.h lays it out.
     pub fn packs(self: *const Kernels, ty: GgmlType, k: usize) bool {
         const unit: usize = switch (ty) {
