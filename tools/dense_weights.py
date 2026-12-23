@@ -144,7 +144,7 @@ def by_weight(X):
     return np.argsort(-np.square(X).mean(0), kind='stable')
 
 
-def dense(pack, inputs, layer, keep_qkv):
+def dense(pack, inputs, layer, shared_expert):
     """(name, W, the inputs, the damping) of every dense weight of a layer that is worth it."""
     b = f'blk.{layer}.'
     for part in ('attn', 'ffn'):
@@ -153,12 +153,13 @@ def dense(pack, inputs, layer, keep_qkv):
         down = values(pack, f'{b}hc_{part}_down_inject.weight')
         yield f'{b}hc_{part}_up.weight', values(pack, f'{b}hc_{part}_up.weight')[:, p], low[:, p], .003
         yield f'{b}hc_{part}_down_inject.weight', np.concatenate([down[p], down[LOW:]]), inputs.read(layer, f'hc_{part}_down_inject'), .2
-    X, inner = inputs.read(layer, 'ffn_gate_inp'), inputs.read(layer, 'ffn_down_shexp')
-    p = by_weight(inner)
-    for leaf in ('gate', 'up'):
-        yield f'{b}ffn_{leaf}_shexp.weight', values(pack, f'{b}ffn_{leaf}_shexp.weight')[p], X, .02
-    yield f'{b}ffn_down_shexp.weight', values(pack, f'{b}ffn_down_shexp.weight')[:, p], inner[:, p], .02
-    for leaf in ('ssm_out', 'attn_q', 'attn_output') + (() if keep_qkv else ('attn_qkv_gate',)):
+    if shared_expert:
+        X, inner = inputs.read(layer, 'ffn_gate_inp'), inputs.read(layer, 'ffn_down_shexp')
+        p = by_weight(inner)
+        for leaf in ('gate', 'up'):
+            yield f'{b}ffn_{leaf}_shexp.weight', values(pack, f'{b}ffn_{leaf}_shexp.weight')[p], X, .02
+        yield f'{b}ffn_down_shexp.weight', values(pack, f'{b}ffn_down_shexp.weight')[:, p], inner[:, p], .02
+    for leaf in ('ssm_out', 'attn_q', 'attn_output', 'attn_qkv_gate'):
         name = f'{b}{leaf}.weight'
         # The pack's own 4 bits stay: as many bytes, and nothing is lost.
         if name in pack.tensors and pack.tensors[name][1] in (Q5_K, Q6_K):
@@ -168,7 +169,7 @@ def dense(pack, inputs, layer, keep_qkv):
 def do_round(a):
     pack, inputs, out, t0 = Pack(a.pack), Inputs(a.dump), [], time.time()
     for layer in range(LAYERS):
-        for name, W, X, damp in dense(pack, inputs, layer, a.keep_qkv):
+        for name, W, X, damp in dense(pack, inputs, layer, a.shared_expert):
             data, Q = rounded(W, X, damp)
             Y = X[::7]
             print(f'{name} error {np.linalg.norm((Q - W) @ Y.T) / np.linalg.norm(W @ Y.T):.4f}  {time.time() - t0:.0f} s', flush=True)
@@ -201,7 +202,7 @@ def main():
     q.add_argument('pack')
     q.add_argument('dump')
     q.add_argument('out')
-    q.add_argument('--keep-qkv', action='store_true', help="leave the projections of GatedDeltaNet as the pack has them")
+    q.add_argument('--shared-expert', action='store_true', help='the shared expert too: little time for its cost')
     a = p.parse_args()
     {'inputs': do_inputs, 'round': do_round}[a.cmd](a)
 
