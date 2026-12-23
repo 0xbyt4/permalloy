@@ -158,6 +158,41 @@ pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque,
     dispatch_apply_f(count, null, ctx, work);
 }
 
+/// Reads `dst.len` bytes of the file at `path` from `offset`, on up to `max_span_readers` threads.
+pub fn readSpan(path: [:0]const u8, offset: u64, dst: []u8, readers: usize) !void {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.ReadFailed;
+    defer _ = std.c.close(fd);
+    const part = struct {
+        fn run(f: std.c.fd_t, at: u64, to: []u8, ok: *bool) void {
+            var done: usize = 0;
+            while (done < to.len) {
+                const n = std.c.pread(f, to.ptr + done, to.len - done, @intCast(at + done));
+                if (n < 0 and std.c.errno(n) == .INTR) continue;
+                if (n <= 0) return;
+                done += @intCast(n);
+            }
+            ok.* = true;
+        }
+    }.run;
+    const count = std.math.clamp(readers, 1, max_span_readers);
+    const each = dst.len / count + 1;
+    var threads: [max_span_readers]?std.Thread = @splat(null);
+    var ok: [max_span_readers]bool = @splat(false);
+    for (1..count) |i| {
+        const from = @min(i * each, dst.len);
+        const to = dst[from..@min(from + each, dst.len)];
+        threads[i] = std.Thread.spawn(.{}, part, .{ fd, offset + from, to, &ok[i] }) catch blk: {
+            part(fd, offset + from, to, &ok[i]);
+            break :blk null;
+        };
+    }
+    part(fd, offset, dst[0..@min(each, dst.len)], &ok[0]);
+    for (threads) |t| if (t) |x| x.join();
+    for (ok[0..count]) |o| if (!o) return error.ReadFailed;
+}
+const max_span_readers = 8;
+
 /// Rows `picks` of `row` bytes each of the table at byte `base` of the file open as `fd`, one after another into `dst`,
 /// by up to `readers` threads. `seen` has a bit for each `seen_page` bytes of the table (`seenWords`): what was read
 /// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread.
@@ -328,4 +363,25 @@ test "a setting is read under its OPENMX_ name" {
     _ = c.setenv("OPENMX_SETTING_TEST", "set", 1);
     try std.testing.expectEqualStrings("set", std.mem.span(setting("OPENMX_SETTING_TEST").?));
     _ = c.unsetenv("OPENMX_SETTING_TEST");
+}
+
+test "a span of a file reads whole on several threads, and one past its end does not" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/span", .{dir.sub_path}, 0);
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    var data: [1000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i * 7);
+    const wrote = std.c.write(fd, &data, data.len);
+    _ = std.c.close(fd);
+    try std.testing.expectEqual(data.len, @as(usize, @intCast(wrote)));
+    var got: [993]u8 = undefined;
+    for ([_]usize{ 1, 4, 8 }) |readers| {
+        @memset(&got, 0);
+        try readSpan(path, 7, &got, readers);
+        try std.testing.expectEqualSlices(u8, data[7..], &got);
+    }
+    try std.testing.expectError(error.ReadFailed, readSpan(path, 8, &got, 4));
 }

@@ -13,6 +13,9 @@ const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
 var lenient_tv_knob: ?f32 = null;
+var bend_knob: ?f32 = null;
+var keep_repeats_knob: usize = 2;
+var bend_below_knob: ?f32 = null;
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -20,6 +23,9 @@ fn readKnobs() void {
     knobs_read = true;
     if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+    if (knob("OPENMX_KEEP_REPEATS")) |t| keep_repeats_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 2;
+    if (knob("OPENMX_BEND_BELOW")) |t| bend_below_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
+    if (knob("OPENMX_BEND")) |t| bend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
     if (knob("OPENMX_LENIENT_TV")) |t| {
         // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
         const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
@@ -53,6 +59,26 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
+/// How far a row is bent towards the draft's distribution, 0: not at all. OPENMX_BEND (bench) wins over `--bend`.
+fn bendBy() f32 {
+    readKnobs();
+    return bend_knob orelse model.bend_by;
+}
+
+/// The best candidate's chance from which a row keeps its own distribution: OPENMX_BEND_BELOW (bench), else `--bend`'s
+/// limit, and every row (1) under OPENMX_BEND.
+fn bendBelow() f32 {
+    readKnobs();
+    return bend_below_knob orelse if (bend_knob == null) model.bend_below else 1;
+}
+
+/// Whether a row's distribution is bent towards the draft's (`--bend`, OPENMX_BEND): not where the draft goes on with a repeat of
+/// the text of `run` tokens or more, as there it would feed a loop.
+pub fn bendsAt(run: usize) bool {
+    const least = repeatRun();
+    return least == 0 or run < least;
+}
+
 /// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or OPENMX_LENIENT (bench) where
 /// that is set.
 fn lenient() f32 {
@@ -78,6 +104,10 @@ pub const Sampler = struct {
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
     order: []const Stage = &default_order,
+    /// The text up to the row, its own token included, for `repeating`: read only where `bends` is on.
+    said: []const u32 = &.{},
+    /// Whether `--bend` applies to the row (`bendsAt`).
+    bends: bool = false,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
     bias: []const Bias = &.{},
@@ -241,6 +271,12 @@ pub const Sampler = struct {
         const q_draft = q.of(draft_id);
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
+        // Not where the draft is the text's own (q all on one token), nor at temperature 0.
+        // As lenient acceptance, not where the draft goes on with a repeat of the text (`share` is 1 there).
+        const by = bendBy();
+        if (by > 1 and q.n > 1 and n > 1 and self.bends and unsure(p[0..n], bendBelow())) {
+            bend(cands[0..n], p[0..n], q, by, repeating(self.said, cands[0..n], keep_repeats_knob));
+        }
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
@@ -479,10 +515,181 @@ pub const Proposal = struct {
     }
 };
 
+/// Whether no candidate has a chance of `below` or more. Where one has, the others are mostly wrong (a digit, a copied
+/// letter), and lending the draft's distribution weight turns its errors into the reply's.
+fn unsure(p: []const f32, below: f32) bool {
+    return below >= 1 or std.mem.max(f32, p) < below;
+}
+
+const Repeats = std.StaticBitSet(max_cands);
+
+/// The candidates that went on from the last `n` tokens of `said` where they stood before. The draft head likes a repeat
+/// more than the model does, so a rule that lends the draft's distribution weight feeds loops: these keep the chance
+/// that the model gives them. 0: none.
+fn repeating(said: []const u32, cands: []const Cand, n: usize) Repeats {
+    var out: Repeats = .empty;
+    if (n == 0 or said.len <= n) return out;
+    const tail = said[said.len - n ..];
+    var from: usize = 0;
+    while (std.mem.indexOfScalarPos(u32, said[0 .. said.len - 1], from, tail[n - 1])) |at| : (from = at + 1) {
+        if (at + 1 < n or !std.mem.eql(u32, said[at + 1 - n .. at + 1], tail)) continue;
+        for (cands, 0..) |c, i| if (c.id == said[at + 1]) out.set(i);
+    }
+    return out;
+}
+
+/// OPENMX_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that makes it sum to 1.
+/// Of all distributions this one gives the draft the most chance to stand, sum min(p', q), for its distance KL(p' || p):
+/// where p' < q a token's gain is the same per unit, so p' / p is one constant there (c k), and another where p' > q (c).
+/// No token gets more than k times its chance under p, and one that p gives nothing stays at nothing. The draft is then
+/// held to p' by the exact rule.
+fn bend(cands: []const Cand, p: []f32, q: *const Proposal, k: f32, kept: Repeats) void {
+    var qs: [max_cands]f32 = undefined;
+    var ps: [max_cands]f32 = undefined;
+    // The kept candidates are out of it, and the others share what p gives them.
+    var mass: f32 = 0;
+    for (cands, p, qs[0..cands.len], ps[0..cands.len], 0..) |c, w, *d, *o, i| {
+        d.* = if (kept.isSet(i)) 0 else q.of(c.id);
+        o.* = if (kept.isSet(i)) 0 else w;
+        mass += o.*;
+    }
+    if (mass <= 0) return;
+    var lo = 1 / k;
+    var hi: f32 = 1;
+    for (0..24) |_| {
+        const c = (lo + hi) / 2;
+        var sum: f32 = 0;
+        for (ps[0..p.len], qs[0..p.len]) |w, d| sum += @min(@max(d, c * w), c * k * w);
+        if (sum > mass) hi = c else lo = c;
+    }
+    var sum: f32 = 0;
+    for (ps[0..p.len], qs[0..p.len]) |*w, d| {
+        w.* = @min(@max(d, lo * w.*), lo * k * w.*);
+        sum += w.*;
+    }
+    for (p, ps[0..p.len], 0..) |*w, o, i| if (!kept.isSet(i)) {
+        w.* = o * mass / sum;
+    };
+}
+
 fn testCands(comptime n: usize, step: f32) [n]Cand {
     var out: [n]Cand = undefined;
     for (&out, 0..) |*c, i| c.* = .{ .id = @intCast(i), .logit = -step * @as(f32, @floatFromInt(i)) };
     return out;
+}
+
+test "a bend leaves a row alone whose best candidate reaches the limit" {
+    try std.testing.expect(!unsure(&.{ 0.7, 0.3 }, 0.7));
+    try std.testing.expect(!unsure(&.{ 0.1, 0.9 }, 0.7));
+    try std.testing.expect(unsure(&.{ 0.6, 0.4 }, 0.7));
+    try std.testing.expect(unsure(&.{ 0.9, 0.1 }, 1));
+}
+
+test "no bend unless asked for; --bend leaves the rows that are sure alone, a bend knob wins over it" {
+    const before = .{ bend_knob, bend_below_knob, knobs_read, model.bend_by };
+    defer {
+        bend_knob = before[0];
+        bend_below_knob = before[1];
+        knobs_read = before[2];
+        model.bend_by = before[3];
+    }
+    knobs_read = true;
+    bend_knob = null;
+    bend_below_knob = null;
+    try std.testing.expectEqual(@as(f32, 0), bendBy());
+    model.bend_by = model.parseBend("4").?;
+    try std.testing.expectEqual(@as(f32, 4), bendBy());
+    try std.testing.expectEqual(model.bend_below, bendBelow());
+    bend_knob = 0;
+    try std.testing.expectEqual(@as(f32, 0), bendBy());
+    bend_knob = 2;
+    try std.testing.expectEqual(@as(f32, 2), bendBy());
+    try std.testing.expectEqual(@as(f32, 1), bendBelow());
+    for ([_][]const u8{ "1", "0", "-4", "nan", "inf", "", "x" }) |bad| try std.testing.expectEqual(null, model.parseBend(bad));
+}
+
+test "--bend moves the draw of an unsure row towards the draft's, and of a sure one not at all" {
+    const before = .{ bend_knob, bend_below_knob, knobs_read, model.bend_by };
+    defer {
+        bend_knob = before[0];
+        bend_below_knob = before[1];
+        knobs_read = before[2];
+        model.bend_by = before[3];
+    }
+    knobs_read = true;
+    bend_knob = null;
+    bend_below_knob = null;
+    // The draft head gives token 2 all but a little; the row gives it 0.4 or 0.1.
+    var q = Proposal{};
+    q.n = 2;
+    q.ids[0..2].* = .{ 2, 1 };
+    q.p[0..2].* = .{ 0.95, 0.05 };
+    for ([_]f32{ 0.4, 0.1 }, [_]bool{ true, false }) |chance, moves| {
+        const cands = [_]Cand{ .{ .id = 1, .logit = @log(1 - chance) }, .{ .id = 2, .logit = @log(chance) } };
+        var came: [2]usize = .{ 0, 0 };
+        for ([_]f32{ 0, 4 }, &came) |by, *n| {
+            model.bend_by = by;
+            var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(7), .bends = true };
+            for (0..20000) |_| {
+                const draft = s.drawFrom(&q);
+                if (cands[s.speculate(&cands, null, draft, &q)].id == 2) n.* += 1;
+            }
+        }
+        const own: f32 = @floatFromInt(came[0]);
+        const bent: f32 = @floatFromInt(came[1]);
+        try std.testing.expectApproxEqAbs(chance, own / 20000, 0.02);
+        if (moves) try std.testing.expect(bent > own + 2000) else try std.testing.expectApproxEqAbs(chance, bent / 20000, 0.02);
+    }
+}
+
+test "the candidates that repeat the text keep the model's chance under a bend" {
+    const cands = testCands(4, 1);
+    // "7 8" stood before 0 and before 2, and 8 behind another token before 3.
+    const said = [_]u32{ 7, 8, 0, 7, 8, 2, 5, 8, 3, 7, 8 };
+    const kept = repeating(&said, &cands, 2);
+    for ([_]bool{ true, false, true, false }, 0..) |want, i| try std.testing.expectEqual(want, kept.isSet(i));
+    try std.testing.expectEqual(@as(usize, 0), repeating(&said, &cands, 0).count());
+    try std.testing.expectEqual(@as(usize, 0), repeating(said[0..2], &cands, 2).count());
+    try std.testing.expectEqual(@as(usize, 3), repeating(&said, &cands, 1).count());
+    var q = Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 0, 1, 9 };
+    q.p[0..3].* = .{ 0.5, 0.4, 0.1 };
+    const was = [_]f32{ 0.4, 0.2, 0.1, 0.3 };
+    var p = was;
+    bend(&cands, &p, &q, 1.5, kept);
+    try std.testing.expectEqual(was[0], p[0]);
+    try std.testing.expectEqual(was[2], p[2]);
+    try std.testing.expectApproxEqAbs(0.5, p[1] + p[3], 1e-5);
+    try std.testing.expect(p[1] > 0.22 and p[3] < 0.28);
+}
+
+test "a bent row sums to 1, gives no token over k times its chance, and lets the draft stand more often" {
+    const cands = testCands(4, 1);
+    var q = Proposal{ .n = 4 };
+    q.ids[0..4].* = .{ 1, 2, 3, 9 };
+    q.p[0..4].* = .{ 0.7, 0.1, 0.1, 0.1 };
+    const was = [_]f32{ 0.6, 0.3, 0.1, 0 };
+    var p = was;
+    bend(&cands, &p, &q, 1.5, .empty);
+    var sum: f32 = 0;
+    var exact: f32 = 0;
+    var bent: f32 = 0;
+    for (cands, was, p) |c, a, b| {
+        sum += b;
+        exact += @min(a, q.of(c.id));
+        bent += @min(b, q.of(c.id));
+        try std.testing.expect(b <= 1.5 * a + 1e-6);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-6);
+    try std.testing.expect(bent > exact + 0.05);
+    // Where p and q agree nothing moves.
+    var same = [_]f32{ 0, 0.7, 0.1, 0.1 };
+    for (&same) |*w| w.* /= 0.9;
+    q.p[3] = 0;
+    for (q.p[0..3]) |*w| w.* /= 0.9;
+    const before = same;
+    bend(&cands, &same, &q, 2, .empty);
+    for (before, same) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
 }
 
 test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's" {

@@ -79,6 +79,8 @@ pub const MOE_TILE_ROWS = 64;
 /// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
 pub const MOE_SIMD_TILE_ROWS = 32;
 pub const MOE_SMALL_TILE_ROWS = 8;
+/// `mxBankRuns`' in a chunk of few rows, where most experts have fewer.
+pub const MOE_BANK_TILE_ROWS = 16;
 const MOE_SIMD_STEP = 32;
 /// Rows a `qgemm` threadgroup takes: the weight rows are decoded once per that many.
 pub const QGEMM_ROWS = 32;
@@ -135,6 +137,32 @@ pub fn rowBytes(ty: GgmlType, k: usize) usize {
     return k / ty.blockElems() * ty.blockBytes();
 }
 
+/// The most rows in which the lanes multiply a packed expert bank by themselves (kernels/mx_bank_rows.metal): 0.36,
+/// 0.33 and 0.20 ms less a forward of 1, 2 and 3 rows than by the matrix units, 0.29 more of 4 (20 cores).
+const BANK_LANES: usize = 3;
+
+/// `shasum -a 256` of every kernel source, by its path in the kernels folder: build.sh writes it before each build.
+const built_with = @embedFile("kernel_sums.txt");
+
+/// Whether `list` has `file` with the sum of `raw`. A program and the kernels of another build disagree on buffers, which
+/// crashes or gives wrong numbers with no message.
+fn sameSource(list: []const u8, file: []const u8, raw: []const u8) bool {
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &sum, .{});
+    const hex = std.fmt.bytesToHex(sum, .lower);
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |line| if (line.len > 66 and std.mem.eql(u8, line[66..], file)) return std.mem.eql(u8, line[0..64], &hex);
+    return false;
+}
+
+test "a kernel source passes only with the sum it was built with" {
+    // printf abc | shasum -a 256
+    const list = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  tables/a.h\n";
+    try std.testing.expect(sameSource(list, "tables/a.h", "abc"));
+    try std.testing.expect(!sameSource(list, "tables/a.h", "abd"));
+    try std.testing.expect(!sameSource(list, "a.h", "abc"));
+}
+
 pub const Kernels = struct {
     gpa: std.mem.Allocator,
     dev: metal.Device,
@@ -180,6 +208,11 @@ pub const Kernels = struct {
             std.debug.print("kernel source {s}/{s}: {s}\n", .{ self.dir, file, @errorName(e) });
             return e;
         };
+        if (!sameSource(built_with, file, raw)) {
+            std.debug.print("kernel source {s}/{s} is not the one that this program was built with: put the kernels folder of the same build beside it\n", .{ self.dir, file });
+            // The bench build runs on: a kernel may be under work.
+            if (!model.bench) return error.OtherKernels;
+        }
         // `raw` stays allocated: `seen` keys and nested include names point into it.
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line| {
@@ -282,11 +315,69 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
+    /// Whether an MoE bank of `ty` runs packed on the matrix units (kernels/mx_bank.metal), an expert read once for all
+    /// the tokens that picked it.
+    pub fn banks(self: *const Kernels, ty: GgmlType, k: usize, n: usize, picks: usize) bool {
+        return bankBytes(ty, k, n) != null and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("OPENMX_PICK_MIN") == null;
+    }
+
+    /// The bytes of `rows` rows of `k` weights as kernels/mx_bank.h lays them out, or null for a type it has no layout for.
+    pub fn bankBytes(ty: GgmlType, k: usize, rows: usize) ?usize {
+        const step: usize = switch (ty) {
+            .iq3_s => 432,
+            .iq3_xxs => 400,
+            .iq2_s => 320,
+            .iq2_xs => 304,
+            .iq2_xxs => 272,
+            else => return null,
+        };
+        return rows / 32 * (k / 256) * (64 + 8 * step);
+    }
+
+    /// The file's bank packed: buffers w, out (`bankBytes`).
+    pub fn mxBankPack(self: *Kernels, ty: GgmlType, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_bank_pack", &.{ .{ .name = "TY", .value = @intFromEnum(ty) }, .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// `matvec` of a packed bank: the same buffers.
+    pub fn mxBank(self: *Kernels, o: Mat) !Launch {
+        const upto = if (model.knob("OPENMX_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else BANK_LANES;
+        return self.mxBankBy(o, if (o.m <= upto) .lanes else .matrix);
+    }
+
+    /// Who multiplies: the matrix units take 16 rows whatever the forward has, so in few rows the lanes do it themselves.
+    pub const BankBy = enum { matrix, lanes };
+
+    pub fn mxBankBy(self: *Kernels, o: Mat, by: BankBy) !Launch {
+        std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 8 and o.act == (if (o.pair) Act.none else Act.weigh));
+        const num = struct {
+            fn of(comptime name: [:0]const u8, default: usize) usize {
+                return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
+            }
+        }.of;
+        // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows.
+        const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("OPENMX_BANK_SPLIT", 4);
+        const macros = [_]Macro{
+            .{ .name = "TY", .value = @intFromEnum(o.ty) },
+            .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },
+            .{ .name = "M", .value = @intCast(o.m) },                    .{ .name = "PICKS", .value = @intCast(o.picks) },
+            .{ .name = "PAIR", .value = @intFromBool(o.pair) },          .{ .name = "SPLIT", .value = @intCast(split) },
+            .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else o.picks) },
+        };
+        const p = switch (by) {
+            .matrix => try self.get("mx_bank", &macros),
+            .lanes => try self.get("mx_bank_rows", &macros),
+        };
+        return .{ .pipeline = p, .groups = .{ o.n / 32, o.m * o.picks, 1 }, .group = .{ SIMD_WIDTH * split * (@as(usize, 1) + @intFromBool(o.pair)), 1, 1 } };
+    }
+
     /// Whether the matrix units take a weight of `ty` in rows of `k` as kernels/mx_walk.h lays it out.
     pub fn packs(self: *const Kernels, ty: GgmlType, k: usize) bool {
         const unit: usize = switch (ty) {
             .q8_0, .q4_1, .bf16 => 32,
-            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            .i4 => 128,
+            .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
             else => return false,
         };
         return k % unit == 0 and self.dev.matrixUnits() and self.dev.metal41();
@@ -302,6 +393,8 @@ pub const Kernels = struct {
             .q5_k => 160 + 16 + 4,
             .q6_k => 192 + 16 + 2,
             .iq4_xs => 128 + 8 + 2,
+            .i4 => 128 + 4,
+            .i4s => 128 + 8 + 2,
             else => return 0,
         };
         const nt = mxGroup(ty, n);
@@ -313,7 +406,7 @@ pub const Kernels = struct {
     /// 0.14 ms a forward at 3 to 5 rows; weights of 512 rows and more gained nothing).
     pub fn mxGroup(ty: GgmlType, n: usize) usize {
         return switch (ty) {
-            .q8_0, .q4_1, .q4_k => if (n <= MX_FEW_ROWS) 16 else 32,
+            .q8_0, .q4_1, .q4_k, .i4, .i4s => if (n <= MX_FEW_ROWS) 16 else 32,
             else => 32,
         };
     }
@@ -332,12 +425,30 @@ pub const Kernels = struct {
     fn mxSplit(ty: GgmlType, k: usize, groups: usize, halves: usize) usize {
         const want = if (model.knob("OPENMX_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
         const least: usize = switch (ty) {
-            .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            .i4 => 128,
+            .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
             else => 32,
         };
         var split: usize = 1;
         while (split * halves < 16 and groups * halves * split < want and k % (2 * split * least) == 0) split *= 2;
         return split;
+    }
+
+    /// Steps a packed weight's lanes load in one go (kernels/mx_walk.h MX_AHEAD): a lane then waits for memory half as
+    /// often, but keeps twice the weights in registers. Where that was faster on an M5 Pro, over cold weights: 6 bits
+    /// (4096 x 2048: 35 to 28 us), iq4 up to 8192 rows (8192 x 2048: 50 to 40 us) and the hyper-connections' few long
+    /// rows (11.2 to 10.4 us). Others lost, up to twice the time. Four steps lost everywhere but for i4. The sums are the same. A simdgroup of a split K has at least as many steps.
+    /// OPENMX_MX_AHEAD=1 (bench): one step for all.
+    fn mxAhead(ty: GgmlType, n: usize) usize {
+        if (model.knob("OPENMX_MX_AHEAD")) |v| if (v[0] == '1') return 1;
+        return switch (ty) {
+            .q6_k => 2,
+            .iq4_xs => if (n <= 8192) 2 else 1,
+            .q8_0 => if (n <= MX_FEW_ROWS) 2 else 1,
+            .i4 => if (n <= MX_FEW_ROWS) 4 else 1,
+            .i4s => if (n <= MX_FEW_ROWS) 2 else 1,
+            else => 1,
+        };
     }
 
     /// `matvec` of a packed weight (kernels/mx_matvec.metal): the same buffers, acts none, `.hc` and `.conv`, or a pair.
@@ -356,6 +467,7 @@ pub const Kernels = struct {
             .{ .name = "ACT", .value = @backingInt(o.act) },                    .{ .name = "PAIR", .value = @intFromBool(o.pair) },
             .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "SPLIT", .value = @intCast(split) },                     .{ .name = "NT", .value = @intCast(nt) },
+            .{ .name = "MX_AHEAD", .value = @intCast(@min(mxAhead(o.ty, o.n), o.k / 32 / split)) },
         });
         if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
             .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
@@ -394,10 +506,10 @@ pub const Kernels = struct {
     }
 
     /// `m` rows of activations times a weight of `n` rows at 2 bits: buffers w, `coarseX`'s output, out ([m, os]), the
-    /// largest result of every 32 rows ([m, n / 32]).
-    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize) !Launch {
+    /// largest result of every 32 rows ([m, n / 32]). `bias`: and a float a row that its results have added, buffer 4.
+    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize, bias: bool) !Launch {
         std.debug.assert(m >= 1 and m <= 8 and os_ >= n);
-        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) } });
+        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) }, .{ .name = "BIAS", .value = @intFromBool(bias) } });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
     }
 
@@ -525,9 +637,9 @@ pub const Kernels = struct {
     }
 
     /// An MoE bank over a chunk's pairs sorted by expert (kernels/moe_gather.metal): `n` outputs
-    /// an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
+    /// an expert, `packed_bank`: of a bank as `mxBankPack` leaves it. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
     /// 5 the order, 6 the runs. The grid's y counts tiles of `tile` rows (one of the MOE_*_TILE_ROWS).
-    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize) !Launch {
+    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize, packed_bank: bool) !Launch {
         std.debug.assert(k % 64 == 0 and n % 64 == 0);
         const cols: usize = if (pair) 32 else 64;
         const shape: Macro = if (tile <= MOE_SIMD_TILE_ROWS) .{ .name = "NK", .value = MOE_SIMD_STEP } else self.run();
@@ -536,8 +648,24 @@ pub const Kernels = struct {
             .{ .name = "N", .value = @intCast(n) },        .{ .name = "EXPERTS", .value = @intCast(experts) },
             .{ .name = "ACT", .value = @backingInt(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
             .{ .name = "TR", .value = @intCast(tile) },    shape,
+            .{ .name = "PACKED", .value = @intFromBool(packed_bank) },
         });
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// `moeGather` of a packed bank (kernels/mx_bank_runs.metal), at tiles of 16 to 64 rows in steps of 16: the same
+    /// buffers. `pair`: `.swiglu` of a gate and an up bank; else `.weigh`.
+    pub fn mxBankRuns(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, pair: bool, tile: usize) !Launch {
+        std.debug.assert(tile % 16 == 0 and tile >= 16 and tile <= 64);
+        // The simdgroups that share a codebook, 32 outputs each.
+        const sgs = 4;
+        const p = try self.get("mx_bank_runs", &.{
+            .{ .name = "TY", .value = @backingInt(ty) },       .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },            .{ .name = "EXPERTS", .value = @intCast(experts) },
+            .{ .name = "TR", .value = @intCast(tile) },        .{ .name = "GS", .value = sgs },
+            .{ .name = "PAIR", .value = @intFromBool(pair) },
+        });
+        return .{ .pipeline = p, .groups = .{ n / 32 / sgs, 1, 1 }, .group = .{ SIMD_WIDTH * sgs, 1, 1 } };
     }
 
     fn dequantThreads(ty: GgmlType, n: usize) usize {

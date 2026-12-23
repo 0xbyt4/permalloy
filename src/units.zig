@@ -14,14 +14,22 @@ const Buf = metal.Buffer;
 /// (kernels/mx_hc.metal), of `streams` streams.
 pub const Weight = struct { ty: @import("quants.zig").GgmlType, k: usize, rows: usize, data: []const u8, hc: bool = false };
 
+/// An MoE bank that runs packed (kernels/mx_bank.metal), of rows of `k` weights: the first rows of the gate and up banks,
+/// or of the down bank alone, stand for its experts.
+pub const Bank = struct { ty: @import("quants.zig").GgmlType, k: usize, data: []const u8, up: ?[]const u8 = null };
+/// The experts of a bank's trial, the least that lets a token's 8 picks differ and tokens share some, and their rows.
+const bank_experts = 11;
+const bank_rows = 32;
+const bank_picks = 8;
+
 /// Activation rows: as many as a kernel takes at once.
 const rows = kernels.MATVEC_MAX_ROWS;
 /// The rows of the made weight, and those a chunk's kernel takes.
 const made_rows = 64;
 const hc_dim = 96;
 
-/// Two runs of one product: `got` rows of `n` outputs off the matrix units, `want` (`rows` of them) off the plain one.
-const Pair = struct { name: []const u8, got: Buf, want: Buf, got_rows: usize = rows, n: usize };
+/// Two runs of one product: `got_rows` rows of `n` outputs off the matrix units, `want_rows` of them off the plain one.
+const Pair = struct { name: []const u8, got: Buf, want: Buf, got_rows: usize = rows, want_rows: usize = rows, n: usize };
 
 const Trial = struct {
     gpa: std.mem.Allocator,
@@ -51,7 +59,7 @@ pub fn taken(w: Weight) usize {
 
 /// The form whose numbers differ, or null. `coarse`: the output head's at 2 bits too. `k`: the trunk's width, that of
 /// the weight made here for it and for the chunk family's kernel.
-pub fn differs(gpa: std.mem.Allocator, ker: *kernels.Kernels, weights: []const Weight, streams: usize, k: usize, coarse: bool) !?[]const u8 {
+pub fn differs(gpa: std.mem.Allocator, ker: *kernels.Kernels, weights: []const Weight, banks: []const Bank, streams: usize, k: usize, coarse: bool) !?[]const u8 {
     var t = Trial{ .gpa = gpa, .dev = ker.dev };
     defer t.deinit();
     const pool = metal.Pool.open();
@@ -60,6 +68,7 @@ pub fn differs(gpa: std.mem.Allocator, ker: *kernels.Kernels, weights: []const W
     // Whole 128ths, the largest in every 64: 8 bits hold them, so the form at 2 bits has them exactly.
     var width = rows * @max(k, streams * hc_dim);
     for (weights) |w| width = @max(width, rows * w.k);
+    for (banks) |b| width = @max(width, rows * (if (b.up == null) @as(usize, bank_picks) else 1) * b.k);
     const x = try t.buffer(width * 4);
     var seed = std.Random.DefaultPrng.init(17);
     const rng = seed.random();
@@ -81,24 +90,39 @@ pub fn differs(gpa: std.mem.Allocator, ker: *kernels.Kernels, weights: []const W
         @memcpy(b.bytes()[0..from.len], from);
     }
 
+    const bank_files = try gpa.alloc([2]Buf, banks.len);
+    defer gpa.free(bank_files);
+    for (bank_files, banks) |*pair, b| {
+        const len = bank_experts * bank_rows * kernels.rowBytes(b.ty, b.k);
+        for (pair, [_][]const u8{ b.data, b.up orelse b.data }) |*to, from| {
+            to.* = try t.buffer(len);
+            @memcpy(to.bytes()[0..len], from[0..len]);
+        }
+    }
+    const pick = try t.buffer(rows * bank_picks * 8);
+    for (0..rows) |r| for (0..bank_picks) |i| {
+        pick.as(u32)[2 * (r * bank_picks + i)] = @intCast((3 * r + i) % bank_experts);
+        pick.as(f32)[2 * (r * bank_picks + i) + 1] = @as(f32, @floatFromInt(i + 1)) / 8;
+    };
+
     // Once for the kernels, which then compile side by side, and once to run.
     ker.list();
-    build(&t, ker, null, weights, files, streams, k, coarse, x, halfs, made, made_halfs) catch |e| {
+    build(&t, ker, null, weights, files, banks, bank_files, pick, streams, k, coarse, x, halfs, made, made_halfs) catch |e| {
         ker.compileListed() catch {};
         return e;
     };
     try ker.compileListed();
     t.pairs.clearRetainingCapacity();
     const cmds = t.dev.commands();
-    const built = build(&t, ker, cmds, weights, files, streams, k, coarse, x, halfs, made, made_halfs);
+    const built = build(&t, ker, cmds, weights, files, banks, bank_files, pick, streams, k, coarse, x, halfs, made, made_halfs);
     cmds.commit();
     try built;
     try cmds.wait();
-    for (t.pairs.items) |p| if (!near(p.got.as(f32)[0 .. p.got_rows * p.n], p.want.as(f32)[0 .. rows * p.n])) return p.name;
+    for (t.pairs.items) |p| if (!near(p.got.as(f32)[0 .. p.got_rows * p.n], p.want.as(f32)[0 .. p.want_rows * p.n])) return p.name;
     return null;
 }
 
-fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []const Weight, files: []const Buf, streams: usize, k: usize, coarse: bool, x: Buf, halfs: Buf, made: Buf, made_halfs: Buf) !void {
+fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []const Weight, files: []const Buf, banks: []const Bank, bank_files: []const [2]Buf, pick: Buf, streams: usize, k: usize, coarse: bool, x: Buf, halfs: Buf, made: Buf, made_halfs: Buf) !void {
     const run = struct {
         fn one(c: ?metal.Commands, l: kernels.Launch, args: []const Arg) !void {
             if (c) |to| try to.launch(l, args);
@@ -126,6 +150,23 @@ fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []con
         try t.pairs.append(t.gpa, .{ .name = @tagName(w.ty), .got = got, .want = want, .n = by_group });
     }
 
+    for (banks, bank_files) |b, file| {
+        const pair = b.up != null;
+        const n = bank_experts * bank_rows;
+        var own: [2]Buf = undefined;
+        for (own[0 .. 1 + @as(usize, @intFromBool(pair))], file[0 .. 1 + @as(usize, @intFromBool(pair))]) |*to, from| {
+            to.* = try t.buffer(kernels.Kernels.bankBytes(b.ty, b.k, n).?);
+            try run(cmds, try ker.mxBankPack(b.ty, b.k, n), &.{ .of(from), .of(to.*) });
+        }
+        const mat = kernels.Mat{ .ty = b.ty, .k = b.k, .n = bank_rows, .m = rows, .picks = bank_picks, .own_rows = !pair, .pair = pair, .act = if (pair) .none else .weigh };
+        const outs = rows * bank_picks;
+        const got = try t.buffer(outs * bank_rows * 4);
+        const want = try t.buffer(outs * bank_rows * 4);
+        try run(cmds, try ker.mxBank(mat), &.{ .of(own[0]), .of(x), .of(got), if (pair) .of(own[1]) else .none, .of(pick) });
+        try run(cmds, try ker.matvec(mat), &.{ .of(file[0]), .of(x), .of(want), if (pair) .of(file[1]) else .none, .of(pick) });
+        try t.pairs.append(t.gpa, .{ .name = if (pair) "a packed gate and up bank" else "a packed down bank", .got = got, .want = want, .got_rows = outs, .want_rows = outs, .n = bank_rows });
+    }
+
     const want = try t.buffer(rows * made_rows * 4);
     try run(cmds, try ker.matvec(.{ .ty = .f32, .k = k, .n = made_rows, .m = rows }), &.{ .of(made), .of(x), .of(want) });
     const ctl = try t.buffer(@sizeOf(model.Ctl));
@@ -142,7 +183,7 @@ fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []con
     const most = try t.buffer(rows * made_rows / 32 * 4);
     try run(cmds, try ker.coarsePack(k, made_rows), &.{ .of(made), .of(bits) });
     try run(cmds, try ker.coarseX(k, rows), &.{ .of(x), .of(ints) });
-    try run(cmds, try ker.coarseMatvec(k, made_rows, rows, made_rows), &.{ .of(bits), .of(ints), .of(got), .of(most) });
+    try run(cmds, try ker.coarseMatvec(k, made_rows, rows, made_rows, false), &.{ .of(bits), .of(ints), .of(got), .of(most) });
     try t.pairs.append(t.gpa, .{ .name = "2 bits", .got = got, .want = want, .n = made_rows });
 }
 

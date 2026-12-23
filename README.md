@@ -95,7 +95,7 @@ openmx has two profiles. Select one with `--profile`:
 | `fast` (default) | lossy | you want the measured speed |
 | `exact` | the model's own output | you need output that no speed shortcut changes |
 
-"Lossy" means that the `fast` profile changes the output distribution of the model. Three parts of it do
+"Lossy" means that the `fast` profile changes the output distribution of the model. Four parts of it do
 this:
 
 1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
@@ -113,6 +113,10 @@ this:
    memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
+4. On GPUs with matrix units, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
+   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
+   activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
+   logits. Smaller forwards and prompts keep their precision.
 
 The other parts of the `fast` profile change only how many drafts run and where they come from. One of them is a
 draft head trained for the pack, if its file is beside the weights ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)). The engine
@@ -133,6 +137,8 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 |---|---|
 | `--profile exact\|fast` | the profile; `fast` unless given |
 | `--accept S` | the share of the draft head's probability that a draft is held to, above 0 and at most 1; 1 (the exact rule) unless given. Under `--profile exact` only 1 is allowed |
+| `--bend K` | where the best token has a chance under 0.7, move the chances towards the draft's, to at most K times and at least 1/K of the model's own (4 is measured). More drafts stand; lossy, so off unless given. Not under `--profile exact` |
+| `--weights FILE` | weights made for this model that replace its own ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)): faster and lossy. None unless given. Not under `--profile exact` |
 | `--port N` | the API port; 8080 unless given |
 | `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
