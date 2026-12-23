@@ -538,7 +538,7 @@ test "a bank that reads an expert once for the tokens that picked it leaves the 
     }
 }
 
-test "a packed bank on the matrix units equals the CPU's products: every packed type, 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down" {
+test "a packed bank equals the CPU's products: every packed type, 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down, by the matrix units and by the lanes" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -584,26 +584,28 @@ test "a packed bank on the matrix units equals the CPU's products: every packed 
             }
             const out = try g.dev.buffer(m * picks * c.n * 4);
             defer out.deinit();
-            @memset(out.bytes(), 0xFF);
-            try g.run(try g.ks.mxBank(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
-            for (0..m * picks) |z| for (0..c.n) |r| {
-                const e = pick.as(u32)[2 * z];
-                var sum = [2]f64{ 0, 0 };
-                var scale = [2]f64{ 0, 0 };
-                for (0..2) |half| for (xv[(if (c.pair) z / picks else z) * c.k ..][0..c.k], refs[half][(e * c.n + r) * c.k ..][0..c.k]) |a, b| {
-                    sum[half] += @as(f64, a) * b;
-                    scale[half] += @abs(@as(f64, a) * b);
+            for ([_]kernels.Kernels.BankBy{ .matrix, .lanes }) |by| {
+                @memset(out.bytes(), 0xFF);
+                try g.run(try g.ks.mxBankBy(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }, by), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
+                for (0..m * picks) |z| for (0..c.n) |r| {
+                    const e = pick.as(u32)[2 * z];
+                    var sum = [2]f64{ 0, 0 };
+                    var scale = [2]f64{ 0, 0 };
+                    for (0..2) |half| for (xv[(if (c.pair) z / picks else z) * c.k ..][0..c.k], refs[half][(e * c.n + r) * c.k ..][0..c.k]) |a, b| {
+                        sum[half] += @as(f64, a) * b;
+                        scale[half] += @abs(@as(f64, a) * b);
+                    };
+                    const weight: f64 = pick.as(f32)[2 * z + 1];
+                    const want = if (c.pair) silu(sum[0]) * sum[1] else sum[0] * weight;
+                    const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0] * weight;
+                    const got = out.as(f32)[z * c.n + r];
+                    // The matrix units take the activations as halfs: 2^-11 of each at most.
+                    if (!(@abs(want - got) <= @as(f64, if (by == .matrix) 6e-4 else 2e-6) * tol + 1e-30)) {
+                        std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
+                        return error.TestUnexpectedResult;
+                    }
                 };
-                const weight: f64 = pick.as(f32)[2 * z + 1];
-                const want = if (c.pair) silu(sum[0]) * sum[1] else sum[0] * weight;
-                const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0] * weight;
-                const got = out.as(f32)[z * c.n + r];
-                // The activations go in as halfs: 2^-11 of each at most.
-                if (!(@abs(want - got) <= 6e-4 * tol + 1e-30)) {
-                    std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
-                    return error.TestUnexpectedResult;
-                }
-            };
+            }
         }
     };
 }
@@ -2806,7 +2808,7 @@ test "logits that are not finite numbers: draft_screen keeps no place, draft_pic
             const d = b.drawn.as(model.Drawn);
             // The run so far, and what a run before left.
             d[0].run = 1;
-            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .wide = 7, .ids = @splat(4_000_000_000), .p = @splat(1) };
+            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .ids = @splat(4_000_000_000), .p = @splat(1) };
             @memset(b.grids.as(u32), 99);
             const own = [_]metal.Buffer{ logits, b.far, b.pick, b.drawn, b.drawn, b.embd, b.far_embd, b.row, b.plan, b.grids, b.kept };
             const offs = [_]usize{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0, 0 };
@@ -2865,7 +2867,25 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         // A hyper-connection's rank is 256: the first of the same bytes.
         try weights.append(gpa, .{ .ty = ty, .k = if (hc) 256 else k, .rows = rows, .data = bytes, .hc = hc });
     };
-    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, 4, k, true));
+    var banks: std.ArrayList(openmx.units.Bank) = .empty;
+    defer banks.deinit(gpa);
+    defer for (banks.items) |b| {
+        gpa.free(b.data);
+        if (b.up) |u| gpa.free(u);
+    };
+    inline for (.{ GgmlType.iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for ([_]bool{ true, false }) |pair| {
+        const bk: usize = if (pair) 2048 else 512;
+        const rows = 11 * 32;
+        const ref = try gpa.alloc(f32, bk * rows);
+        defer gpa.free(ref);
+        var halves: [2][]u8 = undefined;
+        for (halves[0 .. 1 + @as(usize, @intFromBool(pair))]) |*h| {
+            h.* = try gpa.alloc(u8, kernels.rowBytes(ty, bk) * rows);
+            try makeWeight(ty, prng.random(), bk, rows, h.*, ref);
+        }
+        try banks.append(gpa, .{ .ty = ty, .k = bk, .data = halves[0], .up = if (pair) halves[1] else null });
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, banks.items, 4, k, true));
 
     // Each kernel with the elements of its result read in another order: the sources are the engine's but for that.
     for ([_]struct { file: []const u8, from: []const u8, to: []const u8, name: []const u8 }{
@@ -2873,13 +2893,14 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         .{ .file = "gemm.metal", .from = "uint(at[0])", .to = "(uint(at[0]) ^ 4)", .name = "a chunk's product" },
         .{ .file = "mx_matvec.metal", .from = "[s.m][s.n] =", .to = "[s.m][s.n ^ 4] =", .name = "q8_0" },
         .{ .file = "mx_hc.metal", .from = "part[sg][s.m][s.n / 4] =", .to = "part[sg][s.m][(s.n / 4) ^ 1] =", .name = "q8_0" },
+        .{ .file = "mx_bank.metal", .from = "[rm[i]][rn[i] * 4] =", .to = "[rm[i]][(rn[i] ^ 1) * 4] =", .name = "a packed gate and up bank" },
     }) |swap| {
         const other = try Gpu.init();
         defer other.deinit();
         const src = try other.ks.source(swap.file);
         try std.testing.expect(std.mem.indexOf(u8, src, swap.from) != null);
         try other.ks.sources.put(other.arena.allocator(), swap.file, try std.mem.replaceOwned(u8, other.arena.allocator(), src, swap.from, swap.to));
-        const found = try openmx.units.differs(gpa, &other.ks, weights.items, 4, k, true);
+        const found = try openmx.units.differs(gpa, &other.ks, weights.items, banks.items, 4, k, true);
         try std.testing.expectEqualStrings(swap.name, found orelse "none");
     }
 }

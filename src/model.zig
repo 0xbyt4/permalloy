@@ -1796,7 +1796,6 @@ pub const Drawn = extern struct {
     more: u32,
     run: f32,
     kept: u32,
-    wide: u32,
     ids: [sample_cands]u32,
     p: [sample_cands]f32,
 };
@@ -2193,6 +2192,9 @@ pub const Model = struct {
     /// OPENMX_STREAMDUMP=<fd> (bench; turns the MTP head off): the trunk's streams of every prompt chunk, written to that
     /// open file descriptor (`dumpStreams`), for training a head offline. -1: off.
     stream_dump: c_int = -1,
+    /// OPENMX_INPUTDUMP=<fd> (bench): every fourth input of a prompt chunk's dense weights, written to that open file
+    /// descriptor (`dumpInput`), for rounding those weights offline (tools/dense_weights.py). -1: off.
+    input_dump: c_int = -1,
     /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): OPENMX_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
@@ -2284,9 +2286,14 @@ pub const Model = struct {
         if (md.share) |b| @memset(b.bytes(), 0);
         {
             // The trial waits for Metal's compiler, and this for the disk: side by side.
-            const trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
+            var trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
             defer if (trial) |t| t.join();
             if (trial == null) md.tryUnits(tuning);
+            // Whether the GPU holds the file's expert banks hangs on the trial.
+            if (md.banksOne()) if (trial) |t| {
+                t.join();
+                trial = null;
+            };
             try md.wrapShards();
             loadPhase("map and touch the weights", &phase);
         }
@@ -2329,6 +2336,7 @@ pub const Model = struct {
         md.pq_log = knob("OPENMX_PQLOG") != null;
         md.short_check = knob("OPENMX_SHORTCHECK") != null;
         md.cand_log = knob("OPENMX_CANDLOG") != null;
+        if (knob("OPENMX_INPUTDUMP")) |v| md.input_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
         if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
@@ -2513,7 +2521,18 @@ pub const Model = struct {
                 }
             }
         };
-        return units.differs(gpa, ker, forms.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
+        var banks: std.ArrayList(units.Bank) = .empty;
+        defer banks.deinit(gpa);
+        if (md.banksOne()) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!md.banksOnly(name, t) or std.mem.endsWith(u8, name, "ffn_up_exps.weight")) continue;
+            var other: [64]u8 = undefined;
+            const cut = std.mem.lastIndexOf(u8, name, "ffn_").?;
+            const up = if (std.mem.endsWith(u8, name, "ffn_gate_exps.weight")) md.file.tensors.get(try std.fmt.bufPrint(&other, "{s}ffn_up_exps.weight", .{name[0..cut]})).?.data else null;
+            for (banks.items) |b| {
+                if (b.ty == t.ty and (b.up == null) == (up == null)) break;
+            } else try banks.append(gpa, .{ .ty = t.ty, .k = @intCast(t.dims[0]), .data = t.data, .up = up });
+        };
+        return units.differs(gpa, ker, forms.items, banks.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
     }
 
     /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
@@ -4668,6 +4687,46 @@ pub const Model = struct {
         os.writeAll(md.stream_dump, std.mem.sliceAsBytes(&cands));
     }
 
+    /// What a dense weight's step read: its rows, their width, and whether they are halfs.
+    const Input = struct { buf: Buf, width: usize, half: bool };
+
+    /// OPENMX_INPUTDUMP (bench): the input of the chunk step `name` that is written out once the step is done, or null.
+    fn inputOf(md: *const Model, name: []const u8) ?Input {
+        const hp = md.hp;
+        const s = &md.scratch;
+        const has = struct {
+            fn f(a: []const u8, b: []const u8) bool {
+                return std.mem.find(u8, a, b) != null;
+            }
+        }.f;
+        if (has(name, "hc_") and has(name, "down")) return .{ .buf = s.hn, .width = hp.hc * hp.dim, .half = true };
+        if (std.mem.eql(u8, name, "hc_tile")) return .{ .buf = s.low, .width = hp.low + hp.hc, .half = false };
+        if (has(name, "attn_qkv_gate") or has(name, "attn_q.") or has(name, "ffn_gate_inp.")) return .{ .buf = s.xh, .width = hp.dim, .half = true };
+        if (has(name, "ssm_out")) return .{ .buf = s.ah, .width = hp.nv * hp.dk, .half = true };
+        if (has(name, "attn_output.")) return .{ .buf = s.attn_out, .width = hp.heads * hp.hd, .half = true };
+        if (has(name, "ffn_down_shexp")) return .{ .buf = s.sh_hidden, .width = 512, .half = false };
+        return null;
+    }
+
+    /// Every fourth of the n rows. A record: u32 magic ("INP1"), u32 rows, u32 width, u32 bytes of the name, the name, then f16 [rows][width].
+    fn dumpInput(md: *Model, name: []const u8, in: Input, n: usize) !void {
+        const every = 4;
+        const rows = (n + every - 1) / every;
+        os.writeAll(md.input_dump, std.mem.asBytes(&[4]u32{ 0x31504e49, @intCast(rows), @intCast(in.width), @intCast(name.len) }));
+        os.writeAll(md.input_dump, name);
+        const half = try md.gpa.alloc(f16, in.width);
+        defer md.gpa.free(half);
+        var at: usize = 0;
+        while (at < n) : (at += every) {
+            if (in.half) {
+                os.writeAll(md.input_dump, std.mem.sliceAsBytes(in.buf.as(f16)[at * in.width ..][0..in.width]));
+                continue;
+            }
+            for (half, in.buf.as(f32)[at * in.width ..][0..in.width]) |*d, v| d.* = @floatCast(v);
+            os.writeAll(md.input_dump, std.mem.sliceAsBytes(half));
+        }
+    }
+
     /// OPENMX_AB: a forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
     fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, ids: []const u32) !void {
@@ -5123,6 +5182,14 @@ pub const Model = struct {
             wait = false;
             cmds.dispatch(groups, step.launch.group);
             dispatched += 1;
+            if (bench and md.input_dump >= 0 and which.chunked()) if (md.inputOf(step.name)) |in| {
+                md.waitNgrams(which);
+                cmds.commit();
+                try cmds.wait();
+                try md.dumpInput(step.name, in, n);
+                cmds = md.dev.concurrent();
+                bound = .{};
+            };
             if (md.profile) |*tables| {
                 md.waitNgrams(which);
                 cmds.commit();

@@ -135,6 +135,10 @@ pub fn rowBytes(ty: GgmlType, k: usize) usize {
     return k / ty.blockElems() * ty.blockBytes();
 }
 
+/// The most rows in which the lanes multiply a packed expert bank by themselves (kernels/mx_bank_rows.metal): 0.36,
+/// 0.33 and 0.20 ms less a forward of 1, 2 and 3 rows than by the matrix units, 0.29 more of 4 (20 cores).
+const BANK_LANES: usize = 3;
+
 pub const Kernels = struct {
     gpa: std.mem.Allocator,
     dev: metal.Device,
@@ -309,6 +313,14 @@ pub const Kernels = struct {
 
     /// `matvec` of a packed bank: the same buffers.
     pub fn mxBank(self: *Kernels, o: Mat) !Launch {
+        const upto = if (model.knob("OPENMX_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else BANK_LANES;
+        return self.mxBankBy(o, if (o.m <= upto) .lanes else .matrix);
+    }
+
+    /// Who multiplies: the matrix units take 16 rows whatever the forward has, so in few rows the lanes do it themselves.
+    pub const BankBy = enum { matrix, lanes };
+
+    pub fn mxBankBy(self: *Kernels, o: Mat, by: BankBy) !Launch {
         std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 8 and o.act == (if (o.pair) Act.none else Act.weigh));
         const num = struct {
             fn of(comptime name: [:0]const u8, default: usize) usize {
@@ -317,13 +329,17 @@ pub const Kernels = struct {
         }.of;
         // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows.
         const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("OPENMX_BANK_SPLIT", 4);
-        const p = try self.get("mx_bank", &.{
+        const macros = [_]Macro{
             .{ .name = "TY", .value = @intFromEnum(o.ty) },
             .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },
             .{ .name = "M", .value = @intCast(o.m) },                    .{ .name = "PICKS", .value = @intCast(o.picks) },
             .{ .name = "PAIR", .value = @intFromBool(o.pair) },          .{ .name = "SPLIT", .value = @intCast(split) },
             .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else o.picks) },
-        });
+        };
+        const p = switch (by) {
+            .matrix => try self.get("mx_bank", &macros),
+            .lanes => try self.get("mx_bank_rows", &macros),
+        };
         return .{ .pipeline = p, .groups = .{ o.n / 32, o.m * o.picks, 1 }, .group = .{ SIMD_WIDTH * split * (@as(usize, 1) + @intFromBool(o.pair)), 1, 1 } };
     }
 
