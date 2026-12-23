@@ -25,8 +25,6 @@ inline float silu_(float x) { return x / (1.0f + exp(-x)); }
 kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [[buffer(1)]], device float *out [[buffer(2)]],
 #if PAIR
                   const device uchar *up [[buffer(3)]],
-#else
-#define up w
 #endif
                   const device Pick *pick [[buffer(4)]],
                   uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
@@ -67,7 +65,12 @@ kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [
         xm[i] = x + size_t(XDIV == 1 ? am * 8 + ctz(abits | 256) : am) * K + first * 32 + aat.x;
         rn[i] = rat.x / 4; rm[i] = rat.y;
     }
-    const device uchar *p = (PAIR && sg >= SPLIT ? up : w) + size_t(mine) * (N / 32) * GROUP + tg.x * GROUP + first / 8 * BLOCK;
+#if PAIR
+    const device uchar *bank = sg >= SPLIT ? up : w;
+#else
+    const device uchar *bank = w;
+#endif
+    const device uchar *p = bank + size_t(mine) * (N / 32) * GROUP + tg.x * GROUP + first / 8 * BLOCK;
     // a part may start inside a block: its scales are at the block's head
     const uint in = first % 8;
 #if SC16
