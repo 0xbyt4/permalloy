@@ -1660,6 +1660,10 @@ const LowScreen = struct {
         if (dims == 0 or dims % 64 != 0 or dims > hp.dim) return error.BadScreenFile;
         const sizes = [3]usize{ dims * hp.dim * 2, hp.vocab * 4, kernels.Kernels.coarseBytes(dims, hp.vocab) };
         if (bytes.len != 16 + sizes[0] + sizes[1] + sizes[2]) return error.BadScreenFile;
+        // The output head it was made for, by the start of its weight.
+        const own = try md.fileWeight("output.weight");
+        const start = own.buf.bytes()[own.off..][0..@min(1 << 20, kernels.rowBytes(own.ty, own.k) * own.rows)];
+        if (std.mem.readInt(u32, bytes[8..12], .little) != std.hash.Crc32.hash(start)) return error.ScreenFileOfAnotherPack;
         var bufs: [3]Buf = undefined;
         var at: usize = 16;
         for (&bufs, sizes) |*b, n| {
@@ -2973,7 +2977,7 @@ pub const Model = struct {
         }
         // Without the setting: `screen.proj` beside the kernels, if it is there.
         const named = knob("OPENMX_SCREEN_FILE");
-        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null) null else return e;
+        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null and e == error.FileNotFound) null else return e;
         md.screen = s;
         if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });

@@ -12,6 +12,7 @@ so that ids which never come up do not steer it."""
 import argparse
 import struct
 import sys
+import zlib
 
 import numpy as np
 
@@ -99,7 +100,8 @@ def main():
     o = ap.parse_args()
     import mlx.core as mx
     mx.set_default_device(mx.cpu)
-    w = np.array(draft_head.Pack(o.pack).array('output.weight'))
+    pack = draft_head.Pack(o.pack)
+    w = np.array(pack.array('output.weight'))
     x = np.load(o.inputs).astype(np.float32)
     if o.dims % BLOCK or not 0 < o.dims <= w.shape[1] or len(w) % 32 or x.shape[1:] != w.shape[1:]:
         sys.exit(f'--dims a multiple of {BLOCK}, up to the head\'s {w.shape[1]}; its rows in groups of 32; inputs of its width')
@@ -108,7 +110,7 @@ def main():
     mass, rows = lost(w, x[-held:][:3000], down, bias, values(levels, scales))
     print(f'{o.dims} dims: the best 2,048 ids miss {mass:.1e} of the probability on the rows kept out ({rows:.2%} of them miss any)')
     with open(o.out, 'wb') as f:
-        f.write(struct.pack('<4s3I', b'OMXS', o.dims, 0, 0) + down.tobytes() + bias.tobytes() + packed(levels, scales))
+        f.write(struct.pack('<4s3I', b'OMXS', o.dims, zlib.crc32(pack.raw('output.weight', 1 << 20)), 0) + down.tobytes() + bias.tobytes() + packed(levels, scales))
 
 
 if __name__ == '__main__':
