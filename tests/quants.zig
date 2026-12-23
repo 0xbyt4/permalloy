@@ -368,6 +368,11 @@ fn expertGather(comptime tr: usize) !void {
             try makeWeight(ty, rng, k, experts * n, b.bytes(), ref.*);
         }
         defer for (refs) |ref| gpa.free(ref);
+        // The same banks as the matrix units' kernel of the row family leaves them.
+        const packs = g.ks.banks(ty, k, n, 8);
+        const mx = if (packs) [2]metal.Buffer{ try g.dev.buffer(kernels.Kernels.bankBytes(ty, k, n * experts).?), try g.dev.buffer(kernels.Kernels.bankBytes(ty, k, n * experts).?) } else banks;
+        defer if (packs) for (mx) |b| b.deinit();
+        if (packs) for (banks, mx) |b, to| try g.run(try g.ks.mxBankPack(ty, k, n * experts), &.{ b, to }, &.{ 0, 0 });
         for (cases) |counts| {
             var total: usize = 0;
             for (counts) |c| total += c;
@@ -421,16 +426,18 @@ fn expertGather(comptime tr: usize) !void {
                 dots[i * n + r][b] = .{ sum, scale };
             };
             const Mode = enum { sums, own, paired };
-            for ([_]Mode{ .sums, .own, .paired }) |mode| {
+            for ([_]bool{ false, true }) |packed_bank| for ([_]Mode{ .sums, .own, .paired }) |mode| {
+                if (packed_bank and !packs) continue;
+                const from = if (packed_bank) mx else banks;
                 @memset(out.bytes(), 0xFF);
                 var l = try g.ks.moeGather(ty, k, n, experts, switch (mode) {
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired, tr);
+                }, mode == .paired, tr, packed_bank);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
-                try g.run(l, &.{ x, banks[0], out, banks[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+                try g.run(l, &.{ x, from[0], out, from[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
                 for (0..total) |i| for (0..n) |r| {
                     const d = dots[i * n + r];
                     const got: f64, const want: f64, const tol: f64 = switch (mode) {
@@ -443,7 +450,7 @@ fn expertGather(comptime tr: usize) !void {
                         return error.TestUnexpectedResult;
                     }
                 };
-            }
+            };
         }
     }
 }

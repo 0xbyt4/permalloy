@@ -592,9 +592,9 @@ pub const Kernels = struct {
     }
 
     /// An MoE bank over a chunk's pairs sorted by expert (kernels/moe_gather.metal): `n` outputs
-    /// an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
+    /// an expert, `packed_bank`: of a bank as `mxBankPack` leaves it. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
     /// 5 the order, 6 the runs. The grid's y counts tiles of `tile` rows (one of the MOE_*_TILE_ROWS).
-    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize) !Launch {
+    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize, packed_bank: bool) !Launch {
         std.debug.assert(k % 64 == 0 and n % 64 == 0);
         const cols: usize = if (pair) 32 else 64;
         const shape: Macro = if (tile <= MOE_SIMD_TILE_ROWS) .{ .name = "NK", .value = MOE_SIMD_STEP } else self.run();
@@ -603,6 +603,7 @@ pub const Kernels = struct {
             .{ .name = "N", .value = @intCast(n) },        .{ .name = "EXPERTS", .value = @intCast(experts) },
             .{ .name = "ACT", .value = @backingInt(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
             .{ .name = "TR", .value = @intCast(tile) },    shape,
+            .{ .name = "PACKED", .value = @intFromBool(packed_bank) },
         });
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
     }
