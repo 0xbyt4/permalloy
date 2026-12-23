@@ -537,7 +537,7 @@ test "a bank that reads an expert once for the tokens that picked it leaves the 
     }
 }
 
-test "a packed bank on the matrix units equals the CPU's products: every packed type, 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down" {
+test "a packed bank equals the CPU's products: every packed type, 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down, by the matrix units and by the lanes" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -583,26 +583,28 @@ test "a packed bank on the matrix units equals the CPU's products: every packed 
             }
             const out = try g.dev.buffer(m * picks * c.n * 4);
             defer out.deinit();
-            @memset(out.bytes(), 0xFF);
-            try g.run(try g.ks.mxBank(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
-            for (0..m * picks) |z| for (0..c.n) |r| {
-                const e = pick.as(u32)[2 * z];
-                var sum = [2]f64{ 0, 0 };
-                var scale = [2]f64{ 0, 0 };
-                for (0..2) |half| for (xv[(if (c.pair) z / picks else z) * c.k ..][0..c.k], refs[half][(e * c.n + r) * c.k ..][0..c.k]) |a, b| {
-                    sum[half] += @as(f64, a) * b;
-                    scale[half] += @abs(@as(f64, a) * b);
+            for ([_]kernels.Kernels.BankBy{ .matrix, .lanes }) |by| {
+                @memset(out.bytes(), 0xFF);
+                try g.run(try g.ks.mxBankBy(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }, by), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
+                for (0..m * picks) |z| for (0..c.n) |r| {
+                    const e = pick.as(u32)[2 * z];
+                    var sum = [2]f64{ 0, 0 };
+                    var scale = [2]f64{ 0, 0 };
+                    for (0..2) |half| for (xv[(if (c.pair) z / picks else z) * c.k ..][0..c.k], refs[half][(e * c.n + r) * c.k ..][0..c.k]) |a, b| {
+                        sum[half] += @as(f64, a) * b;
+                        scale[half] += @abs(@as(f64, a) * b);
+                    };
+                    const weight: f64 = pick.as(f32)[2 * z + 1];
+                    const want = if (c.pair) silu(sum[0]) * sum[1] else sum[0] * weight;
+                    const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0] * weight;
+                    const got = out.as(f32)[z * c.n + r];
+                    // The matrix units take the activations as halfs: 2^-11 of each at most.
+                    if (!(@abs(want - got) <= @as(f64, if (by == .matrix) 6e-4 else 2e-6) * tol + 1e-30)) {
+                        std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
+                        return error.TestUnexpectedResult;
+                    }
                 };
-                const weight: f64 = pick.as(f32)[2 * z + 1];
-                const want = if (c.pair) silu(sum[0]) * sum[1] else sum[0] * weight;
-                const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0] * weight;
-                const got = out.as(f32)[z * c.n + r];
-                // The activations go in as halfs: 2^-11 of each at most.
-                if (!(@abs(want - got) <= 6e-4 * tol + 1e-30)) {
-                    std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
-                    return error.TestUnexpectedResult;
-                }
-            };
+            }
         }
     };
 }
