@@ -3632,11 +3632,14 @@ pub const Model = struct {
             const down_shexp = try b.w("ffn_down_shexp.weight");
             if (b.m > max_rows) {
                 try b.linear(down_shexp, s.sh_hidden, s.sh_out, .{});
-                // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
-                try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 const gate = try b.w("ffn_gate_exps.weight");
                 const up = try b.w("ffn_up_exps.weight");
                 const down = try b.w("ffn_down_exps.weight");
+                // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
+                const whole = b.tile;
+                defer b.tile = whole;
+                if (b.small and b.byRuns(gate) and gate.ty == up.ty and b.byRuns(down)) b.tile = kernels.MOE_BANK_TILE_ROWS;
+                try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
                 b.last().rows.?.mul = hp.picks;
                 if (gate.ty == up.ty) {
@@ -3661,6 +3664,13 @@ pub const Model = struct {
             });
         }
 
+        /// Whether a chunk's pairs go through the packed bank `wt` by kernels/mx_bank_runs.metal: in the programs of short
+        /// chunks and wide rounds. OPENMX_BANK_RUNS (bench): 0, none does; 2, in long chunks too.
+        fn byRuns(b: *const Builder, wt: Weight) bool {
+            const v = if (knob("OPENMX_BANK_RUNS")) |v| v[0] else '1';
+            return wt.banked and v != '0' and (b.small or v == '2');
+        }
+
         /// An MoE bank over a chunk's sorted pairs (kernels/moe_gather.metal): `.swiglu` leaves the hidden rows as
         /// halfs, already times their routing weights, from the gate rows or, wt a gate bank, from it and its `up`
         /// bank at once; `.weigh` puts each pair's output at its own row.
@@ -3682,7 +3692,8 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, wt.banked), binds[0 .. nb + 3]);
+            const runs = b.byRuns(wt) and (up != null or act == .weigh);
+            try b.add(wt.leaf, if (runs) try b.md.ker.mxBankRuns(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, up != null, b.tile) else try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, wt.banked), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }

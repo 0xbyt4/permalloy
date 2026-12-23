@@ -79,6 +79,8 @@ pub const MOE_TILE_ROWS = 64;
 /// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
 pub const MOE_SIMD_TILE_ROWS = 32;
 pub const MOE_SMALL_TILE_ROWS = 8;
+/// `mxBankRuns`' in a chunk of few rows, where most experts have fewer.
+pub const MOE_BANK_TILE_ROWS = 16;
 const MOE_SIMD_STEP = 32;
 /// Rows a `qgemm` threadgroup takes: the weight rows are decoded once per that many.
 pub const QGEMM_ROWS = 32;
@@ -622,6 +624,21 @@ pub const Kernels = struct {
             .{ .name = "PACKED", .value = @intFromBool(packed_bank) },
         });
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// `moeGather` of a packed bank (kernels/mx_bank_runs.metal), at tiles of 16 to 64 rows in steps of 16: the same
+    /// buffers. `pair`: `.swiglu` of a gate and an up bank; else `.weigh`.
+    pub fn mxBankRuns(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, pair: bool, tile: usize) !Launch {
+        std.debug.assert(tile % 16 == 0 and tile >= 16 and tile <= 64);
+        // The simdgroups that share a codebook, 32 outputs each.
+        const sgs = 4;
+        const p = try self.get("mx_bank_runs", &.{
+            .{ .name = "TY", .value = @backingInt(ty) },       .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },            .{ .name = "EXPERTS", .value = @intCast(experts) },
+            .{ .name = "TR", .value = @intCast(tile) },        .{ .name = "GS", .value = sgs },
+            .{ .name = "PAIR", .value = @intFromBool(pair) },
+        });
+        return .{ .pipeline = p, .groups = .{ n / 32 / sgs, 1, 1 }, .group = .{ SIMD_WIDTH * sgs, 1, 1 } };
     }
 
     fn dequantThreads(ty: GgmlType, n: usize) usize {

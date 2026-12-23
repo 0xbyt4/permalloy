@@ -426,15 +426,17 @@ fn expertGather(comptime tr: usize) !void {
                 dots[i * n + r][b] = .{ sum, scale };
             };
             const Mode = enum { sums, own, paired };
-            for ([_]bool{ false, true }) |packed_bank| for ([_]Mode{ .sums, .own, .paired }) |mode| {
-                if (packed_bank and !packs) continue;
-                const from = if (packed_bank) mx else banks;
+            const By = enum { file, packed_bank, packed_runs };
+            for ([_]By{ .file, .packed_bank, .packed_runs }) |by| for ([_]Mode{ .sums, .own, .paired }) |mode| {
+                if (by != .file and !packs) continue;
+                if (by == .packed_runs and (mode == .sums or tr % 16 != 0)) continue;
+                const from = if (by == .file) banks else mx;
                 @memset(out.bytes(), 0xFF);
-                var l = try g.ks.moeGather(ty, k, n, experts, switch (mode) {
+                var l = if (by == .packed_runs) try g.ks.mxBankRuns(ty, k, n, experts, mode == .paired, tr) else try g.ks.moeGather(ty, k, n, experts, switch (mode) {
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired, tr, packed_bank);
+                }, mode == .paired, tr, by == .packed_bank);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
                 try g.run(l, &.{ x, from[0], out, from[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
@@ -446,7 +448,7 @@ fn expertGather(comptime tr: usize) !void {
                         .paired => .{ out.as(f16)[i * n + r], silu(d[0][0]) * d[1][0] * weights[i], 4e-3 * (d[0][1] + 1) * (d[1][1] + 1) },
                     };
                     if (!(@abs(want - got) <= tol + 1e-6)) {
-                        std.debug.print("{s} {s} runs {any}: place {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), @tagName(mode), counts, i, r, got, want });
+                        std.debug.print("{s} {s} {s} runs {any}: place {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), @tagName(by), @tagName(mode), counts, i, r, got, want });
                         return error.TestUnexpectedResult;
                     }
                 };
