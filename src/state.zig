@@ -48,7 +48,7 @@ const wide_out_ms = 0.1;
 const wide_split = 48;
 /// How often a copied draft comes until any is verified, by the repeat's bucket, and how many drafts that counts for.
 const wide_comes_prior = [copy_buckets]f32{ 0.3, 0.5, 0.75, 0.9 };
-const wide_prior_rows = 8;
+const wide_prior_rows = 2;
 /// What a verified draft's count keeps with each one after it.
 const wide_forget = 1 - 1.0 / 2000.0;
 
