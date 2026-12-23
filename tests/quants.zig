@@ -2810,7 +2810,7 @@ test "logits that are not finite numbers: draft_screen keeps no place, draft_pic
             const d = b.drawn.as(model.Drawn);
             // The run so far, and what a run before left.
             d[0].run = 1;
-            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .wide = 7, .ids = @splat(4_000_000_000), .p = @splat(1) };
+            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .ids = @splat(4_000_000_000), .p = @splat(1) };
             @memset(b.grids.as(u32), 99);
             const own = [_]metal.Buffer{ logits, b.far, b.pick, b.drawn, b.drawn, b.embd, b.far_embd, b.row, b.plan, b.grids, b.kept };
             const offs = [_]usize{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0, 0 };

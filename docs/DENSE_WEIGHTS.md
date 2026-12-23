@@ -5,9 +5,11 @@ way round, because every forward reads all of them. `tools/dense_weights.py` wri
 layout (`i4s`: 256 weights as a half scale, eight signed bytes and 128 bytes of integers), which the matrix units multiply
 as it lies in memory. The result is **lossy**; the table below has its cost.
 
-What is rewritten: the hyper-connections' two matrices and the shared expert (8 bits in the pack), `ssm_out`, `attn_q`,
+What is rewritten: the hyper-connections' two matrices (8 bits in the pack), `ssm_out`, `attn_q`,
 `attn_output` and GatedDeltaNet's projections where the pack has them at 5 or 6 bits. Those that it has at 4 bits stay: as
 many bytes, and nothing is lost. Small weights at 16 or 32 bits (the router, the keys and values, the n-gram layer) go to 8.
+The shared expert stays too, unless `--shared-expert` is given: it saves a tenth of a millisecond a forward and costs as much
+as the hyper-connections, which save three times that.
 
 ## Steps
 
@@ -37,8 +39,10 @@ The model's own texts are a harsher test of any change, because this pack wrote 
 |---|---|---|---|
 | the same values in another type (the noise of the measure) | -0.002 (0.002) | -0.003 (0.005) | 0.019 |
 | hyper-connections alone | +0.010 (0.005) | +0.032 (0.006) | 0.043 |
-| all but GatedDeltaNet's projections (`--keep-qkv`) | +0.020 (0.006) | +0.058 (0.011) | 0.068 |
-| all | +0.020 (0.006) | +0.059 (0.016) | 0.079 |
+| all with the shared expert, without GatedDeltaNet's projections | +0.020 (0.006) | +0.058 (0.011) | 0.068 |
+| all with the shared expert (`--shared-expert`) | +0.020 (0.006) | +0.059 (0.016) | 0.079 |
+| **all without the shared expert (the default)** | +0.016 (0.005) | +0.057 (0.016) | 0.068 |
+| the default without the hyper-connections | +0.006 (0.003) | +0.058 (0.012) | 0.057 |
 
 For scale: on the same ten texts by people a 4-bit build of the model loses 0.009 less a token than this pack does, with a
 different winner from text to text.
