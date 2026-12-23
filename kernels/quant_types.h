@@ -180,19 +180,18 @@
 #define GG_DEQ deq_iq1_m
 #endif
 
-#elif TY == 40
+#elif TY == 40 || TY == 42
 #include "blocks/i4.h"
 #undef BE
+#if TY == 40
 #define BE 128
 #define BB 66
 #define GG_DEQ deq_i4
-
-#elif TY == 42
-#include "blocks/i4.h"
-#undef BE
+#else
 #define BE 256
 #define BB 138
 #define GG_DEQ deq_i4s
+#endif
 
 #else
 #error "quant.h: no decoder for this TY"
