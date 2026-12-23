@@ -73,10 +73,12 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_DRAFT_SHORT` | 98304 | The MTP head drafts only over token ids below this value (and the special tokens). 0: over every id. Unset: the ids that the trained head's file lists, if it has a list and `OPENMX_SCREEN` and `OPENMX_HEAD_SCREEN` are on ([DRAFT_HEAD.md](DRAFT_HEAD.md)). | exact | 32768 |
 | `OPENMX_DRAFT_SEEN` | 0 | The draft shortlist also holds up to this many ids above `OPENMX_DRAFT_SHORT` that the conversation already has. | exact | 2048 |
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
+| `OPENMX_BANK_ONE` | 0 | `1`: the load lays out every IQ2 and IQ3 expert bank of the trunk for the matrix units (`kernels/mx_bank.h`) in place of the file's, and every forward reads that one copy: the row family by `kernels/mx_bank_rows.metal` in few rows (`OPENMX_BANK_LANES`) and by `kernels/mx_bank.metal` in more, the chunks and wide rounds by `kernels/moe_gather.metal`. The GPU does not hold the file's banks. Only with matrix units. `0`: the file's banks as they are. | in more rows the activations go in as halfs (a product within 3e-4); chunks as without it | 1 |
 | `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
 
-Three parts of the `fast` profile are known to change the output distribution: the output head (in two
-stages, or repacked), half activations on dense tiles (only where weights cannot run packed) and wide copy rounds.
+Four parts of the `fast` profile are known to change the output distribution: the output head (in two
+stages, or repacked), half activations on dense tiles (only where weights cannot run packed) and on the packed
+expert banks in forwards of 4 rows or more, and wide copy rounds.
 The packed weights change the logits by rounding only. The `exact` profile does not use them, because it
 promises the results of the plain matvec. The other parts change only how many drafts
 run and where they come from; the engine verifies every draft.
@@ -109,7 +111,6 @@ The product build does not read these variables.
 | `OPENMX_ATTN_SPLITS` | 0 | The threadgroups that share the keys of one (KV head, row) in the decode attention, 2 to 64. 0: the count chosen from the GPU's core count (the largest power of two at or below cores / KV heads). | not shown bit-identical: the partial softmaxes add up in another order |
 | `OPENMX_GDN_LAZY` | 1 | A decode forward keeps each row's update of the GatedDeltaNet state in a log, instead of the whole state after each row. The next forward applies the updates that stand. Copies of the state (marks, slots, wide rounds, prefill) apply them first. 0: each row writes the whole state. | bit-identical (tests/quants.zig) |
 | `OPENMX_GDN_RANK` | unset | With `OPENMX_GDN_LAZY`, in forwards of 2 to 8 rows: the GatedDeltaNet step reads the state as its base plus the updates in the log, and does not add the updates into the state first. Unset: on in the `fast` profile, off in `exact`. 0: off. 1: on in both. | not bit-identical: the numbers add up in another order. Mean KL 4e-8 to 3e-5 in three runs of about 700 rows of logits, one best token changed in all |
-| `OPENMX_BANK_ONE` | unset | The load lays out every IQ2 and IQ3 expert bank of the trunk for the matrix units (`kernels/mx_bank.h`) in place of the file's, and every forward reads that one copy: the row family by `kernels/mx_bank_rows.metal` in few rows (`OPENMX_BANK_LANES`) and by `kernels/mx_bank.metal` in more, the chunks and wide rounds by `kernels/moe_gather.metal`. The GPU does not hold the file's banks. Only with matrix units. | in more rows the activations go in as halfs (a product within 3e-4); chunks as without it |
 | `OPENMX_BANK_LANES` | 3 | The most rows of a forward in which the lanes multiply a packed bank by themselves, 0 to 8; in more rows the matrix units do. | the lanes take the activations as floats, the matrix units as halfs |
 | `OPENMX_ROUTER_BF16` | 1 | The load stores the router weights as `bf16` where the pack has them as f32 and each value stays the same bits. Other routers, and those that `OPENMX_REPACK` names, do not change. 0: the pack's own. | bit-identical (src/repack.zig checks each value) |
 | `OPENMX_SPIN` | unset | Waits for a trunk forward by polling as well. | no output effect |
