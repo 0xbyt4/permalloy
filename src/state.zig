@@ -795,6 +795,8 @@ pub const Slot = struct {
         for (out[0..made], 1..) |d, i| {
             ids[i] = d.id;
             const q = &self.proposals[i - 1];
+            // The GPU wrote it: a kernel of another build's layout must not run the copy out of bounds.
+            if (d.n > sample.max_cands) return error.BadDraft;
             q.n = d.n;
             @memcpy(q.ids[0..d.n], d.ids[0..d.n]);
             @memcpy(q.p[0..d.n], d.p[0..d.n]);
