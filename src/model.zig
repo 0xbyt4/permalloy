@@ -1464,6 +1464,17 @@ fn dropped(kind: u8, layer: usize) bool {
     return false;
 }
 
+/// The experts a row runs in layer `layer`: `most`, or what OPENMX_LAYER_PICKS ("17:4,*:6", the first that fits) says.
+fn layerPicks(layer: usize, most: usize) usize {
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_LAYER_PICKS") orelse return most), ',');
+    while (it.next()) |p| {
+        const colon = std.mem.indexOfScalar(u8, p, ':') orelse continue;
+        if (p[0] != '*' and (std.fmt.parseInt(usize, p[0..colon], 10) catch continue) != layer) continue;
+        return std.math.clamp(std.fmt.parseInt(usize, p[colon + 1 ..], 10) catch continue, 1, most);
+    }
+    return most;
+}
+
 /// Whether a knob is set to 0.
 fn turnedOff(comptime name: [:0]const u8) bool {
     return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
@@ -4412,6 +4423,8 @@ pub const Model = struct {
             }
             if (!dropped('m', layer)) {
                 try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", pending);
+                // Behind `hcRead`, which adds the block before this one with the picks that one had.
+                b.picks = layerPicks(layer, hp.picks);
                 try b.moe();
                 pending = true;
             }
