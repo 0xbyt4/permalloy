@@ -2907,6 +2907,35 @@ pub const Model = struct {
         return out;
     }
 
+    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more, packed
+    /// at load beside the file's, or null.
+    fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
+        const from = std.fmt.parseInt(usize, std.mem.span(knob("OPENMX_BANK") orelse return null), 10) catch 1;
+        if (from == 0 or m > max_rows or m < from or !md.ker.banks(wt.ty, wt.k, wt.rows / md.hp.experts, md.hp.picks)) return null;
+        const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = 0 };
+        if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
+        const gop = try md.mx_packed.getOrPut(md.gpa, key);
+        if (!gop.found_existing) {
+            const start = metal.hostSeconds();
+            const size = kernels.rowBytes(wt.ty, wt.k) * wt.rows;
+            const buf = try md.dev.buffer(size);
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const cmds = md.dev.commands();
+            const encoded = cmds.launch(try md.ker.mxBankPack(wt.k, wt.rows), &.{ .{ .buf = .{ wt.buf, wt.off } }, .of(buf) });
+            cmds.commit();
+            try encoded;
+            try cmds.wait();
+            gop.value_ptr.* = buf;
+            md.mx_bytes += size;
+            md.mx_seconds += metal.hostSeconds() - start;
+        }
+        var out = wt;
+        out.buf = gop.value_ptr.*;
+        out.off = 0;
+        return out;
+    }
+
     /// OPENMX_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
     /// that starts with the block names that block's only: "blk.3.ssm_out" one layer's, "ssm_out" every layer's.
     fn twiceOf(md: *const Model, prefix: []const u8, leaf: []const u8) bool {
@@ -3106,6 +3135,15 @@ pub const Model = struct {
                 try b.again(wt.leaf, out, x);
                 b.halved = x.key() + wt.k;
                 return;
+            }
+            if (o.picks and b.picks == hp.picks and o.gate == null and o.per == 1 and (if (o.pair != null) o.act == .none else o.act == .weigh)) {
+                const other = if (o.pair) |u| try b.md.bankOf(u, b.m) else null;
+                if (o.pair == null or other != null) if (try b.md.bankOf(wt, b.m)) |mx| {
+                    var binds = [_]Bind{ .{ .index = 0, .src = .{ .fixed = mx.buf }, .off = mx.off }, fx(1, x), .{ .index = 2, .src = .{ .fixed = out }, .off = o.out_off }, fx(4, b.md.scratch.pick), undefined };
+                    if (other) |u| binds[4] = .{ .index = 3, .src = .{ .fixed = u.buf }, .off = u.off };
+                    try b.add(wt.leaf, try b.md.ker.mxBank(.{ .ty = mx.ty, .k = mx.k, .n = mx.rows / hp.experts, .m = b.m, .act = o.act, .picks = b.picks, .own_rows = o.own_rows, .pair = other != null }), binds[0..if (other != null) 5 else 4]);
+                    return;
+                };
             }
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
             // The rows of all the tokens, which lie behind one another, go through the weight as many at a time as a
