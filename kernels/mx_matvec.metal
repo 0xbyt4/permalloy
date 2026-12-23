@@ -28,6 +28,7 @@ kernel void mx_matvec(const device uchar *w [[buffer(0)]], const device float *x
     const uint sg = simdgroup_index_in_threadgroup;
     const uint g = threadgroup_position_in_grid.x;
     constexpr uint steps = K / MX_KS / SPLIT;
+    static_assert(steps % MX_AHEAD == 0, "a simdgroup walks whole runs of MX_AHEAD steps");
     const size_t off = size_t(g) * MX_GROUP;
 #if PAIR
     const device uchar *wg = (sg < SPLIT ? w : up) + off;
