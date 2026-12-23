@@ -28,6 +28,9 @@ pub const GgmlType = enum(u32) {
     iq4_xs = 23,
     iq1_m = 29,
     bf16 = 30,
+    /// The engine's own, in no file: 128 weights as a half scale and 64 bytes of two 4-bit integers from -8 up, the
+    /// first in the low bits. The matrix units multiply its integers as they lie (kernels/mx_walk.h). 4.125 bits a weight.
+    i4 = 40,
     _,
 
     pub fn supported(self: GgmlType) bool {
@@ -39,6 +42,7 @@ pub const GgmlType = enum(u32) {
         return switch (self) {
             .f32, .f16, .bf16 => 1,
             .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .iq4_nl => 32,
+            .i4 => 128,
             .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq2_s, .iq4_xs, .iq1_s, .iq1_m => 256,
             _ => 0,
         };
@@ -68,6 +72,7 @@ pub const GgmlType = enum(u32) {
             .iq4_xs => 136,
             .iq1_s => 50,
             .iq1_m => 56,
+            .i4 => 66,
             _ => 0,
         };
     }
@@ -121,6 +126,9 @@ pub fn dequantize(ty: GgmlType, src: []const u8, dst: []f32) Error!void {
             .iq2_xs => iq2Xs(blk, y),
             .iq1_s => iq1S(blk, y),
             .iq1_m => iq1M(blk, y),
+            .i4 => for (y, 0..) |*v, k| {
+                v.* = half(blk, 0) * int(@as(i32, @as(i4, @bitCast(@as(u4, @truncate(blk[2 + k / 2] >> @intCast(4 * (k % 2))))))));
+            },
             else => unreachable,
         }
     }

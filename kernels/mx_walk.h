@@ -68,6 +68,19 @@ typedef char4 MX_S4;
 typedef int8_t MX_T;
 typedef char4 MX_S4;
 #define MX_LUT 1
+#elif TY == 40
+// 4 bits from -8 up, one half scale for MX_BLOCK steps of a row and nothing else: the layout of `i4` (src/quants.zig).
+#define MX_PLAIN 1
+#define MX_NATIVE 1
+// Few long loads in a row for a small weight (a lane waits for each step's): 64 weights a step, else 32.
+#ifndef MX_KS
+#define MX_KS 32
+#endif
+#define MX_BLOCK (128 / MX_KS)
+#define MX_MIN 0
+#define MX_BITS 4
+typedef int4b_format MX_T;
+typedef uchar4 MX_S4;
 #elif TY == 30
 // Straight off the file's rows: no scales, no packing.
 #define MX_RAW 1
@@ -86,6 +99,9 @@ typedef bfloat MX_T;
 #ifndef MX_RAW
 #define MX_RAW 0
 #endif
+#ifndef MX_PLAIN
+#define MX_PLAIN 0
+#endif
 
 #if NT != 32 && !(NT == 16 && MX_NATIVE)
 #error "mx_walk.h: no group of NT rows for this TY"
@@ -96,7 +112,7 @@ typedef bfloat MX_T;
 #define MX_PAY 64
 #define MX_GROUP (size_t(K) * 2 * NT)
 #else
-#define MX_HEAD (NT * sizeof(MX_S4) / 4 * (1 + MX_MIN))
+#define MX_HEAD (MX_PLAIN ? 0 : NT * sizeof(MX_S4) / 4 * (1 + MX_MIN))
 #define MX_FLOATS (MX_BLOCK > 1 ? 2 * NT * (1 + MX_MIN) : 0)
 #define MX_PAY (NT * MX_BITS * MX_KS / 8)
 // Bytes of a group.
@@ -114,6 +130,22 @@ template <typename C>
 inline uint2 mx_at(thread const C &c, uint e) {
     const auto at = c.get_multidimensional_index(uint16_t(e));
     return uint2(uint(at[0]), uint(at[1]));
+}
+
+// The fours of activations a lane holds of a step, and the left operand's registers off them: the rounded and the rest.
+#define MX_XN (MX_KS / 16)
+template <typename A>
+inline void mx_left(thread A &a, thread const float4 *x) {
+#pragma unroll
+    for (uint i = 0; i < MX_XN; i++) {
+        const half4 h = half4(x[i]);
+        const half4 l = half4(x[i] - float4(h));
+#pragma unroll
+        for (uint e = 0; e < 4; e++) {
+            a[8 * i + e] = h[e];
+            a[8 * i + 4 + e] = l[e];
+        }
+    }
 }
 
 #if MX_LUT
@@ -212,7 +244,10 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
     const device uchar *p = w + size_t(first / MX_BLOCK) * (MX_GROUP / (K / MX_KS / MX_BLOCK));
 #endif
 #if MX_BLOCK > 1
-    float4 bd[2], bm[2];
+    float4 bd[2];
+#if MX_MIN
+    float4 bm[2];
+#endif
 #endif
     for (uint s = 0; s < steps; s++) {
 #if MX_BLOCK > 1
@@ -227,22 +262,10 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
             p += MX_FLOATS;
         }
 #endif
-        float4 x0 = 0, x1 = 0;
-        if (o.m < rows) {
-            x0 = *(const device float4 *)(xm + s * MX_KS);
-            if (MX_KS == 32) x1 = *(const device float4 *)(xm + s * MX_KS + 16);
-        }
-        const half4 h0 = half4(x0), h1 = half4(x1);
-        const half4 l0 = half4(x0 - float4(h0)), l1 = half4(x1 - float4(h1));
+        float4 xs4[MX_XN];
 #pragma unroll
-        for (uint e = 0; e < 4; e++) {
-            a[e] = h0[e];
-            a[4 + e] = l0[e];
-            if (MX_KS == 32) {
-                a[8 + e] = h1[e];
-                a[12 + e] = l1[e];
-            }
-        }
+        for (uint i = 0; i < MX_XN; i++) xs4[i] = o.m < rows ? *(const device float4 *)(xm + s * MX_KS + 16 * i) : 0.0f;
+        mx_left(a, xs4);
         const device uchar *q = p + MX_HEAD;
 #if MX_NATIVE
 #if MX_RAW
@@ -262,7 +285,8 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
 #endif
         op.run(a, b, r);
 #if MX_MIN
-        const float4 x2 = x0 + x1;
+        float4 x2 = xs4[0];
+        if (MX_XN == 2) x2 += xs4[MX_XN - 1];
         float sx = (x2.x + x2.y) + (x2.z + x2.w);
         sx += simd_shuffle_xor(sx, 1);
         sx += simd_shuffle_xor(sx, 8);
@@ -274,9 +298,13 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
 #if MX_RAW
             o.v[j] += v;
 #else
+#if MX_PLAIN
+            float4 d = bd[j];
+#else
             float4 d = float4(((const device MX_S4 *)p)[n4 + 4 * j]);
 #if MX_BLOCK > 1
             d *= bd[j];
+#endif
 #endif
             o.v[j] += d * v;
 #if MX_MIN
@@ -299,14 +327,17 @@ inline MxSums mx_walk(const device uchar *w, const device float *x, uint xs, uin
 #ifndef MX_AHEAD
 #define MX_AHEAD 1
 #endif
+// A lane's fours of weights a step.
+#define MX_RUNS (NT * MX_KS / 128)
+// Steps of 64 take the weights from memory alone (the matrix units allow no more than 32 of a register operand).
 #if MX_AHEAD > 1 && !MX_RAW
 struct MxStep {
-    float4 x0, x1;
+    float4 x[MX_XN];
     MX_S4 d[NT / 16], mn[NT / 16];
 #if MX_NATIVE && MX_BITS == 8
-    char4 q[NT / 4];
+    char4 q[MX_RUNS];
 #elif MX_NATIVE
-    ushort q[NT / 4];
+    ushort q[MX_RUNS];
 #elif TY == 14
     uint2 q;
     uint top;
@@ -320,7 +351,7 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
     MxOp op;
     // 4-bit weights sit in registers as bytes.
 #if MX_NATIVE && MX_BITS == 4
-    typedef uint8_t R;
+    typedef metal::conditional_t<TY == 40, int8_t, uint8_t> R;
 #else
     typedef MX_T R;
 #endif
@@ -337,14 +368,19 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
     const device float *xm = x + size_t(live ? o.m : 0) * xs + first * MX_KS + mx_at(a, 0).x;
     const device uchar *p = w + size_t(first / MX_BLOCK) * (MX_GROUP / (K / MX_KS / MX_BLOCK));
 #if MX_NATIVE
-    uint qat[NT / 4];
+    uint qat[MX_RUNS];
 #pragma unroll
-    for (uint g = 0; g < NT / 4; g++) {
+    for (uint g = 0; g < MX_RUNS; g++) {
         const uint2 e = mx_at(b, 4 * g);
         qat[g] = (e.y * MX_KS + e.x) * MX_BITS / 8;
     }
 #endif
-    float4 bd[2], bm[2];
+#if MX_BLOCK > 1
+    float4 bd[2];
+#if MX_MIN
+    float4 bm[2];
+#endif
+#endif
     for (uint s = 0; s < steps; s += MX_AHEAD) {
 #if MX_BLOCK > 1
         if (s % MX_BLOCK == 0) {
@@ -363,16 +399,16 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
         for (uint u = 0; u < MX_AHEAD; u++) {
             const device uchar *h = p + u * (MX_HEAD + MX_PAY);
             const device uchar *q = h + MX_HEAD;
-            t[u].x0 = *(const device float4 *)(xm + (s + u) * MX_KS);
-            if (MX_KS == 32) t[u].x1 = *(const device float4 *)(xm + (s + u) * MX_KS + 16);
+#pragma unroll
+            for (uint i = 0; i < MX_XN; i++) t[u].x[i] = *(const device float4 *)(xm + (s + u) * MX_KS + 16 * i);
 #pragma unroll
             for (uint j = 0; j < NT / 16; j++) {
-                t[u].d[j] = ((const device MX_S4 *)h)[n4 + 4 * j];
+                if (!MX_PLAIN) t[u].d[j] = ((const device MX_S4 *)h)[n4 + 4 * j];
                 if (MX_MIN) t[u].mn[j] = ((const device MX_S4 *)h)[n4 + 4 * j + NT / 4];
             }
 #if MX_NATIVE
 #pragma unroll
-            for (uint g = 0; g < NT / 4; g++) t[u].q[g] = *(const device MX_Q *)(q + qat[g]);
+            for (uint g = 0; g < MX_RUNS; g++) t[u].q[g] = *(const device MX_Q *)(q + qat[g]);
 #elif TY == 14
             t[u].q = ((const device uint2 *)q)[lane];
             t[u].top = ((const device uint *)(q + 256))[lane];
@@ -384,30 +420,22 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
         p += MX_AHEAD * (MX_HEAD + MX_PAY);
 #pragma unroll
         for (uint u = 0; u < MX_AHEAD; u++) {
-            const float4 x0 = live ? t[u].x0 : 0.0f, x1 = live && MX_KS == 32 ? t[u].x1 : 0.0f;
-            const half4 h0 = half4(x0), h1 = half4(x1);
-            const half4 l0 = half4(x0 - float4(h0)), l1 = half4(x1 - float4(h1));
 #pragma unroll
-            for (uint e = 0; e < 4; e++) {
-                a[e] = h0[e];
-                a[4 + e] = l0[e];
-                if (MX_KS == 32) {
-                    a[8 + e] = h1[e];
-                    a[12 + e] = l1[e];
-                }
-            }
+            for (uint i = 0; i < MX_XN; i++) t[u].x[i] = live ? t[u].x[i] : 0.0f;
+            mx_left(a, t[u].x);
 #if MX_NATIVE && MX_BITS == 8
 #pragma unroll
-            for (uint e = 0; e < NT; e++) b[e] = t[u].q[e / 4][e % 4];
+            for (uint e = 0; e < 4 * MX_RUNS; e++) b[e] = t[u].q[e / 4][e % 4];
 #elif MX_NATIVE
 #pragma unroll
-            for (uint e = 0; e < NT; e++) b[e] = uint8_t((t[u].q[e / 4] >> (4 * (e % 4))) & 15);
+            for (uint e = 0; e < 4 * MX_RUNS; e++) b[e] = R(TY == 40 ? int((t[u].q[e / 4] >> (4 * (e % 4))) & 15) << 28 >> 28 : int((t[u].q[e / 4] >> (4 * (e % 4))) & 15));
 #else
             mx_put(b, t[u].q, t[u].top MX_LUT_USE);
 #endif
             op.run(a, b, r);
 #if MX_MIN
-            const float4 x2 = x0 + x1;
+            float4 x2 = t[u].x[0];
+            if (MX_XN == 2) x2 += t[u].x[MX_XN - 1];
             float sx = (x2.x + x2.y) + (x2.z + x2.w);
             sx += simd_shuffle_xor(sx, 1);
             sx += simd_shuffle_xor(sx, 8);
@@ -416,9 +444,13 @@ inline MxSums mx_walk_ahead(const device uchar *w, const device float *x, uint x
             for (uint j = 0; j < NT / 16; j++) {
                 const uint e = 8 * j;
                 const float4 v = float4(r[e], r[e + 1], r[e + 2], r[e + 3]) + float4(r[e + 4], r[e + 5], r[e + 6], r[e + 7]);
+#if MX_PLAIN
+                float4 d = bd[j];
+#else
                 float4 d = float4(t[u].d[j]);
 #if MX_BLOCK > 1
                 d *= bd[j];
+#endif
 #endif
                 o.v[j] += d * v;
 #if MX_MIN
