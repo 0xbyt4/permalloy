@@ -74,7 +74,7 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | `OPENMX_DRAFT_SEEN` | 0 | The draft shortlist also holds up to this many ids above `OPENMX_DRAFT_SHORT` that the conversation already has. | exact | 2048 |
 | `OPENMX_SEEN_FAR` | 2 | With `OPENMX_DRAFT_SEEN`: the head drafts over every id when more than this many ids in the last 64 tokens were new to the conversation. | exact | 8 |
 | `OPENMX_BANK_ONE` | 0 | `1`: the load lays out every IQ2 and IQ3 expert bank of the trunk for the matrix units (`kernels/mx_bank.h`) in place of the file's, and every forward reads that one copy: the row family by `kernels/mx_bank_rows.metal` in few rows (`OPENMX_BANK_LANES`) and by `kernels/mx_bank.metal` in more, the chunks and wide rounds by `kernels/moe_gather.metal`. The GPU does not hold the file's banks. Only with matrix units. `0`: the file's banks as they are. | in more rows the activations go in as halfs (a product within 3e-4); chunks as without it | 1 |
-| `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 64 |
+| `OPENMX_WIDE` | 0 | The most rows of a wide copy round. 0: no wide rounds. At most 512. A round is as wide as the distance between the copy's breaks so far makes worth it. Each row keeps 1 MB of logits. Wide rounds need a GPU with matrix units. | lossy (the rows take their logits from the chunk path) | 256 |
 
 Four parts of the `fast` profile are known to change the output distribution: the output head (in two
 stages, or repacked), half activations on dense tiles (only where weights cannot run packed) and on the packed
