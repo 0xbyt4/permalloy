@@ -2954,12 +2954,12 @@ pub const Model = struct {
         const gop = try md.mx_packed.getOrPut(md.gpa, key);
         if (!gop.found_existing) {
             const start = metal.hostSeconds();
-            const size = kernels.rowBytes(wt.ty, wt.k) * wt.rows;
+            const size = kernels.Kernels.bankBytes(wt.ty, wt.k, wt.rows).?;
             const buf = try md.dev.buffer(size);
             const pool = metal.Pool.open();
             defer pool.close();
             const cmds = md.dev.commands();
-            const encoded = cmds.launch(try md.ker.mxBankPack(wt.k, wt.rows), &.{ .{ .buf = .{ wt.buf, wt.off } }, .of(buf) });
+            const encoded = cmds.launch(try md.ker.mxBankPack(wt.ty, wt.k, wt.rows), &.{ .{ .buf = .{ wt.buf, wt.off } }, .of(buf) });
             cmds.commit();
             try encoded;
             try cmds.wait();

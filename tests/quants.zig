@@ -530,7 +530,7 @@ test "a bank that reads an expert once for the tokens that picked it leaves the 
     }
 }
 
-test "a packed bank on the matrix units equals the CPU's products: 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down" {
+test "a packed bank on the matrix units equals the CPU's products: every packed type, 1-8 tokens, shared and lone picks, the SwiGLU's pair and the weighted down" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -541,17 +541,17 @@ test "a packed bank on the matrix units equals the CPU's products: 1-8 tokens, s
     const rng = prng.random();
     const Case = struct { k: usize, n: usize, experts: usize, pair: bool };
     const cases = [_]Case{ .{ .k = 2048, .n = 64, .experts = 11, .pair = true }, .{ .k = 512, .n = 160, .experts = 30, .pair = false } };
-    for (cases) |c| {
-        const size = kernels.rowBytes(.iq3_s, c.k) * c.n * c.experts;
+    inline for (.{ GgmlType.iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for (cases) |c| {
+        const size = kernels.rowBytes(ty, c.k) * c.n * c.experts;
         var mx: [2]metal.Buffer = undefined;
         var refs: [2][]f32 = undefined;
         for (&mx, &refs) |*b, *ref| {
             const file = try g.dev.buffer(size);
             defer file.deinit();
             ref.* = try gpa.alloc(f32, c.experts * c.n * c.k);
-            try makeWeight(.iq3_s, rng, c.k, c.experts * c.n, file.bytes(), ref.*);
-            b.* = try g.dev.buffer(size);
-            try g.run(try g.ks.mxBankPack(c.k, c.experts * c.n), &.{ file, b.* }, &.{ 0, 0 });
+            try makeWeight(ty, rng, c.k, c.experts * c.n, file.bytes(), ref.*);
+            b.* = try g.dev.buffer(kernels.Kernels.bankBytes(ty, c.k, c.experts * c.n).?);
+            try g.run(try g.ks.mxBankPack(ty, c.k, c.experts * c.n), &.{ file, b.* }, &.{ 0, 0 });
         }
         defer for (mx, refs) |b, ref| {
             b.deinit();
@@ -577,7 +577,7 @@ test "a packed bank on the matrix units equals the CPU's products: 1-8 tokens, s
             const out = try g.dev.buffer(m * picks * c.n * 4);
             defer out.deinit();
             @memset(out.bytes(), 0xFF);
-            try g.run(try g.ks.mxBank(.{ .ty = .iq3_s, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
+            try g.run(try g.ks.mxBank(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, 0, 0, 0, 0 });
             for (0..m * picks) |z| for (0..c.n) |r| {
                 const e = pick.as(u32)[2 * z];
                 var sum = [2]f64{ 0, 0 };
@@ -592,12 +592,12 @@ test "a packed bank on the matrix units equals the CPU's products: 1-8 tokens, s
                 const got = out.as(f32)[z * c.n + r];
                 // The activations go in as halfs: 2^-11 of each at most.
                 if (!(@abs(want - got) <= 6e-4 * tol + 1e-30)) {
-                    std.debug.print("k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ c.k, c.n, m, z, r, got, want });
+                    std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
                     return error.TestUnexpectedResult;
                 }
             };
         }
-    }
+    };
 }
 
 test "a bank's weight rows a simdgroup leave its outputs, bit for bit: every type, 1-8 tokens, the weighted down and the SwiGLU's pair" {
