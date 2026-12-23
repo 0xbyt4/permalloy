@@ -2284,9 +2284,14 @@ pub const Model = struct {
         if (md.share) |b| @memset(b.bytes(), 0);
         {
             // The trial waits for Metal's compiler, and this for the disk: side by side.
-            const trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
+            var trial: ?std.Thread = std.Thread.spawn(.{}, tryUnits, .{ md, tuning }) catch null;
             defer if (trial) |t| t.join();
             if (trial == null) md.tryUnits(tuning);
+            // Whether the GPU holds the file's expert banks hangs on the trial.
+            if (md.banksOne()) if (trial) |t| {
+                t.join();
+                trial = null;
+            };
             try md.wrapShards();
             loadPhase("map and touch the weights", &phase);
         }
@@ -2513,7 +2518,18 @@ pub const Model = struct {
                 }
             }
         };
-        return units.differs(gpa, ker, forms.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
+        var banks: std.ArrayList(units.Bank) = .empty;
+        defer banks.deinit(gpa);
+        if (md.banksOne()) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!md.banksOnly(name, t) or std.mem.endsWith(u8, name, "ffn_up_exps.weight")) continue;
+            var other: [64]u8 = undefined;
+            const cut = std.mem.lastIndexOf(u8, name, "ffn_").?;
+            const up = if (std.mem.endsWith(u8, name, "ffn_gate_exps.weight")) md.file.tensors.get(try std.fmt.bufPrint(&other, "{s}ffn_up_exps.weight", .{name[0..cut]})).?.data else null;
+            for (banks.items) |b| {
+                if (b.ty == t.ty and (b.up == null) == (up == null)) break;
+            } else try banks.append(gpa, .{ .ty = t.ty, .k = @intCast(t.dims[0]), .data = t.data, .up = up });
+        };
+        return units.differs(gpa, ker, forms.items, banks.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
     }
 
     /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
