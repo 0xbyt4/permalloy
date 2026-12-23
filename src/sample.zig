@@ -17,6 +17,7 @@ var blend_knob: f32 = 0;
 var bend_knob: f32 = 0;
 var keep_repeats_knob: usize = 2;
 var mix_knob: [8]f32 = @splat(0);
+var mix_below_knob: f32 = 1;
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -26,6 +27,7 @@ fn readKnobs() void {
     if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
     if (knob("OPENMX_BLEND")) |t| blend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
     if (knob("OPENMX_KEEP_REPEATS")) |t| keep_repeats_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 2;
+    if (knob("OPENMX_MIX_BELOW")) |t| mix_below_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
     if (knob("OPENMX_BEND")) |t| bend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
     if (knob("OPENMX_MIX")) |t| {
         var parts = std.mem.splitScalar(u8, std.mem.span(t), ',');
@@ -281,8 +283,9 @@ pub const Sampler = struct {
         readKnobs();
         if (blend_knob > 0 and @max(q.n, q.wide) > 1 and n > 1) blend(cands[0..n], p[0..n], q, blend_knob);
         // As lenient acceptance, not where the draft goes on with a repeat of the text (`share` is 1 there).
-        if (bend_knob > 1 and q.n > 1 and n > 1 and self.bends) bend(cands[0..n], p[0..n], q, bend_knob, repeating(self.said, cands[0..n], keep_repeats_knob));
-        if (self.mix > 0 and @max(q.n, q.wide) > 1 and n > 1) mixIn(cands[0..n], p[0..n], q, self.mix, repeating(self.said, cands[0..n], keep_repeats_knob));
+        const open = n > 1 and unsure(p[0..n], mix_below_knob);
+        if (bend_knob > 1 and q.n > 1 and open and self.bends) bend(cands[0..n], p[0..n], q, bend_knob, repeating(self.said, cands[0..n], keep_repeats_knob));
+        if (self.mix > 0 and @max(q.n, q.wide) > 1 and open) mixIn(cands[0..n], p[0..n], q, self.mix, repeating(self.said, cands[0..n], keep_repeats_knob));
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
@@ -534,6 +537,12 @@ pub const Proposal = struct {
     }
 };
 
+/// Whether no candidate has a chance of `below` or more. Where one has, the others are mostly wrong (a digit, a copied
+/// letter), and lending the draft's distribution weight turns its errors into the reply's.
+fn unsure(p: []const f32, below: f32) bool {
+    return below >= 1 or std.mem.max(f32, p) < below;
+}
+
 /// p becomes (1 - a g) p + a q over the tokens p keeps, g their share of q: a mean of two predictors, whose errors are
 /// partly their own. A token that p's chain cut off gets nothing, and a row that p gives to one token stays as it is.
 /// The draft is then held to the mixture by the exact rule. On held-out human text a = 0.3 lowers the loss a token.
@@ -618,6 +627,13 @@ fn testCands(comptime n: usize, step: f32) [n]Cand {
     var out: [n]Cand = undefined;
     for (&out, 0..) |*c, i| c.* = .{ .id = @intCast(i), .logit = -step * @as(f32, @floatFromInt(i)) };
     return out;
+}
+
+test "a mixture leaves a row alone whose best candidate reaches the limit" {
+    try std.testing.expect(!unsure(&.{ 0.7, 0.3 }, 0.7));
+    try std.testing.expect(!unsure(&.{ 0.1, 0.9 }, 0.7));
+    try std.testing.expect(unsure(&.{ 0.6, 0.4 }, 0.7));
+    try std.testing.expect(unsure(&.{ 0.9, 0.1 }, 1));
 }
 
 test "the candidates that repeat the text keep the model's chance under a mixture and a bend" {
