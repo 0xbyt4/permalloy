@@ -108,6 +108,8 @@ pub const Sampler = struct {
     mix: f32 = 0,
     /// Whether OPENMX_BEND applies to the row (`bendsAt`).
     bends: bool = false,
+    /// The conversation so far, for `bend`.
+    text: []const u32 = &.{},
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
     bias: []const Bias = &.{},
@@ -277,7 +279,11 @@ pub const Sampler = struct {
         readKnobs();
         if (blend_knob > 0 and @max(q.n, q.wide) > 1 and n > 1) blend(cands[0..n], p[0..n], q, blend_knob);
         // As lenient acceptance, not where the draft goes on with a repeat of the text (`share` is 1 there).
-        if (bend_knob > 1 and q.n > 1 and n > 1 and self.bends) bend(cands[0..n], p[0..n], q, bend_knob);
+        if (bend_knob > 1 and q.n > 1 and n > 1 and self.bends) {
+            var said: [max_cands]bool = undefined;
+            saidNext(self.text, cands[0..n], &said);
+            bend(cands[0..n], p[0..n], q, bend_knob, &said);
+        }
         if (self.mix > 0 and @max(q.n, q.wide) > 1) mixIn(cands[0..n], p[0..n], q, self.mix);
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
@@ -539,28 +545,52 @@ fn mixIn(cands: []const Cand, p: []f32, q: *const Proposal, a: f32) void {
     for (cands, p) |c, *w| w.* = (1 - a * got) * w.* + a * q.of(c.id);
 }
 
-/// OPENMX_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that makes it sum to 1.
+/// OPENMX_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that keeps the sum.
 /// Of all distributions this one gives the draft the most chance to stand, sum min(p', q), for its distance KL(p' || p):
 /// where p' < q a token's gain is the same per unit, so p' / p is one constant there (c k), and another where p' > q (c).
 /// No token gets more than k times its chance under p, and one that p gives nothing stays at nothing. The draft is then
-/// held to p' by the exact rule.
-fn bend(cands: []const Cand, p: []f32, q: *const Proposal, k: f32) void {
+/// held to p' by the exact rule. The tokens in `said` (`saidNext`) keep p: the head repeats the text more than the trunk
+/// does, and a rule that follows it there feeds repeats that feed the next ones.
+fn bend(cands: []const Cand, p: []f32, q: *const Proposal, k: f32, said: *const [max_cands]bool) void {
     var qs: [max_cands]f32 = undefined;
-    for (cands, qs[0..cands.len]) |c, *w| w.* = q.of(c.id);
+    var room: f32 = 0;
+    for (cands, p, qs[0..cands.len], said[0..cands.len]) |c, w, *d, keeps| {
+        d.* = q.of(c.id);
+        if (!keeps) room += w;
+    }
+    if (room <= 0) return;
     var lo = 1 / k;
     var hi: f32 = 1;
     for (0..24) |_| {
         const c = (lo + hi) / 2;
         var sum: f32 = 0;
-        for (p, qs[0..p.len]) |w, d| sum += @min(@max(d, c * w), c * k * w);
-        if (sum > 1) hi = c else lo = c;
+        for (p, qs[0..p.len], said[0..p.len]) |w, d, keeps| {
+            if (!keeps) sum += @min(@max(d, c * w), c * k * w);
+        }
+        if (sum > room) hi = c else lo = c;
     }
     var sum: f32 = 0;
-    for (p, qs[0..p.len]) |*w, d| {
+    for (p, qs[0..p.len], said[0..p.len]) |*w, d, keeps| if (!keeps) {
         w.* = @min(@max(d, lo * w.*), lo * k * w.*);
         sum += w.*;
+    };
+    for (p, said[0..p.len]) |*w, keeps| if (!keeps) {
+        w.* *= room / sum;
+    };
+}
+
+/// Which of `cands` followed the last two tokens of `text` where they stood in it before.
+fn saidNext(text: []const u32, cands: []const Cand, said: *[max_cands]bool) void {
+    @memset(said, false);
+    if (text.len < 3) return;
+    const a = text[text.len - 2];
+    const b = text[text.len - 1];
+    for (text[0 .. text.len - 2], text[1 .. text.len - 1], text[2..]) |x, y, next| {
+        if (y != b or x != a) continue;
+        for (cands, said[0..cands.len]) |c, *s| if (c.id == next) {
+            s.* = true;
+        };
     }
-    for (p) |*w| w.* /= sum;
 }
 
 /// OPENMX_BLEND (bench, lossy): the row's distribution becomes p^(1 - by) q^by, normed over the tokens p keeps. Two
@@ -601,7 +631,8 @@ test "a bent row sums to 1, gives no token over k times its chance, and lets the
     q.p[0..4].* = .{ 0.7, 0.1, 0.1, 0.1 };
     const was = [_]f32{ 0.6, 0.3, 0.1, 0 };
     var p = was;
-    bend(&cands, &p, &q, 1.5);
+    const none: [max_cands]bool = @splat(false);
+    bend(&cands, &p, &q, 1.5, &none);
     var sum: f32 = 0;
     var exact: f32 = 0;
     var bent: f32 = 0;
@@ -619,8 +650,18 @@ test "a bent row sums to 1, gives no token over k times its chance, and lets the
     q.p[3] = 0;
     for (q.p[0..3]) |*w| w.* /= 0.9;
     const before = same;
-    bend(&cands, &same, &q, 2);
+    bend(&cands, &same, &q, 2, &none);
     for (before, same) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+    // What followed the last two tokens before keeps its chance; the rest is bent within its own share.
+    var said: [max_cands]bool = undefined;
+    saidNext(&.{ 7, 8, 1, 5, 8, 2, 7, 8 }, &cands, &said);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, said[0..4]);
+    var held = was;
+    q.p[0..4].* = .{ 0.5, 0.4, 0.05, 0.05 };
+    bend(&cands, &held, &q, 2, &said);
+    try std.testing.expectEqual(was[1], held[1]);
+    try std.testing.expect(held[2] > was[2]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), held[0] + held[1] + held[2] + held[3], 1e-6);
 }
 
 test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's" {
