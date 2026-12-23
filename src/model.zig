@@ -2863,10 +2863,15 @@ pub const Model = struct {
         return out;
     }
 
-    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more, packed
-    /// at load beside the file's, or null.
+    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
+    /// (OPENMX_BANK_IQ2: an IQ2 bank), packed at load beside the file's, or null.
     fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
-        const from = std.fmt.parseInt(usize, std.mem.span(knob("OPENMX_BANK") orelse return null), 10) catch 1;
+        const all = knob("OPENMX_BANK") orelse return null;
+        const own = switch (wt.ty) {
+            .iq2_xxs, .iq2_xs, .iq2_s => knob("OPENMX_BANK_IQ2"),
+            else => null,
+        };
+        const from = std.fmt.parseInt(usize, std.mem.span(own orelse all), 10) catch 1;
         if (from == 0 or m > max_rows or m < from or !md.ker.banks(wt.ty, wt.k, wt.rows / md.hp.experts, md.hp.picks)) return null;
         const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = 0 };
         if (md.ker.listing and !md.mx_packed.contains(key)) return wt;
