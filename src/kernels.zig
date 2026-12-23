@@ -285,12 +285,25 @@ pub const Kernels = struct {
     /// Whether an MoE bank of `ty` runs packed on the matrix units (kernels/mx_bank.metal), an expert read once for all
     /// the tokens that picked it.
     pub fn banks(self: *const Kernels, ty: GgmlType, k: usize, n: usize, picks: usize) bool {
-        return ty == .iq3_s and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("OPENMX_PICK_MIN") == null;
+        return bankBytes(ty, k, n) != null and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("OPENMX_PICK_MIN") == null;
     }
 
-    /// The file's bank packed, in as many bytes: buffers w, out.
-    pub fn mxBankPack(self: *Kernels, k: usize, n: usize) !Launch {
-        const p = try self.get("mx_bank_pack", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
+    /// The bytes of `rows` rows of `k` weights as kernels/mx_bank.h lays them out, or null for a type it has no layout for.
+    pub fn bankBytes(ty: GgmlType, k: usize, rows: usize) ?usize {
+        const step: usize = switch (ty) {
+            .iq3_s => 432,
+            .iq3_xxs => 400,
+            .iq2_s => 320,
+            .iq2_xs => 304,
+            .iq2_xxs => 272,
+            else => return null,
+        };
+        return rows / 32 * (k / 256) * (64 + 8 * step);
+    }
+
+    /// The file's bank packed: buffers w, out (`bankBytes`).
+    pub fn mxBankPack(self: *Kernels, ty: GgmlType, k: usize, n: usize) !Launch {
+        const p = try self.get("mx_bank_pack", &.{ .{ .name = "TY", .value = @intFromEnum(ty) }, .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) } });
         return .{ .pipeline = p, .groups = .{ (n + 127) / 128, 1, 1 }, .group = .{ 128, 1, 1 } };
     }
 
@@ -302,8 +315,10 @@ pub const Kernels = struct {
                 return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
             }
         }.of;
-        const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", 8) else num("OPENMX_BANK_SPLIT", 4);
+        // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows.
+        const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("OPENMX_BANK_SPLIT", 4);
         const p = try self.get("mx_bank", &.{
+            .{ .name = "TY", .value = @intFromEnum(o.ty) },
             .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },
             .{ .name = "M", .value = @intCast(o.m) },                    .{ .name = "PICKS", .value = @intCast(o.picks) },
             .{ .name = "PAIR", .value = @intFromBool(o.pair) },          .{ .name = "SPLIT", .value = @intCast(split) },
