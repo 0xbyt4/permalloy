@@ -137,6 +137,8 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 |---|---|
 | `--profile exact\|fast` | the profile; `fast` unless given |
 | `--accept S` | the share of the draft head's probability that a draft is held to, above 0 and at most 1; 1 (the exact rule) unless given. Under `--profile exact` only 1 is allowed |
+| `--bend K` | where the best token has a chance under 0.7, move the chances towards the draft's, to at most K times and at least 1/K of the model's own (4 is measured). More drafts stand; lossy, so off unless given. Not under `--profile exact` |
+| `--weights FILE` | weights made for this model that replace its own ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)): faster and lossy. None unless given. Not under `--profile exact` |
 | `--port N` | the API port; 8080 unless given |
 | `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |

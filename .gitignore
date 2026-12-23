@@ -1,6 +1,7 @@
 # Build output
 /out/
 /.out/
+/src/kernel_sums.txt
 /kernels/*.proj
 /kernels/*.owt
 /zig-out/

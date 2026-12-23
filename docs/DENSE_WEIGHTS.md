@@ -26,8 +26,11 @@ as the hyper-connections, which save three times that.
 
    ```sh
    python3 tools/dense_weights.py round <model.gguf> inputs.dump dense.owt
-   OPENMX_WEIGHTS=dense.owt out/openmx-bench <model.gguf> --profile fast
+   out/openmx <model.gguf> --weights dense.owt
    ```
+
+   The bench build takes the same option, or `OPENMX_WEIGHTS` with several files. The file names the model's weights and
+   not the pack: use it only with the model it was made from.
 
 ## What it costs
 

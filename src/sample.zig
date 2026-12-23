@@ -13,9 +13,9 @@ const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
 var lenient_tv_knob: ?f32 = null;
-var bend_knob: f32 = 0;
+var bend_knob: ?f32 = null;
 var keep_repeats_knob: usize = 2;
-var bend_below_knob: f32 = 1;
+var bend_below_knob: ?f32 = null;
 var knobs_read = false;
 
 fn readKnobs() void {
@@ -59,7 +59,20 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
-/// Whether a row's distribution is bent towards the draft's (OPENMX_BEND): not where the draft goes on with a repeat of
+/// How far a row is bent towards the draft's distribution, 0: not at all. OPENMX_BEND (bench) wins over `--bend`.
+fn bendBy() f32 {
+    readKnobs();
+    return bend_knob orelse model.bend_by;
+}
+
+/// The best candidate's chance from which a row keeps its own distribution: OPENMX_BEND_BELOW (bench), else `--bend`'s
+/// limit, and every row (1) under OPENMX_BEND.
+fn bendBelow() f32 {
+    readKnobs();
+    return bend_below_knob orelse if (bend_knob == null) model.bend_below else 1;
+}
+
+/// Whether a row's distribution is bent towards the draft's (`--bend`, OPENMX_BEND): not where the draft goes on with a repeat of
 /// the text of `run` tokens or more, as there it would feed a loop.
 pub fn bendsAt(run: usize) bool {
     const least = repeatRun();
@@ -93,7 +106,7 @@ pub const Sampler = struct {
     order: []const Stage = &default_order,
     /// The text up to the row, its own token included, for `repeating`: read only where `bends` is on.
     said: []const u32 = &.{},
-    /// Whether OPENMX_BEND applies to the row (`bendsAt`).
+    /// Whether `--bend` applies to the row (`bendsAt`).
     bends: bool = false,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
@@ -259,10 +272,10 @@ pub const Sampler = struct {
         // A draft q gave no chance was not drawn from q: the row draws from p alone, as without it.
         if (q_draft <= 0) return self.pick(cands, lse);
         // Not where the draft is the text's own (q all on one token), nor at temperature 0.
-        readKnobs();
         // As lenient acceptance, not where the draft goes on with a repeat of the text (`share` is 1 there).
-        if (bend_knob > 1 and q.n > 1 and n > 1 and self.bends and unsure(p[0..n], bend_below_knob)) {
-            bend(cands[0..n], p[0..n], q, bend_knob, repeating(self.said, cands[0..n], keep_repeats_knob));
+        const by = bendBy();
+        if (by > 1 and q.n > 1 and n > 1 and self.bends and unsure(p[0..n], bendBelow())) {
+            bend(cands[0..n], p[0..n], q, by, repeating(self.said, cands[0..n], keep_repeats_knob));
         }
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
@@ -570,6 +583,63 @@ test "a bend leaves a row alone whose best candidate reaches the limit" {
     try std.testing.expect(!unsure(&.{ 0.1, 0.9 }, 0.7));
     try std.testing.expect(unsure(&.{ 0.6, 0.4 }, 0.7));
     try std.testing.expect(unsure(&.{ 0.9, 0.1 }, 1));
+}
+
+test "no bend unless asked for; --bend leaves the rows that are sure alone, a bend knob wins over it" {
+    const before = .{ bend_knob, bend_below_knob, knobs_read, model.bend_by };
+    defer {
+        bend_knob = before[0];
+        bend_below_knob = before[1];
+        knobs_read = before[2];
+        model.bend_by = before[3];
+    }
+    knobs_read = true;
+    bend_knob = null;
+    bend_below_knob = null;
+    try std.testing.expectEqual(@as(f32, 0), bendBy());
+    model.bend_by = model.parseBend("4").?;
+    try std.testing.expectEqual(@as(f32, 4), bendBy());
+    try std.testing.expectEqual(model.bend_below, bendBelow());
+    bend_knob = 0;
+    try std.testing.expectEqual(@as(f32, 0), bendBy());
+    bend_knob = 2;
+    try std.testing.expectEqual(@as(f32, 2), bendBy());
+    try std.testing.expectEqual(@as(f32, 1), bendBelow());
+    for ([_][]const u8{ "1", "0", "-4", "nan", "inf", "", "x" }) |bad| try std.testing.expectEqual(null, model.parseBend(bad));
+}
+
+test "--bend moves the draw of an unsure row towards the draft's, and of a sure one not at all" {
+    const before = .{ bend_knob, bend_below_knob, knobs_read, model.bend_by };
+    defer {
+        bend_knob = before[0];
+        bend_below_knob = before[1];
+        knobs_read = before[2];
+        model.bend_by = before[3];
+    }
+    knobs_read = true;
+    bend_knob = null;
+    bend_below_knob = null;
+    // The draft head gives token 2 all but a little; the row gives it 0.4 or 0.1.
+    var q = Proposal{};
+    q.n = 2;
+    q.ids[0..2].* = .{ 2, 1 };
+    q.p[0..2].* = .{ 0.95, 0.05 };
+    for ([_]f32{ 0.4, 0.1 }, [_]bool{ true, false }) |chance, moves| {
+        const cands = [_]Cand{ .{ .id = 1, .logit = @log(1 - chance) }, .{ .id = 2, .logit = @log(chance) } };
+        var came: [2]usize = .{ 0, 0 };
+        for ([_]f32{ 0, 4 }, &came) |by, *n| {
+            model.bend_by = by;
+            var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 1, .rng = .init(7), .bends = true };
+            for (0..20000) |_| {
+                const draft = s.drawFrom(&q);
+                if (cands[s.speculate(&cands, null, draft, &q)].id == 2) n.* += 1;
+            }
+        }
+        const own: f32 = @floatFromInt(came[0]);
+        const bent: f32 = @floatFromInt(came[1]);
+        try std.testing.expectApproxEqAbs(chance, own / 20000, 0.02);
+        if (moves) try std.testing.expect(bent > own + 2000) else try std.testing.expectApproxEqAbs(chance, bent / 20000, 0.02);
+    }
 }
 
 test "the candidates that repeat the text keep the model's chance under a bend" {

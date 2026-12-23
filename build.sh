@@ -61,7 +61,7 @@ if [ "$TARGET" = check ]; then
 fi
 
 if [ "$TARGET" = clean ]; then
-    rm -rf "$OUT" .zig-cache
+    rm -rf "$OUT" .zig-cache src/kernel_sums.txt
     echo "removed $OUT/ and .zig-cache/"
     exit 0
 fi
@@ -88,6 +88,9 @@ fi
 ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
 ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global"
 export ZIG_LOCAL_CACHE_DIR ZIG_GLOBAL_CACHE_DIR
+
+# The sum of every kernel source, for the program to know the kernels it was built with (src/kernels.zig `built_with`).
+(cd kernels && find . -type f \( -name '*.metal' -o -name '*.h' \) | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256) >src/kernel_sums.txt
 
 # The binary loads its Metal kernels from a `kernels` folder beside it.
 link_kernels() {

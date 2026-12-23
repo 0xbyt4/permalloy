@@ -39,7 +39,9 @@ Both builds use `-O ReleaseFast`. The unit tests use `-O ReleaseSafe`.
 ## Where the files go
 
 - The binaries go to `out/`.
-- The binary loads its Metal kernels at run time from a `kernels` folder beside it.
+- The binary loads its Metal kernels at run time from a `kernels` folder beside it. It knows the sum of every kernel
+  source it was built with (`src/kernel_sums.txt`, which the script writes before each build and Git ignores) and does
+  not start with another one; the bench build prints a warning and goes on.
   The script makes `out/kernels` a link to the `kernels` folder of the repository.
   If you move the binary, copy or link `kernels` next to it.
 - All Zig caches go to `.zig-cache/` in the repository, not to your home folder.
@@ -54,3 +56,4 @@ Git ignores `out/` and `.zig-cache/`.
 | `Zig 0.17.1 not found` | No `zig` on `PATH`, or `ZIG` points to a missing file | Install Zig 0.17.1, or set `ZIG` |
 | `Zig 0.17.1 is required; ... is X` | A different Zig version | Install 0.17.1, or set `ZIG` to it |
 | `this engine builds only on an Apple Silicon Mac` | Not macOS on arm64 | Build on an Apple Silicon Mac |
+| `kernel source ... is not the one that this program was built with` | The `kernels` folder beside the binary is from another build | Copy the binary and the `kernels` folder of the same build together |

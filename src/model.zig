@@ -56,6 +56,25 @@ pub fn parseAccept(text: []const u8) ?f32 {
     return if (v > 0 and v <= 1) v else null;
 }
 
+/// How far a row that has a draft may be bent towards the draft's distribution (`sample.bend`): no candidate gets more than
+/// this many times, or less than one part in as many of, its chance. 0: not at all. `--bend` sets it for the `fast` profile,
+/// before `Model.load`; lossy, so off unless asked for.
+pub var bend_by: f32 = 0;
+
+/// `--bend` acts only on rows whose best candidate has less than this chance: digits and copied text keep the model's own
+/// distribution.
+pub const bend_below: f32 = 0.7;
+
+/// The bound a `--bend` value gives, above 1; null for any other text.
+pub fn parseBend(text: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, text) catch return null;
+    return if (v > 1 and std.math.isFinite(v)) v else null;
+}
+
+/// The file of weights that replace the pack's (`Model.otherWeights`, docs/DENSE_WEIGHTS.md). `--weights` sets it for the
+/// `fast` profile, before `Model.load`; lossy, so none unless asked for.
+pub var weights_file: ?[]const u8 = null;
+
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
 /// OPENMX_REPACK=out=q4_1 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
 /// OPENMX_MX=auto OPENMX_ROWS=8 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
@@ -2401,7 +2420,10 @@ pub const Model = struct {
         try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         if (patch) |p| try md.trainedMatrices(p);
-        if (knob("OPENMX_WEIGHTS")) |v| try md.otherWeights(std.mem.span(v));
+        if (knob("OPENMX_WEIGHTS")) |v| {
+            var files = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            while (files.next()) |other| try md.otherWeights(other);
+        } else if (weights_file) |other| try md.otherWeights(other);
         try md.loadParams();
         if (patch) |p| try md.trainedNorms(p);
         loadPhase("params", &phase);
@@ -2461,8 +2483,8 @@ pub const Model = struct {
 
     /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, what `spec` makes of it
     /// (`repackWeights`), and where a head of its own may stand in for it (`trained`, `trainedHead`), those that run
-    /// packed of the types such a head may have.
-    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, trained: bool, out: *[6]quants.GgmlType) []const quants.GgmlType {
+    /// packed of the types such a head may have. `other`: a file of weights may replace it (`otherWeights`), at 4 or 8 bits.
+    fn typesOf(leaf: []const u8, own: quants.GgmlType, spec: []const u8, trained: bool, other: bool, out: *[7]quants.GgmlType) []const quants.GgmlType {
         out[0] = own;
         var n: usize = 1;
         if (own == .f32 and std.mem.eql(u8, leaf, "ffn_gate_inp.weight")) {
@@ -2480,6 +2502,10 @@ pub const Model = struct {
             };
         }
         if (trained) for ([_]quants.GgmlType{ .q8_0, .q4_1, .bf16 }) |ty| if (std.mem.indexOfScalar(quants.GgmlType, out[0..n], ty) == null) {
+            out[n] = ty;
+            n += 1;
+        };
+        if (other) for ([_]quants.GgmlType{ .i4s, .q8_0 }) |ty| if (std.mem.indexOfScalar(quants.GgmlType, out[0..n], ty) == null) {
             out[n] = ty;
             n += 1;
         };
@@ -2514,8 +2540,10 @@ pub const Model = struct {
             if (t.n_dims != 2 or isParam(name, t)) continue;
             const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
             if (!mxTakes(list, leaf, max_rows)) continue;
-            var types: [6]quants.GgmlType = undefined;
-            for (typesOf(leaf, t.ty, tuning.repack orelse "", tuning.head_file and hp.mtp and std.mem.startsWith(u8, name, mtp), &types)) |ty| {
+            var types: [7]quants.GgmlType = undefined;
+            const own_head = std.mem.startsWith(u8, name, mtp);
+            const other = !own_head and (weights_file != null or knob("OPENMX_WEIGHTS") != null);
+            for (typesOf(leaf, t.ty, tuning.repack orelse "", tuning.head_file and hp.mtp and own_head, other, &types)) |ty| {
                 var w = units.Weight{ .ty = ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .data = t.data, .hc = std.mem.startsWith(u8, leaf, "hc_") and std.mem.endsWith(u8, leaf, "_up.weight") };
                 if (!ker.packs(ty, w.k)) continue;
                 const group = kernels.Kernels.mxGroup(ty, w.rows);
@@ -2710,33 +2738,49 @@ pub const Model = struct {
 
     /// OPENMX_WEIGHTS (bench): files, separated by commas, whose tensors stand in for the pack's: u32 magic ("OWT1"), u32
     /// count, then a tensor each: u32 bytes of the name, u32 type, u64 bytes of data, the name, the data.
-    fn otherWeights(md: *Model, list: []const u8) !void {
-        var files = std.mem.tokenizeScalar(u8, list, ',');
-        while (files.next()) |path| {
-            const bytes = try os.readFile(md.gpa, path);
-            defer md.gpa.free(bytes);
-            if (bytes.len < 8 or std.mem.readInt(u32, bytes[0..4], .little) != 0x3154574f) return error.BadWeights;
-            const buf = try md.dev.hostBuffer(bytes.len + 64 * @as(usize, std.mem.readInt(u32, bytes[4..8], .little)));
-            var from: usize = 8;
-            var at: usize = 0;
-            var was: usize = 0;
-            for (0..std.mem.readInt(u32, bytes[4..8], .little)) |_| {
-                const n: usize = std.mem.readInt(u32, bytes[from..][0..4], .little);
-                const ty: quants.GgmlType = @enumFromInt(std.mem.readInt(u32, bytes[from + 4 ..][0..4], .little));
-                const len: usize = @intCast(std.mem.readInt(u64, bytes[from + 8 ..][0..8], .little));
-                const name = bytes[from + 16 ..][0..n];
-                const own = md.file.tensors.getEntry(name) orelse return error.BadWeights;
-                const elems: usize = @intCast(own.value_ptr.elems());
-                if (len != elems / ty.blockElems() * ty.blockBytes()) return error.BadWeights;
-                @memcpy(buf.bytes()[at..][0..len], bytes[from + 16 + n ..][0..len]);
-                try md.repacked.put(md.gpa, own.key_ptr.*, .{ .buf = buf, .off = at, .ty = ty });
-                was += own.value_ptr.data.len;
-                at += (len + 63) / 64 * 64;
-                from += 16 + n + len;
-            }
-            md.dev.publish(buf, 0, at);
-            std.debug.print("weights of {s}: {d:.1} MB for {d:.1} MB\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(at)) / 1e6, @as(f64, @floatFromInt(was)) / 1e6 });
+    fn otherWeights(md: *Model, path: []const u8) !void {
+        md.putWeights(path) catch |e| {
+            std.debug.print("weights file {s}: {s}\n", .{ path, @errorName(e) });
+            return e;
+        };
+    }
+
+    fn putWeights(md: *Model, path: []const u8) !void {
+        const bytes = try os.readFile(md.gpa, path);
+        defer md.gpa.free(bytes);
+        if (bytes.len < 8 or std.mem.readInt(u32, bytes[0..4], .little) != 0x3154574f) return error.BadWeights;
+        const count: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        if (count > md.file.tensors.count()) return error.BadWeights;
+        const buf = try md.dev.hostBuffer(bytes.len + 64 * count);
+        var from: usize = 8;
+        var at: usize = 0;
+        var was: usize = 0;
+        for (0..count) |_| {
+            const w = try nextWeight(bytes, &from, &md.file.tensors);
+            @memcpy(buf.bytes()[at..][0..w.data.len], w.data);
+            try md.repacked.put(md.gpa, w.name, .{ .buf = buf, .off = at, .ty = w.ty });
+            was += w.was;
+            at += (w.data.len + 63) / 64 * 64;
         }
+        if (from != bytes.len) return error.BadWeights;
+        md.dev.publish(buf, 0, at);
+        std.debug.print("weights of {s}: {d:.1} MB for {d:.1} MB\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(at)) / 1e6, @as(f64, @floatFromInt(was)) / 1e6 });
+    }
+
+    /// The weight at `from` of a weights file, which then stands at the next one; `name` is the pack's own copy of it.
+    fn nextWeight(bytes: []const u8, from: *usize, known: anytype) !struct { name: []const u8, ty: quants.GgmlType, data: []const u8, was: usize } {
+        if (bytes.len - from.* < 16) return error.BadWeights;
+        const head = bytes[from.*..][0..16];
+        const n: usize = std.mem.readInt(u32, head[0..4], .little);
+        const ty = std.enums.fromInt(quants.GgmlType, std.mem.readInt(u32, head[4..8], .little)) orelse return error.BadWeights;
+        const len = std.mem.readInt(u64, head[8..16], .little);
+        const rest = bytes[from.* + 16 ..];
+        if (n > rest.len or len > rest.len - n) return error.BadWeights;
+        const own = known.getEntry(rest[0..n]) orelse return error.BadWeights;
+        const t = own.value_ptr;
+        if (!repack.makes(ty) or t.dims[0] % ty.blockElems() != 0 or len != t.elems() / ty.blockElems() * ty.blockBytes()) return error.BadWeights;
+        from.* += 16 + n + @as(usize, @intCast(len));
+        return .{ .name = own.key_ptr.*, .ty = ty, .data = rest[n..][0..@intCast(len)], .was = t.data.len };
     }
 
     fn headPath(buf: []u8, path: []const u8) ![]const u8 {
@@ -6008,14 +6052,50 @@ test "OPENMX_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto,hc_ffn", "hc_attn_up.weight", 2));
 }
 
+test "a weights file gives the pack's own names and sizes, and a damaged one an error" {
+    const gpa = std.testing.allocator;
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    defer known.deinit(gpa);
+    var own = std.mem.zeroes(gguf.Tensor);
+    own.ty = .q6_k;
+    own.n_dims = 2;
+    own.dims = .{ 256, 2, 1, 1 };
+    try known.put(gpa, "blk.0.attn_q.weight", own);
+    const name = "blk.0.attn_q.weight";
+    const data: [2 * 138]u8 = @splat(7);
+    var bytes: [16 + name.len + data.len]u8 = undefined;
+    std.mem.writeInt(u32, bytes[0..4], name.len, .little);
+    std.mem.writeInt(u32, bytes[4..8], @backingInt(quants.GgmlType.i4s), .little);
+    std.mem.writeInt(u64, bytes[8..16], data.len, .little);
+    bytes[16..].* = (name ++ data).*;
+    var from: usize = 0;
+    const w = try Model.nextWeight(&bytes, &from, &known);
+    try std.testing.expectEqualStrings(name, w.name);
+    try std.testing.expectEqual(quants.GgmlType.i4s, w.ty);
+    try std.testing.expectEqualSlices(u8, &data, w.data);
+    try std.testing.expectEqual(bytes.len, from);
+    // Cut short, a type it cannot be, a length that is not the weight's, a weight the pack does not have.
+    for ([_]usize{ 0, 15, 20, bytes.len - 1 }) |n| {
+        from = 0;
+        try std.testing.expectError(error.BadWeights, Model.nextWeight(bytes[0..n], &from, &known));
+    }
+    for ([_]usize{ 4, 8, 15, 20 }) |at| {
+        var bad = bytes;
+        bad[at] ^= 0x55;
+        from = 0;
+        try std.testing.expectError(error.BadWeights, Model.nextWeight(&bad, &from, &known));
+    }
+}
+
 test "the types a weight may run as: the file's, a router of floats as bf16, what a list makes of it, and those of a trained head" {
-    var types: [6]quants.GgmlType = undefined;
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", false, &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", false, &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", false, &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", false, &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q8_0, .q4_1, .bf16 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", true, &types));
-    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0, .q4_1 }, Model.typesOf("ffn_gate_inp.weight", .f32, "router=q8_0", true, &types));
+    var types: [7]quants.GgmlType = undefined;
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1", false, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q4_1 }, Model.typesOf("output.weight", .q6_k, "out=q4_1,router=q8_0", false, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0 }, Model.typesOf("ffn_gate_inp.weight", .f32, "out=q4_1,router=q8_0", false, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{.q8_0}, Model.typesOf("attn_q.weight", .q8_0, "out=q4_1", false, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .q8_0, .q4_1, .bf16 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", true, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .f32, .bf16, .q8_0, .q4_1 }, Model.typesOf("ffn_gate_inp.weight", .f32, "router=q8_0", true, false, &types));
+    try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .i4s, .q8_0 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", false, true, &types));
 }
 
 test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {

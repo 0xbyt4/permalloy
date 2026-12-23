@@ -23,7 +23,7 @@ const models = @import("models.zig");
 const out = os.out;
 
 const usage =
-    \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--accept S] [--port N] [--slots N]
+    \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--accept S] [--bend K] [--weights <file.owt>] [--port N] [--slots N]
     \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
     \\         --slots: conversations the API keeps, each with the memory its length needs: 1 to 4, 4 unless given
     \\         --no-warm: no sweep of the n-gram table into the file cache after the load, which a machine with room for it does (or OPENMX_NO_WARM set)
@@ -37,6 +37,11 @@ const usage =
     \\         --accept: the share of the draft head's chance that a draft is held to, above 0 and at most 1: 1, the exact
     \\                   rule, unless given; lower: more drafts stand, so replies are faster, and the output distribution
     \\                   changes (not shown harmless); under --profile exact only 1
+    \\         --bend: where the model is unsure, move a token's chances towards the draft's, to at most K times and at least
+    \\                 1/K of the model's own: more drafts stand, and the output distribution changes (4 is measured);
+    \\                 not at all unless given, nor under --profile exact
+    \\         --weights: weights made for this model that replace its own (docs/DENSE_WEIGHTS.md): faster, and the output
+    \\                    changes; not under --profile exact
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
@@ -88,6 +93,8 @@ pub fn main(init: std.process.Init) !void {
     var draft_rows: usize = model.default_draft_rows;
     var profile: model.Profile = if (model.bench) .exact else model.default_profile;
     var accept: f32 = 1;
+    var bend: f32 = 0;
+    var weights_file: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -119,15 +126,21 @@ pub fn main(init: std.process.Init) !void {
                 profile = model.Profile.parse(args.items[i]) orelse badUsage();
             } else if (std.mem.eql(u8, arg, "--accept")) {
                 accept = model.parseAccept(args.items[i]) orelse badUsage();
+            } else if (std.mem.eql(u8, arg, "--bend")) {
+                bend = model.parseBend(args.items[i]) orelse badUsage();
+            } else if (std.mem.eql(u8, arg, "--weights")) {
+                weights_file = args.items[i];
             } else if (std.mem.eql(u8, arg, "--slots")) {
                 slots = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
                 if (slots < 1 or slots > state.max_slots) badUsage();
             } else badUsage();
         }
     }
-    if (profile == .exact and accept != 1) badUsage();
+    if (profile == .exact and (accept != 1 or bend != 0 or weights_file != null)) badUsage();
     model.profile = profile;
     model.accept = accept;
+    model.bend_by = bend;
+    model.weights_file = weights_file;
     // One row a forward is no drafting: no MTP head (its pass would run in every forward for nothing), no copies.
     if (draft_rows == 1) {
         mtp = false;
@@ -206,6 +219,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         std.debug.print("profile fast (lossy): {s}, output head {s}, dense tiles from {d} rows for the weights not packed, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
             rule, if (md.screen != null) @as([]const u8, "at 2 bits, the best ids again off the file's") else "q4_1", model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
+        if (model.bend_by != 0) std.debug.print("bent towards the drafts by up to {d} times where the best token has less than {d} (lossy, --bend)\n", .{ model.bend_by, model.bend_below });
     } else std.debug.print("profile exact: {s}\n", .{rule});
     out("openmx: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         server.model_name, port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,

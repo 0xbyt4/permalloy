@@ -141,6 +141,28 @@ pub fn rowBytes(ty: GgmlType, k: usize) usize {
 /// 0.33 and 0.20 ms less a forward of 1, 2 and 3 rows than by the matrix units, 0.29 more of 4 (20 cores).
 const BANK_LANES: usize = 3;
 
+/// `shasum -a 256` of every kernel source, by its path in the kernels folder: build.sh writes it before each build.
+const built_with = @embedFile("kernel_sums.txt");
+
+/// Whether `list` has `file` with the sum of `raw`. A program and the kernels of another build disagree on buffers, which
+/// crashes or gives wrong numbers with no message.
+fn sameSource(list: []const u8, file: []const u8, raw: []const u8) bool {
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &sum, .{});
+    const hex = std.fmt.bytesToHex(sum, .lower);
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |line| if (line.len > 66 and std.mem.eql(u8, line[66..], file)) return std.mem.eql(u8, line[0..64], &hex);
+    return false;
+}
+
+test "a kernel source passes only with the sum it was built with" {
+    // printf abc | shasum -a 256
+    const list = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  tables/a.h\n";
+    try std.testing.expect(sameSource(list, "tables/a.h", "abc"));
+    try std.testing.expect(!sameSource(list, "tables/a.h", "abd"));
+    try std.testing.expect(!sameSource(list, "a.h", "abc"));
+}
+
 pub const Kernels = struct {
     gpa: std.mem.Allocator,
     dev: metal.Device,
@@ -186,6 +208,11 @@ pub const Kernels = struct {
             std.debug.print("kernel source {s}/{s}: {s}\n", .{ self.dir, file, @errorName(e) });
             return e;
         };
+        if (!sameSource(built_with, file, raw)) {
+            std.debug.print("kernel source {s}/{s} is not the one that this program was built with: put the kernels folder of the same build beside it\n", .{ self.dir, file });
+            // The bench build runs on: a kernel may be under work.
+            if (!model.bench) return error.OtherKernels;
+        }
         // `raw` stays allocated: `seen` keys and nested include names point into it.
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line| {
