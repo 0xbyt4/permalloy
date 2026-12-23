@@ -1457,6 +1457,13 @@ fn markWaits(steps: []Step) void {
     }
 }
 
+/// OPENMX_DROP: whether the list ("a3,m17") leaves out layer `layer`'s attention ('a') or MoE block ('m').
+fn dropped(kind: u8, layer: usize) bool {
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_DROP") orelse return false), ',');
+    while (it.next()) |p| if (p[0] == kind and (std.fmt.parseInt(usize, p[1..], 10) catch continue) == layer) return true;
+    return false;
+}
+
 /// Whether a knob is set to 0.
 fn turnedOff(comptime name: [:0]const u8) bool {
     return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
@@ -1615,6 +1622,43 @@ const Screen = struct {
     fine: [max_rows]Buf,
     /// The ids the request bans, a count ahead of them (`Model.ban`).
     banned: Buf,
+    /// The coarse stage in fewer dims (OPENMX_SCREEN_FILE).
+    low: ?LowScreen = null,
+};
+
+/// The coarse stage over a projection of the activations: a score is `coarse` (its rows `dims` values at 2 bits) times
+/// `down` x, plus the id's own `bias`. tools/screen_file.py makes the three from the pack's output head and activations.
+const LowScreen = struct {
+    dims: usize,
+    /// [dims, dim] at bf16; a float an id; the head's rows as kernels/mx_coarse.h has them.
+    down: Buf,
+    bias: Buf,
+    coarse: Buf,
+    /// The projected activations, `max_rows` of them.
+    x: Buf,
+
+    const magic = 0x53584d4f; // "OMXS"
+
+    fn read(md: *const Model, name: []const u8) !LowScreen {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const bytes = try os.readFile(md.gpa, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ md.ker.dir, name }));
+        defer md.gpa.free(bytes);
+        const hp = md.hp;
+        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
+        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        if (dims == 0 or dims % 64 != 0 or dims > hp.dim) return error.BadScreenFile;
+        const sizes = [3]usize{ dims * hp.dim * 2, hp.vocab * 4, kernels.Kernels.coarseBytes(dims, hp.vocab) };
+        if (bytes.len != 16 + sizes[0] + sizes[1] + sizes[2]) return error.BadScreenFile;
+        var bufs: [3]Buf = undefined;
+        var at: usize = 16;
+        for (&bufs, sizes) |*b, n| {
+            b.* = try md.dev.hostBuffer(n);
+            @memcpy(b.bytes()[0..n], bytes[at..][0..n]);
+            md.dev.publish(b.*, 0, n);
+            at += n;
+        }
+        return .{ .dims = dims, .down = bufs[0], .bias = bufs[1], .coarse = bufs[2], .x = try md.dev.buffer(max_rows * dims * 4) };
+    }
 };
 
 /// The most ids a request may ban with the output head in two stages.
@@ -2916,7 +2960,11 @@ pub const Model = struct {
             try coarsened;
             try cmds.wait();
         }
+        // Without the setting: `screen.proj` beside the kernels, if it is there.
+        const named = knob("OPENMX_SCREEN_FILE");
+        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null) null else return e;
         md.screen = s;
+        if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
     }
 
@@ -3510,8 +3558,15 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             std.debug.assert(b.m <= max_rows);
-            try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
-            try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            // OPENMX_SCREEN_FULL: every dim though there is a file, to compare the two in one load (OPENMX_AB).
+            if (if (knob("OPENMX_SCREEN_FULL") == null) sc.low else null) |l| {
+                try b.add("screen_down", try md.ker.mxMatvec(.{ .ty = .bf16, .k = hp.dim, .n = l.dims, .m = b.m }), &.{ fx(0, l.down), fx(1, s.x), fx(2, l.x) });
+                try b.add("screen_x", try md.ker.coarseX(l.dims, b.m), &.{ fx(0, l.x), fx(1, sc.x) });
+                try b.add("screen_coarse", try md.ker.coarseMatvec(l.dims, hp.vocab, b.m, hp.vocab, true), &.{ fx(0, l.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most), fx(4, l.bias) });
+            } else {
+                try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
+                try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab, false), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            }
             try b.kernel("screen_ban", &.{mac("VOCAB", hp.vocab)}, .{ 1, 1, 1 }, .{ b.m, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.most), fx(2, sc.banned) });
             const macros = [_]Macro{ mac("VOCAB", hp.vocab), mac("KEEP", sc.keep), mac("M", b.m) };
             try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list), fx(2, sc.most) });
@@ -3574,14 +3629,14 @@ pub const Model = struct {
             const copy = md.screen.?.coarse;
             const tail = out.rows - special_group;
             try b.add("screen_x", try md.ker.coarseX(out.k, 1), &.{ fx(0, s.x), fx(1, hs.x) });
-            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, tail, 1, tail), &.{
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, tail, 1, tail, false), &.{
                 .{ .index = 0, .src = .{ .fixed = copy }, .off = kernels.Kernels.coarseBytes(out.k, special_group) },
                 fx(1, hs.x),
                 .{ .index = 2, .src = .{ .fixed = hs.scores }, .off = b.short * 4 },
                 .{ .index = 3, .src = .{ .fixed = hs.most }, .off = b.short / 32 * 4 },
             });
             b.last().apart = true;
-            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short), &.{ fx(0, if (hs.list) |l| l.coarse else copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short, false), &.{ fx(0, if (hs.list) |l| l.coarse else copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
             b.last().apart = true;
             if (md.draft_seen != 0) {
                 // The conversation's own ids stand apart in the weight: their scores are the exact ones.
@@ -4261,18 +4316,24 @@ pub const Model = struct {
             return md.programs[@backingInt(which)].?;
         }
         try b.rows(md.embd.ty, hp.dim, hp.hc, true, fx(0, s.embd_rows), s.h);
+        var pending = false;
         for (0..hp.layers) |layer| {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{layer});
-            var pending = layer > 0;
             if (layer == hp.ple_layer) {
                 if (pending) try b.streams(true, null);
                 pending = false;
                 try b.ple();
             }
-            try b.hcRead("hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", pending);
-            if (hp.isAttention(layer)) try b.attention(layer / hp.interval, false) else try b.gdn(layer - layer / hp.interval);
-            try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", true);
-            try b.moe();
+            if (!dropped('a', layer)) {
+                try b.hcRead("hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", pending);
+                if (hp.isAttention(layer)) try b.attention(layer / hp.interval, false) else try b.gdn(layer - layer / hp.interval);
+                pending = true;
+            }
+            if (!dropped('m', layer)) {
+                try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", pending);
+                try b.moe();
+                pending = true;
+            }
         }
         b.prefix = "";
         if (which == .wide) {
