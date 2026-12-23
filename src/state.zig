@@ -446,7 +446,7 @@ pub const Slot = struct {
     /// copied are each verified whatever they are, so the sampling stays exact.
     fn wideOut(self: *const Slot, md: anytype, found: usize, again: usize) ?usize {
         if (md.wide == 0 or !md.copy_drafts) return null;
-        const most = @min(found + 1, md.wide, self.st.end(md) - self.st.ids.items.len);
+        const most = @min(found + 1, md.wide, self.st.end(md) - self.st.ids.items.len, md.chunk_rows -| again);
         if (again + most <= model.max_rows) return null;
         if (self.force_wide != 0) {
             const out = @min(most, self.force_wide);
@@ -457,11 +457,15 @@ pub const Slot = struct {
         var best_rate = self.narrowRate(md, found);
         var tokens: f32 = 0;
         var chance: f32 = 1;
+        var reruns: f32 = 0;
         for (1..most + 1) |out| {
+            // The round's drafts before one that falls run again with the next round: `out` - 1 of them stand ahead of this
+            // row, and it falls with chance (1 - a).
+            if (out > 1) reruns += chance / a * (1 - a) * @as(f32, @floatFromInt(out - 2));
             tokens += chance;
             chance *= a;
             if (again + out <= model.max_rows) continue;
-            const rate = tokens / self.wideMs(again + out, out);
+            const rate = tokens / (self.wideMs(again + out, out) + reruns * wide_row_ms);
             if (rate > best_rate) {
                 best_rate = rate;
                 best = out;
@@ -1378,6 +1382,7 @@ const RH = struct {
         rows_adapt: model.RowsAdapt = .off,
         copy_max: usize = 0,
         copy_resume: bool = false,
+        chunk_rows: usize = 1024,
         copy_rows: bool = false,
         copy_window: usize = copy_window,
         /// The rows every forward is set to (0: the policy's), and the passes of the head made.

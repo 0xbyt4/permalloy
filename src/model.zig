@@ -678,7 +678,7 @@ pub const Fit = struct { conversations: usize = 1, extra: usize = 0, warm_table:
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
 pub const slots = 8;
 /// The most rows a wide copy round reads out, its token and its drafts (`Model.wide`): what `state.Slot` holds room for.
-pub const max_wide = 128;
+pub const max_wide = 512;
 /// The rows of a decode forward under `Policy.fixed`: the token and one draft. At 7K, 23K and 52K tokens this was at
 /// or above no drafting on every kind measured (prose, a tool call, non-English text with and without thinking), where the
 /// stepwise rule fell below the best fixed count or below no drafting on some.
@@ -807,7 +807,7 @@ pub var clock: Clock = .{};
 /// drafts that came before it, which the next forward runs again from the saved state.
 pub const WideStats = struct {
     /// Upper bounds of the readout widths a bucket takes.
-    pub const buckets = [_]usize{ 16, 32, 48, 64, 96, 128, 256 };
+    pub const buckets = [_]usize{ 16, 32, 48, 64, 96, 128, 256, 384, 512 };
     rounds: u64 = 0,
     rows: u64 = 0,
     out: u64 = 0,
