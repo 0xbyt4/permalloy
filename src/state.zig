@@ -46,6 +46,11 @@ const wide_prior_ms = 60;
 const wide_row_ms = 0.7;
 const wide_out_ms = 0.1;
 const wide_split = 48;
+/// How often a copied draft comes until any is verified, by the repeat's bucket, and how many drafts that counts for.
+const wide_comes_prior = [copy_buckets]f32{ 0.3, 0.5, 0.75, 0.9 };
+const wide_prior_rows = 8;
+/// What a verified draft's count keeps with each one after it.
+const wide_forget = 1 - 1.0 / 2000.0;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -85,9 +90,13 @@ pub const Slot = struct {
     chunked: bool = false,
     wide_from: ?usize = null,
     wide_save: ?model.Recurrent = null,
-    /// How often a copied draft comes when the one before it did, by the repeat's bucket: a moving average over the
-    /// copied drafts of every round, narrow and wide. A wide round's rows are weighed by it (`wideOut`).
-    wide_comes: [copy_buckets]f32 = .{ 0.3, 0.5, 0.75, 0.9 },
+    /// How often a copied draft comes when the one before it did, by the repeat's bucket, over the copied drafts of
+    /// every round, narrow and wide (`copyCame`). A wide round's rows are weighed by it (`wideOut`).
+    wide_comes: [copy_buckets]f32 = wide_comes_prior,
+    /// The copied drafts verified and those of them that did not come, by bucket, the older counting less
+    /// (`wide_forget`): what `wide_comes` is taken from.
+    wide_seen: [copy_buckets]f32 = @splat(0),
+    wide_broke: [copy_buckets]f32 = @splat(0),
     /// Moving averages of the wide forwards' times, in ms, and of their rows: of up to `wide_split` rows, and longer.
     wide_ms: [2]f32 = @splat(0),
     wide_rows: [2]f32 = @splat(0),
@@ -228,8 +237,7 @@ pub const Slot = struct {
         } else if (self.row < self.drafted) {
             const came = stands(self.drafts[self.row], token);
             if (self.copying) {
-                const wide_rate = &self.wide_comes[self.bucket];
-                wide_rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - wide_rate.*) / 32;
+                self.copyCame(came);
             }
             if (md.draft_log and !self.copying) {
                 const q = &self.proposals[self.row];
@@ -602,10 +610,19 @@ pub const Slot = struct {
         self.shadow_live = false;
     }
 
+    /// A copied draft, verified. The chance is 1 less the breaks a token: how far apart the breaks lie is what a round's
+    /// width hangs on, and an average over the last few dozen drafts forgets that before the next break.
+    fn copyCame(self: *Slot, came: bool) void {
+        const b = self.bucket;
+        self.wide_seen[b] = self.wide_seen[b] * wide_forget + 1;
+        self.wide_broke[b] = self.wide_broke[b] * wide_forget + @as(f32, @floatFromInt(@intFromBool(!came)));
+        const broke = self.wide_broke[b] + wide_prior_rows * (1 - wide_comes_prior[b]);
+        self.wide_comes[b] = 1 - broke / (self.wide_seen[b] + wide_prior_rows);
+    }
+
     /// A wide round's draft at `row`, verified: the copy's chance of going on, and OPENMX_TIMING's counts.
     fn wideVerified(self: *Slot, came: bool) void {
-        const rate = &self.wide_comes[self.bucket];
-        rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 32;
+        self.copyCame(came);
         if (!model.clock.on) return;
         const w = &model.clock.wide[model.WideStats.bucket(self.wide_out)];
         if (came) {
@@ -2220,6 +2237,17 @@ test "a wide round is weighed by the copy's chance and the forwards' times" {
     // A copy that breaks often: the narrow rounds make more tokens a millisecond.
     sl.wide_comes[3] = 0.8;
     try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
+    // Breaks far apart are remembered past the next one; close ones keep the round short.
+    for (0..2) |_| {
+        for (0..400) |_| sl.copyCame(true);
+        sl.copyCame(false);
+    }
+    try std.testing.expect(sl.wide_comes[3] > 0.99);
+    for (0..40) |_| {
+        for (0..9) |_| sl.copyCame(true);
+        sl.copyCame(false);
+    }
+    try std.testing.expect(sl.wide_comes[3] < 0.96);
     // Timed: through the two kinds, from the one timed, else the prior.
     try std.testing.expectApproxEqAbs(@as(f32, wide_prior_ms + wide_row_ms * 40 + wide_out_ms * 30), sl.wideMs(40, 30), 1e-3);
     sl.wide_ms = .{ 30, 0 };
