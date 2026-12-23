@@ -1,6 +1,7 @@
 # Build output
 /out/
 /.out/
+/kernels/*.proj
 /zig-out/
 /openmx
 # Zig caches

@@ -394,10 +394,10 @@ pub const Kernels = struct {
     }
 
     /// `m` rows of activations times a weight of `n` rows at 2 bits: buffers w, `coarseX`'s output, out ([m, os]), the
-    /// largest result of every 32 rows ([m, n / 32]).
-    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize) !Launch {
+    /// largest result of every 32 rows ([m, n / 32]). `bias`: and a float a row that its results have added, buffer 4.
+    pub fn coarseMatvec(self: *Kernels, k: usize, n: usize, m: usize, os_: usize, bias: bool) !Launch {
         std.debug.assert(m >= 1 and m <= 8 and os_ >= n);
-        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) } });
+        const p = try self.get("mx_coarse_matvec", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "N", .value = @intCast(n) }, .{ .name = "M", .value = @intCast(m) }, .{ .name = "OS", .value = @intCast(os_) }, .{ .name = "BIAS", .value = @intFromBool(bias) } });
         return .{ .pipeline = p, .groups = .{ (n + 31) / 32, 1, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
     }
 

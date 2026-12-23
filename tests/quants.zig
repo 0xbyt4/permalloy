@@ -2852,7 +2852,7 @@ test "a weight at 2 bits: the packed values are near the rows, and the matvec mu
         const most = try g.dev.buffer(m * groups * 4);
         defer most.deinit();
         try g.run(try g.ks.coarseX(k, m), &.{ x, ints }, &.{ 0, 0 });
-        try g.run(try g.ks.coarseMatvec(k, run[1], m, os), &.{ coarse, ints, out, most }, &.{ run[0] / 32 * (k / 64) * step, 0, 0, 0 });
+        try g.run(try g.ks.coarseMatvec(k, run[1], m, os, false), &.{ coarse, ints, out, most }, &.{ run[0] / 32 * (k / 64) * step, 0, 0, 0 });
         for (0..m) |r| for (0..groups) |s| {
             try std.testing.expectEqual(std.mem.max(f32, out.as(f32)[r * os ..][s * 32 .. @min((s + 1) * 32, run[1])]), most.as(f32)[r * groups + s]);
         };

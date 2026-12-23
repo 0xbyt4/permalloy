@@ -1,7 +1,8 @@
 // out[M, N] = x[M, K] w^T for a weight at 2 bits (mx_coarse.h), M at most 8, off mx_coarse_x.metal's activations: a
 // simdgroup a group of 32 rows. most[M, N / 32]: each group's largest result. To score a run of rows, bind w at the group it
 // starts in.
-// Macros: K, N, M, OS (floats between rows of out).
+// BIAS: a float a row of w, added to its results.
+// Macros: K, N, M, OS (floats between rows of out), BIAS.
 #include "mx_coarse.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -11,7 +12,11 @@ typedef tensor<device int8_t, dextents<int, 2>, tensor_inline> Left;
 typedef tensor<device int2b_format, dextents<int, 2>, tensor_inline> Right;
 
 kernel void mx_coarse_matvec(const device uchar *w [[buffer(0)]], const device int8_t *x [[buffer(1)]], device float *out [[buffer(2)]],
-                             device float *most [[buffer(3)]], uint g [[threadgroup_position_in_grid]]) {
+                             device float *most [[buffer(3)]],
+#if BIAS
+                             const device float *bias [[buffer(4)]],
+#endif
+                             uint g [[threadgroup_position_in_grid]]) {
     matmul2d<desc, execution_simdgroup> op;
     typedef tensor<device int8_t, extents<int, CS_K, 8>, tensor_inline> L;
     typedef tensor<device int2b_format, extents<int, CS_K, CS_ROWS>, tensor_inline> R;
@@ -34,6 +39,10 @@ kernel void mx_coarse_matvec(const device uchar *w [[buffer(0)]], const device i
         v[0] += float4(scale[0]) * (by.x * float4(int4(r[0], r[1], r[2], r[3])) + 0.5f * by.y);
         v[1] += float4(scale[4]) * (by.x * float4(int4(r[8], r[9], r[10], r[11])) + 0.5f * by.y);
     }
+#if BIAS
+    v[0] += *(const device packed_float4 *)(bias + g * CS_ROWS + n);
+    v[1] += *(const device packed_float4 *)(bias + g * CS_ROWS + n + 16);
+#endif
     float top = -INFINITY;
     for (uint j = 0; j < 2; j++) {
         const uint row = g * CS_ROWS + n + 16 * j;
