@@ -35,7 +35,7 @@ kernel void mx_matvec(const device uchar *w [[buffer(0)]], const device float *x
     const device uchar *wg = w + off;
 #endif
     threadgroup float part[SPLIT * (1 + PAIR)][M][NT];
-    const MxSums s = mx_walk(wg, x, XS, M, sg % SPLIT * steps, steps, lane MX_LUT_PASS);
+    const MxSums s = MX_WALK(wg, x, XS, M, sg % SPLIT * steps, steps, lane MX_LUT_PASS);
     if (s.m < M) {
         *(threadgroup float4 *)&part[sg][s.m][s.n] = s.v[0];
         if (NT == 32) *(threadgroup float4 *)&part[sg][s.m][s.n + 16] = s.v[1];

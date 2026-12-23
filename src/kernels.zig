@@ -340,6 +340,21 @@ pub const Kernels = struct {
         return split;
     }
 
+    /// Steps a packed weight's lanes load in one go (kernels/mx_walk.h MX_AHEAD): a lane then waits for memory half as
+    /// often, but keeps twice the weights in registers. Where that was faster on an M5 Pro, over cold weights: 6 bits
+    /// (4096 x 2048: 35 to 28 us), iq4 up to 8192 rows (8192 x 2048: 50 to 40 us) and the hyper-connections' few long
+    /// rows (11.2 to 10.4 us). Others lost, up to twice the time. Four steps lost everywhere. The sums are the same.
+    /// OPENMX_MX_AHEAD=1 (bench): one step for all.
+    fn mxAhead(ty: GgmlType, n: usize) usize {
+        if (model.knob("OPENMX_MX_AHEAD")) |v| if (v[0] == '1') return 1;
+        return switch (ty) {
+            .q6_k => 2,
+            .iq4_xs => if (n <= 8192) 2 else 1,
+            .q8_0 => if (n <= MX_FEW_ROWS) 2 else 1,
+            else => 1,
+        };
+    }
+
     /// `matvec` of a packed weight (kernels/mx_matvec.metal): the same buffers, acts none, `.hc` and `.conv`, or a pair.
     pub fn mxMatvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and o.m <= MATVEC_MAX_ROWS and o.picks == 0 and !o.list and (o.act == .none or o.act == .hc or o.act == .conv));
@@ -356,6 +371,7 @@ pub const Kernels = struct {
             .{ .name = "ACT", .value = @backingInt(o.act) },                    .{ .name = "PAIR", .value = @intFromBool(o.pair) },
             .{ .name = "HC", .value = @intCast(o.hc) },                         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "SPLIT", .value = @intCast(split) },                     .{ .name = "NT", .value = @intCast(nt) },
+            .{ .name = "MX_AHEAD", .value = @intCast(mxAhead(o.ty, o.n)) },
         });
         if (o.conv) |c| try macros.appendSlice(self.gpa, &.{
             .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
