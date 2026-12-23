@@ -61,7 +61,7 @@ pub fn share(run: usize) f32 {
 }
 
 /// OPENMX_MIX=a,b,.. (bench, lossy): the share of q in the distribution that a row with the run's first, second, ..
-/// draft behind it draws from, the last one for the rest: (1 - a) p + a q (`Sampler.mix`). Not where `share` is exact
+/// draft behind it draws from, the last one for the rest (`mixIn`). Not where `share` is exact
 /// for a repeat of the text.
 pub fn mixAt(row: usize, run: usize) f32 {
     readKnobs();
@@ -95,8 +95,7 @@ pub const Sampler = struct {
     min_p: f32 = 0,
     rng: std.Random.DefaultPrng,
     order: []const Stage = &default_order,
-    /// The draft's distribution's share a in what `speculateAt` draws from, (1 - a) p + a q: the exact rule for that
-    /// mixture lets the draft stand with chance min(1, a + (1 - a) p / q), and what is left after a fall is p's own.
+    /// The draft's distribution's share in what `speculateAt` draws from (`mixIn`); 0: the row's own alone.
     mix: f32 = 0,
     /// The request's logit bias and penalties. `pick` and `speculate` get candidates these were applied to already
     /// (`api.Run.adjust`); `proposeFor` applies them to the MTP head's candidates, so a banned token is not drafted.
@@ -266,13 +265,7 @@ pub const Sampler = struct {
         // Not where the draft is the text's own (q all on one token), nor at temperature 0.
         readKnobs();
         if (blend_knob > 0 and @max(q.n, q.wide) > 1 and n > 1) blend(cands[0..n], p[0..n], q, blend_knob);
-        if (self.mix > 0 and @max(q.n, q.wide) > 1) if (at orelse for (cands, 0..) |c, i| {
-            if (c.id == draft_id) break i;
-        } else null) |i| {
-            const w = if (at != null) p[i] else 0;
-            if (self.rng.random().float(f32) < self.mix + (1 - self.mix) * w / q_draft) return i;
-            return self.rejected(cands[0..n], p[0..n], q, at);
-        };
+        if (self.mix > 0 and @max(q.n, q.wide) > 1) mixIn(cands[0..n], p[0..n], q, self.mix);
         if (at) |i| {
             // `held` < 1 (lossy): the draft stands with chance min(1, p / (held q)), so more often than p asks.
             const bar = q_draft * held;
@@ -524,6 +517,15 @@ pub const Proposal = struct {
     }
 };
 
+/// p becomes (1 - a g) p + a q over the tokens p keeps, g their share of q: a mean of two predictors, whose errors are
+/// partly their own. A token that p's chain cut off gets nothing, and a row that p gives to one token stays as it is.
+/// The draft is then held to the mixture by the exact rule. On held-out human text a = 0.3 lowers the loss a token.
+fn mixIn(cands: []const Cand, p: []f32, q: *const Proposal, a: f32) void {
+    var got: f32 = 0;
+    for (cands) |c| got += q.of(c.id);
+    for (cands, p) |c, *w| w.* = (1 - a * got) * w.* + a * q.of(c.id);
+}
+
 /// OPENMX_BLEND (bench, lossy): the row's distribution becomes p^(1 - by) q^by, normed over the tokens p keeps. Two
 /// predictors' product, not a favour to the draft: the draft is then held to all of it by the exact rule.
 fn blend(cands: []const Cand, p: []f32, q: *const Proposal, by: f32) void {
@@ -539,6 +541,20 @@ fn testCands(comptime n: usize, step: f32) [n]Cand {
     var out: [n]Cand = undefined;
     for (&out, 0..) |*c, i| c.* = .{ .id = @intCast(i), .logit = -step * @as(f32, @floatFromInt(i)) };
     return out;
+}
+
+test "a mixture keeps p's tokens and its sum, and a row given to one token stays as it is" {
+    const cands = testCands(3, 1);
+    var q = Proposal{ .n = 3 };
+    q.ids[0..3].* = .{ 1, 2, 9 };
+    q.p[0..3].* = .{ 0.5, 0.2, 0.3 };
+    var p = [_]f32{ 0.6, 0.3, 0.1 };
+    mixIn(&cands, &p, &q, 0.3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), p[0] + p[1] + p[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.79 * 0.3 + 0.3 * 0.5), p[1], 1e-6);
+    var one = [_]f32{1};
+    mixIn(cands[0..1], &one, &q, 0.3);
+    try std.testing.expectEqual(@as(f32, 1), one[0]);
 }
 
 test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's" {
