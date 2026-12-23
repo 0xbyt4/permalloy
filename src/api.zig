@@ -785,6 +785,7 @@ pub const Run = struct {
         // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
         r.sampler.mix = if (r.slot.row < r.slot.drafted and !(r.slot.copying and md.copy_rows)) sample.mixAt(r.slot.row, r.slot.repeats[r.slot.row]) else 0;
         r.sampler.bends = r.slot.row < r.slot.drafted and !(r.slot.copying and md.copy_rows) and sample.bendsAt(r.slot.repeats[r.slot.row]);
+        r.sampler.said = r.slot.st.ids.items;
         r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
             r.sampler.speculateAt(&r.cands, if (r.whole) r.lse else null, r.slot.drafts[r.slot.row], &r.slot.proposals[r.slot.row], if (r.slot.copying and md.copy_rows) 1 else sample.share(r.slot.repeats[r.slot.row]))
         else
