@@ -1457,6 +1457,24 @@ fn markWaits(steps: []Step) void {
     }
 }
 
+/// OPENMX_DROP: whether the list ("a3,m17") leaves out layer `layer`'s attention ('a') or MoE block ('m').
+fn dropped(kind: u8, layer: usize) bool {
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_DROP") orelse return false), ',');
+    while (it.next()) |p| if (p[0] == kind and (std.fmt.parseInt(usize, p[1..], 10) catch continue) == layer) return true;
+    return false;
+}
+
+/// The experts a row runs in layer `layer`: `most`, or what OPENMX_LAYER_PICKS ("17:4,*:6", the first that fits) says.
+fn layerPicks(layer: usize, most: usize) usize {
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_LAYER_PICKS") orelse return most), ',');
+    while (it.next()) |p| {
+        const colon = std.mem.indexOfScalar(u8, p, ':') orelse continue;
+        if (p[0] != '*' and (std.fmt.parseInt(usize, p[0..colon], 10) catch continue) != layer) continue;
+        return std.math.clamp(std.fmt.parseInt(usize, p[colon + 1 ..], 10) catch continue, 1, most);
+    }
+    return most;
+}
+
 /// Whether a knob is set to 0.
 fn turnedOff(comptime name: [:0]const u8) bool {
     return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
@@ -1615,6 +1633,43 @@ const Screen = struct {
     fine: [max_rows]Buf,
     /// The ids the request bans, a count ahead of them (`Model.ban`).
     banned: Buf,
+    /// The coarse stage in fewer dims (OPENMX_SCREEN_FILE).
+    low: ?LowScreen = null,
+};
+
+/// The coarse stage over a projection of the activations: a score is `coarse` (its rows `dims` values at 2 bits) times
+/// `down` x, plus the id's own `bias`. tools/screen_file.py makes the three from the pack's output head and activations.
+const LowScreen = struct {
+    dims: usize,
+    /// [dims, dim] at bf16; a float an id; the head's rows as kernels/mx_coarse.h has them.
+    down: Buf,
+    bias: Buf,
+    coarse: Buf,
+    /// The projected activations, `max_rows` of them.
+    x: Buf,
+
+    const magic = 0x53584d4f; // "OMXS"
+
+    fn read(md: *const Model, name: []const u8) !LowScreen {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const bytes = try os.readFile(md.gpa, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ md.ker.dir, name }));
+        defer md.gpa.free(bytes);
+        const hp = md.hp;
+        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
+        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        if (dims == 0 or dims % 64 != 0 or dims > hp.dim) return error.BadScreenFile;
+        const sizes = [3]usize{ dims * hp.dim * 2, hp.vocab * 4, kernels.Kernels.coarseBytes(dims, hp.vocab) };
+        if (bytes.len != 16 + sizes[0] + sizes[1] + sizes[2]) return error.BadScreenFile;
+        var bufs: [3]Buf = undefined;
+        var at: usize = 16;
+        for (&bufs, sizes) |*b, n| {
+            b.* = try md.dev.hostBuffer(n);
+            @memcpy(b.bytes()[0..n], bytes[at..][0..n]);
+            md.dev.publish(b.*, 0, n);
+            at += n;
+        }
+        return .{ .dims = dims, .down = bufs[0], .bias = bufs[1], .coarse = bufs[2], .x = try md.dev.buffer(max_rows * dims * 4) };
+    }
 };
 
 /// The most ids a request may ban with the output head in two stages.
@@ -1635,6 +1690,8 @@ const Weight = struct {
     /// Weights per row, and rows over every further dim.
     k: usize,
     rows: usize,
+    /// An MoE bank that is held only as kernels/mx_bank.metal reads it (`Model.packBanks`).
+    banked: bool = false,
 };
 
 pub const Cand = struct {
@@ -1739,6 +1796,7 @@ pub const Drawn = extern struct {
     more: u32,
     run: f32,
     kept: u32,
+    wide: u32,
     ids: [sample_cands]u32,
     p: [sample_cands]f32,
 };
@@ -1937,6 +1995,9 @@ pub const Model = struct {
     /// and the time it took, the kernels' compiling included.
     mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
+    /// OPENMX_BANK_ONE (bench): the MoE banks that every forward reads packed (`bankOf`), by name; the GPU does not hold
+    /// the file's.
+    banked: std.StringHashMapUnmanaged(Repacked) = .empty,
     mx_seconds: f64 = 0,
     /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
     /// OPENMX_PICK_NORM the rest weigh 1 in all again.
@@ -2230,6 +2291,7 @@ pub const Model = struct {
             loadPhase("map and touch the weights", &phase);
         }
         md.nax = dev.matrixUnits();
+        try md.packBanks();
         loadPhase("wait for the trial of the matrix units", &phase);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
@@ -2318,6 +2380,7 @@ pub const Model = struct {
         try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         if (patch) |p| try md.trainedMatrices(p);
+        if (knob("OPENMX_WEIGHTS")) |v| try md.otherWeights(std.mem.span(v));
         try md.loadParams();
         if (patch) |p| try md.trainedNorms(p);
         loadPhase("params", &phase);
@@ -2369,6 +2432,10 @@ pub const Model = struct {
         .{ .name = "kv", .leaves = &.{ "attn_k.weight", "attn_v.weight" } },
         .{ .name = "idx", .leaves = &.{ "indexer.k_proj.weight", "indexer.q_proj.weight" } },
         .{ .name = "out", .leaves = &.{"output.weight"} },
+        .{ .name = "qkv", .leaves = &.{"attn_qkv_gate.weight"} },
+        .{ .name = "q", .leaves = &.{"attn_q.weight"} },
+        .{ .name = "ssm", .leaves = &.{"ssm_out.weight"} },
+        .{ .name = "attnout", .leaves = &.{"attn_output.weight"} },
     };
 
     /// The types the weight `leaf` may run as: the file's, bf16 for a router of floats, what `spec` makes of it
@@ -2475,6 +2542,7 @@ pub const Model = struct {
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
                 if (t.shard != shard or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
                 if ((!tied and std.mem.eql(u8, name, "token_embd.weight")) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+                if (md.banksOnly(name, t)) continue;
                 try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
             }
             std.mem.sort(Span, spans.items, {}, Span.before);
@@ -2484,7 +2552,7 @@ pub const Model = struct {
                 const start = spans.items[i].start / page * page;
                 var end = (spans.items[i].end + page - 1) / page * page;
                 i += 1;
-                while (i < spans.items.len and (spans.items[i].end + page - 1) / page * page - start <= cap) : (i += 1) end = @max(end, (spans.items[i].end + page - 1) / page * page);
+                while (i < spans.items.len and (!md.banksOne() or spans.items[i].start < end + page) and (spans.items[i].end + page - 1) / page * page - start <= cap) : (i += 1) end = @max(end, (spans.items[i].end + page - 1) / page * page);
                 try windows.append(md.gpa, .{ .shard = @intCast(shard), .start = start, .end = end, .buf = try md.dev.bufferNoCopy(@alignCast(map.ptr[start..end])) });
                 var at = start;
                 while (at < map.len and at < end) : (at += page) touched += map[at];
@@ -2496,7 +2564,8 @@ pub const Model = struct {
 
     /// `spec`: class=type pairs by commas, as "hcup=q5_1,shexp=q4_1,router=q8_0". The classes: hcup and hcdown (a
     /// hyper-connection's two projections), shexp (the shared expert), router, kv (full attention's keys and
-    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it). A router the
+    /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it), qkv and ssm (linear
+    /// attention's two large ones), q and attnout (full attention's query and output). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
     /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
     /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
@@ -2605,6 +2674,37 @@ pub const Model = struct {
         }
         md.dev.publish(buf, 0, total);
         std.debug.print("draft head: the one trained for this pack, {d:.0} MB\n", .{@as(f64, @floatFromInt(total)) / 1e6});
+    }
+
+    /// OPENMX_WEIGHTS (bench): files, separated by commas, whose tensors stand in for the pack's: u32 magic ("OWT1"), u32
+    /// count, then a tensor each: u32 bytes of the name, u32 type, u64 bytes of data, the name, the data.
+    fn otherWeights(md: *Model, list: []const u8) !void {
+        var files = std.mem.tokenizeScalar(u8, list, ',');
+        while (files.next()) |path| {
+            const bytes = try os.readFile(md.gpa, path);
+            defer md.gpa.free(bytes);
+            if (bytes.len < 8 or std.mem.readInt(u32, bytes[0..4], .little) != 0x3154574f) return error.BadWeights;
+            const buf = try md.dev.hostBuffer(bytes.len + 64 * @as(usize, std.mem.readInt(u32, bytes[4..8], .little)));
+            var from: usize = 8;
+            var at: usize = 0;
+            var was: usize = 0;
+            for (0..std.mem.readInt(u32, bytes[4..8], .little)) |_| {
+                const n: usize = std.mem.readInt(u32, bytes[from..][0..4], .little);
+                const ty: quants.GgmlType = @enumFromInt(std.mem.readInt(u32, bytes[from + 4 ..][0..4], .little));
+                const len: usize = @intCast(std.mem.readInt(u64, bytes[from + 8 ..][0..8], .little));
+                const name = bytes[from + 16 ..][0..n];
+                const own = md.file.tensors.getEntry(name) orelse return error.BadWeights;
+                const elems: usize = @intCast(own.value_ptr.elems());
+                if (len != elems / ty.blockElems() * ty.blockBytes()) return error.BadWeights;
+                @memcpy(buf.bytes()[at..][0..len], bytes[from + 16 + n ..][0..len]);
+                try md.repacked.put(md.gpa, own.key_ptr.*, .{ .buf = buf, .off = at, .ty = ty });
+                was += own.value_ptr.data.len;
+                at += (len + 63) / 64 * 64;
+                from += 16 + n + len;
+            }
+            md.dev.publish(buf, 0, at);
+            std.debug.print("weights of {s}: {d:.1} MB for {d:.1} MB\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(at)) / 1e6, @as(f64, @floatFromInt(was)) / 1e6 });
+        }
     }
 
     fn headPath(buf: []u8, path: []const u8) ![]const u8 {
@@ -2863,9 +2963,62 @@ pub const Model = struct {
         return out;
     }
 
+    fn banksOne(md: *const Model) bool {
+        return md.ker.dev.matrixUnits() and knob("OPENMX_BANK_ONE") != null;
+    }
+
+    /// Whether `packBanks` takes this tensor: a trunk block's bank of a type that packs, its gate and up banks of one type.
+    fn banksOnly(md: *const Model, name: []const u8, t: gguf.Tensor) bool {
+        if (!md.banksOne() or !std.mem.startsWith(u8, name, "blk.") or !std.mem.endsWith(u8, name, "_exps.weight")) return false;
+        const dot = std.mem.indexOfScalarPos(u8, name, 4, '.').?;
+        if ((std.fmt.parseInt(usize, name[4..dot], 10) catch return false) >= md.hp.layers) return false;
+        if (!md.ker.banks(t.ty, @intCast(t.dims[0]), @intCast(t.dims[1]), md.hp.picks)) return false;
+        if (std.mem.endsWith(u8, name, "ffn_down_exps.weight")) return true;
+        var buf: [64]u8 = undefined;
+        for ([_][]const u8{ "gate", "up" }) |half| {
+            const other = md.file.tensors.get(std.fmt.bufPrint(&buf, "{s}ffn_{s}_exps.weight", .{ name[0 .. dot + 1], half }) catch return false) orelse return false;
+            if (other.ty != t.ty) return false;
+        }
+        return true;
+    }
+
+    /// Packs every bank of `banksOnly` from the mapping: its pages are the file cache's again afterwards.
+    fn packBanks(md: *Model) !void {
+        const start = metal.hostSeconds();
+        const page = std.heap.pageSize();
+        var bytes: usize = 0;
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (!md.banksOnly(name, t)) continue;
+            const pool = metal.Pool.open();
+            defer pool.close();
+            const map = md.file.maps[t.shard];
+            const from = @as(usize, @intCast(t.offset)) / page * page;
+            const end = (@as(usize, @intCast(t.offset)) + t.data.len + page - 1) / page * page;
+            const file = try md.dev.bufferNoCopy(@alignCast(map.ptr[from..end]));
+            defer file.deinit();
+            var touched: u64 = 0;
+            var at = from;
+            while (at < map.len and at < end) : (at += page) touched += map[at];
+            std.mem.doNotOptimizeAway(touched);
+            const k: usize = @intCast(t.dims[0]);
+            const rows: usize = @intCast(t.elems() / t.dims[0]);
+            const size = kernels.Kernels.bankBytes(t.ty, k, rows).?;
+            const buf = try md.dev.buffer(size);
+            const cmds = md.dev.commands();
+            const encoded = cmds.launch(try md.ker.mxBankPack(t.ty, k, rows), &.{ .{ .buf = .{ file, @as(usize, @intCast(t.offset)) - from } }, .of(buf) });
+            cmds.commit();
+            try encoded;
+            try cmds.wait();
+            try md.banked.put(md.gpa, name, .{ .buf = buf, .off = 0, .ty = t.ty });
+            bytes += size;
+        }
+        if (bytes > 0) std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
+    }
+
     /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
     /// (OPENMX_BANK_IQ2: an IQ2 bank), packed at load beside the file's, or null.
     fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
+        if (wt.banked) return wt;
         const all = knob("OPENMX_BANK") orelse return null;
         const own = switch (wt.ty) {
             .iq2_xxs, .iq2_xs, .iq2_s => knob("OPENMX_BANK_IQ2"),
@@ -2950,7 +3103,11 @@ pub const Model = struct {
             try coarsened;
             try cmds.wait();
         }
+        // Without the setting: `screen.proj` beside the kernels, if it is there.
+        const named = knob("OPENMX_SCREEN_FILE");
+        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null) null else return e;
         md.screen = s;
+        if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
     }
 
@@ -2975,6 +3132,7 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
+        if (md.banked.get(key)) |r| return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .banked = true };
         if (md.repacked.get(key)) |r| if (!ownWeight(knob("OPENMX_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         return md.windowed(leaf, t);
     }
@@ -3102,6 +3260,7 @@ pub const Model = struct {
                     return;
                 };
             }
+            if (wt.banked) return error.BankPacked;
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
             // The rows of all the tokens, which lie behind one another, go through the weight as many at a time as a
             // matvec takes: it is read once for them, not once for each of a token's rows (OPENMX_PER_ONCE=0).
@@ -3478,7 +3637,7 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile), binds[0 .. nb + 3]);
+            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, wt.banked), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
@@ -3553,8 +3712,15 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             std.debug.assert(b.m <= max_rows);
-            try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
-            try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            // OPENMX_SCREEN_FULL: every dim though there is a file, to compare the two in one load (OPENMX_AB).
+            if (if (knob("OPENMX_SCREEN_FULL") == null) sc.low else null) |l| {
+                try b.add("screen_down", try md.ker.mxMatvec(.{ .ty = .bf16, .k = hp.dim, .n = l.dims, .m = b.m }), &.{ fx(0, l.down), fx(1, s.x), fx(2, l.x) });
+                try b.add("screen_x", try md.ker.coarseX(l.dims, b.m), &.{ fx(0, l.x), fx(1, sc.x) });
+                try b.add("screen_coarse", try md.ker.coarseMatvec(l.dims, hp.vocab, b.m, hp.vocab, true), &.{ fx(0, l.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most), fx(4, l.bias) });
+            } else {
+                try b.add("screen_x", try md.ker.coarseX(hp.dim, b.m), &.{ fx(0, s.x), fx(1, sc.x) });
+                try b.add("screen_coarse", try md.ker.coarseMatvec(hp.dim, hp.vocab, b.m, hp.vocab, false), &.{ fx(0, sc.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most) });
+            }
             try b.kernel("screen_ban", &.{mac("VOCAB", hp.vocab)}, .{ 1, 1, 1 }, .{ b.m, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.most), fx(2, sc.banned) });
             const macros = [_]Macro{ mac("VOCAB", hp.vocab), mac("KEEP", sc.keep), mac("M", b.m) };
             try b.kernel("screen_pick", macros[0..2], .{ 0, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.logits), fx(1, sc.list), fx(2, sc.most) });
@@ -3617,14 +3783,14 @@ pub const Model = struct {
             const copy = md.screen.?.coarse;
             const tail = out.rows - special_group;
             try b.add("screen_x", try md.ker.coarseX(out.k, 1), &.{ fx(0, s.x), fx(1, hs.x) });
-            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, tail, 1, tail), &.{
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, tail, 1, tail, false), &.{
                 .{ .index = 0, .src = .{ .fixed = copy }, .off = kernels.Kernels.coarseBytes(out.k, special_group) },
                 fx(1, hs.x),
                 .{ .index = 2, .src = .{ .fixed = hs.scores }, .off = b.short * 4 },
                 .{ .index = 3, .src = .{ .fixed = hs.most }, .off = b.short / 32 * 4 },
             });
             b.last().apart = true;
-            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short), &.{ fx(0, if (hs.list) |l| l.coarse else copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
+            try b.add("screen_coarse", try md.ker.coarseMatvec(out.k, b.short, 1, b.short, false), &.{ fx(0, if (hs.list) |l| l.coarse else copy), fx(1, hs.x), fx(2, hs.scores), fx(3, hs.most) });
             b.last().apart = true;
             if (md.draft_seen != 0) {
                 // The conversation's own ids stand apart in the weight: their scores are the exact ones.
@@ -4304,18 +4470,26 @@ pub const Model = struct {
             return md.programs[@backingInt(which)].?;
         }
         try b.rows(md.embd.ty, hp.dim, hp.hc, true, fx(0, s.embd_rows), s.h);
+        var pending = false;
         for (0..hp.layers) |layer| {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{layer});
-            var pending = layer > 0;
             if (layer == hp.ple_layer) {
                 if (pending) try b.streams(true, null);
                 pending = false;
                 try b.ple();
             }
-            try b.hcRead("hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", pending);
-            if (hp.isAttention(layer)) try b.attention(layer / hp.interval, false) else try b.gdn(layer - layer / hp.interval);
-            try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", true);
-            try b.moe();
+            if (!dropped('a', layer)) {
+                try b.hcRead("hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", pending);
+                if (hp.isAttention(layer)) try b.attention(layer / hp.interval, false) else try b.gdn(layer - layer / hp.interval);
+                pending = true;
+            }
+            if (!dropped('m', layer)) {
+                try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", pending);
+                // Behind `hcRead`, which adds the block before this one with the picks that one had.
+                b.picks = layerPicks(layer, hp.picks);
+                try b.moe();
+                pending = true;
+            }
         }
         b.prefix = "";
         if (which == .wide) {

@@ -142,7 +142,7 @@ fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []con
     const most = try t.buffer(rows * made_rows / 32 * 4);
     try run(cmds, try ker.coarsePack(k, made_rows), &.{ .of(made), .of(bits) });
     try run(cmds, try ker.coarseX(k, rows), &.{ .of(x), .of(ints) });
-    try run(cmds, try ker.coarseMatvec(k, made_rows, rows, made_rows), &.{ .of(bits), .of(ints), .of(got), .of(most) });
+    try run(cmds, try ker.coarseMatvec(k, made_rows, rows, made_rows, false), &.{ .of(bits), .of(ints), .of(got), .of(most) });
     try t.pairs.append(t.gpa, .{ .name = "2 bits", .got = got, .want = want, .n = made_rows });
 }
 

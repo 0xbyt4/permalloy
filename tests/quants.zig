@@ -11,7 +11,9 @@ const gpa = std.testing.allocator;
 
 const quantized = [_]GgmlType{ .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs, .iq1_s, .iq1_m };
 const floats = [_]GgmlType{ .f32, .f16, .bf16 };
-const all_types = quantized ++ floats;
+/// The engine's own type: no ggml output to hold it to, any bytes with a scale of a fair size are a block of it.
+const own_types = [_]GgmlType{ .i4, .i4s };
+const all_types = quantized ++ floats ++ own_types;
 
 /// A fixture is N raw blocks followed by ggml's own f32 dequant of them.
 fn fixture(comptime ty: GgmlType) struct { blocks: []const u8, want: []const u8 } {
@@ -67,7 +69,11 @@ const Gpu = struct {
 /// `ref` receives the CPU reference.
 fn makeWeight(comptime ty: GgmlType, rng: std.Random, k: usize, rows: usize, bytes: []u8, ref: []f32) !void {
     const bb = ty.blockBytes();
-    if (comptime ty.isQuantized()) {
+    if (ty == .i4 or ty == .i4s) {
+        const blocks = rows * k / ty.blockElems();
+        rng.bytes(bytes[0 .. blocks * bb]);
+        for (0..blocks) |b| std.mem.writeInt(u16, bytes[b * bb ..][0..2], @bitCast(@as(f16, @floatCast(rng.float(f32) - 0.5))), .little);
+    } else if (comptime ty.isQuantized()) {
         const fx = fixture(ty);
         const n_fx = fx.blocks.len / bb;
         for (0..rows * k / ty.blockElems()) |b| {
@@ -362,6 +368,11 @@ fn expertGather(comptime tr: usize) !void {
             try makeWeight(ty, rng, k, experts * n, b.bytes(), ref.*);
         }
         defer for (refs) |ref| gpa.free(ref);
+        // The same banks as the matrix units' kernel of the row family leaves them.
+        const packs = g.ks.banks(ty, k, n, 8);
+        const mx = if (packs) [2]metal.Buffer{ try g.dev.buffer(kernels.Kernels.bankBytes(ty, k, n * experts).?), try g.dev.buffer(kernels.Kernels.bankBytes(ty, k, n * experts).?) } else banks;
+        defer if (packs) for (mx) |b| b.deinit();
+        if (packs) for (banks, mx) |b, to| try g.run(try g.ks.mxBankPack(ty, k, n * experts), &.{ b, to }, &.{ 0, 0 });
         for (cases) |counts| {
             var total: usize = 0;
             for (counts) |c| total += c;
@@ -415,16 +426,18 @@ fn expertGather(comptime tr: usize) !void {
                 dots[i * n + r][b] = .{ sum, scale };
             };
             const Mode = enum { sums, own, paired };
-            for ([_]Mode{ .sums, .own, .paired }) |mode| {
+            for ([_]bool{ false, true }) |packed_bank| for ([_]Mode{ .sums, .own, .paired }) |mode| {
+                if (packed_bank and !packs) continue;
+                const from = if (packed_bank) mx else banks;
                 @memset(out.bytes(), 0xFF);
                 var l = try g.ks.moeGather(ty, k, n, experts, switch (mode) {
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired, tr);
+                }, mode == .paired, tr, packed_bank);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
-                try g.run(l, &.{ x, banks[0], out, banks[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+                try g.run(l, &.{ x, from[0], out, from[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
                 for (0..total) |i| for (0..n) |r| {
                     const d = dots[i * n + r];
                     const got: f64, const want: f64, const tol: f64 = switch (mode) {
@@ -437,7 +450,7 @@ fn expertGather(comptime tr: usize) !void {
                         return error.TestUnexpectedResult;
                     }
                 };
-            }
+            };
         }
     }
 }
@@ -2116,7 +2129,7 @@ fn mxPacked(g: *Gpu, ty: GgmlType, k: usize, n: usize, w: metal.Buffer) !metal.B
     return out;
 }
 
-const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16 };
+const packed_types = [_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .bf16, .i4, .i4s };
 
 test "mx_matvec off a packed weight equals a CPU dot product and gives a row the same bits whatever the rows beside it: every packed type, 1-8 rows, ragged outputs, a SwiGLU's pair" {
     const pool = metal.Pool.open();
@@ -2793,7 +2806,7 @@ test "logits that are not finite numbers: draft_screen keeps no place, draft_pic
             const d = b.drawn.as(model.Drawn);
             // The run so far, and what a run before left.
             d[0].run = 1;
-            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .ids = @splat(4_000_000_000), .p = @splat(1) };
+            d[1] = .{ .id = 4_000_000_000, .n = 7, .more = 1, .run = 1, .kept = 1, .wide = 7, .ids = @splat(4_000_000_000), .p = @splat(1) };
             @memset(b.grids.as(u32), 99);
             const own = [_]metal.Buffer{ logits, b.far, b.pick, b.drawn, b.drawn, b.embd, b.far_embd, b.row, b.plan, b.grids, b.kept };
             const offs = [_]usize{ 0, 0, 0, @sizeOf(model.Drawn), 0, 0, 0, 0, 0, 0, 0 };
@@ -2922,7 +2935,7 @@ test "a weight at 2 bits: the packed values are near the rows, and the matvec mu
         const most = try g.dev.buffer(m * groups * 4);
         defer most.deinit();
         try g.run(try g.ks.coarseX(k, m), &.{ x, ints }, &.{ 0, 0 });
-        try g.run(try g.ks.coarseMatvec(k, run[1], m, os), &.{ coarse, ints, out, most }, &.{ run[0] / 32 * (k / 64) * step, 0, 0, 0 });
+        try g.run(try g.ks.coarseMatvec(k, run[1], m, os, false), &.{ coarse, ints, out, most }, &.{ run[0] / 32 * (k / 64) * step, 0, 0, 0 });
         for (0..m) |r| for (0..groups) |s| {
             try std.testing.expectEqual(std.mem.max(f32, out.as(f32)[r * os ..][s * 32 .. @min((s + 1) * 32, run[1])]), most.as(f32)[r * groups + s]);
         };

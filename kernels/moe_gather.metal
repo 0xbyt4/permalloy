@@ -9,10 +9,14 @@
 // pair's own row (`order`'s). PAIR: w is a gate bank and `up` its up bank, of one type, and a
 // threadgroup's weight rows 32 outputs of each: ACT 2 without the gate rows ever leaving the registers.
 // After mlx-serve's gather_nax kernels (src/sdk/quant/gguf/metal/kernels). Macro NK: no matrix units, simd_mm.h's
-// tile instead.
+// tile instead. PACKED: the banks are as mx_bank_pack.metal leaves them, not the file's.
 #define UNIT32 1
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "quant.h"
+#if PACKED
+#include "mx_bank.h"
+#include "mx_bank_unit.h"
+#endif
 #include "model.h"
 using namespace mpp::tensor_ops;
 
