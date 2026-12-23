@@ -796,9 +796,8 @@ pub const Slot = struct {
             ids[i] = d.id;
             const q = &self.proposals[i - 1];
             q.n = d.n;
-            q.wide = d.wide;
-            @memcpy(q.ids[0..d.wide], d.ids[0..d.wide]);
-            @memcpy(q.p[0..d.wide], d.p[0..d.wide]);
+            @memcpy(q.ids[0..d.n], d.ids[0..d.n]);
+            @memcpy(q.p[0..d.n], d.p[0..d.n]);
             self.chance[i - 1] = q.of(d.id);
             self.top_chance[i - 1] = q.p[0];
             if (model.clock.on) model.clock.made += 1;

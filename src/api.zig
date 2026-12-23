@@ -783,7 +783,6 @@ pub const Run = struct {
             w.tops += 1;
         }
         // A row with a draft behind it: speculative sampling (the draft's chances against the row's).
-        r.sampler.mix = if (r.slot.row < r.slot.drafted and !(r.slot.copying and md.copy_rows)) sample.mixAt(r.slot.row, r.slot.repeats[r.slot.row]) else 0;
         r.sampler.bends = r.slot.row < r.slot.drafted and !(r.slot.copying and md.copy_rows) and sample.bendsAt(r.slot.repeats[r.slot.row]);
         r.sampler.said = r.slot.st.ids.items;
         r.pick = if (r.slot.row < r.slot.drafted and md.speculative)
