@@ -3011,77 +3011,53 @@ pub const Model = struct {
         return true;
     }
 
-    /// Packs every bank of `banksOnly` from the mapping: its pages are the file cache's again afterwards. The next
-    /// bank's pages come in while the GPU packs the one before.
+    /// Packs every bank of `banksOnly` from the file: the next one is read while the GPU packs the one before. By pread,
+    /// not from the mapping: threads that fault pages of one mapping in wait for each other (`os.readRows`).
     fn packBanks(md: *Model) !void {
         const start = metal.hostSeconds();
-        const page = std.heap.pageSize();
+        var largest: usize = 0;
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (md.banksOnly(name, t)) largest = @max(largest, t.data.len);
+        }
+        if (largest == 0) return;
         const pool = metal.Pool.open();
         defer pool.close();
-        const Pending = struct { cmds: metal.Commands, file: Buf };
-        var pending: ?Pending = null;
-        errdefer if (pending) |p| {
-            p.cmds.wait() catch {};
-            p.file.deinit();
-        };
+        const from = [2]Buf{ try md.dev.buffer(largest), try md.dev.buffer(largest) };
+        var running: ?metal.Commands = null;
+        defer {
+            if (running) |c| c.wait() catch {};
+            for (from) |f| f.deinit();
+        }
         var bytes: usize = 0;
+        var turn: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!md.banksOnly(name, t)) continue;
-            const map = md.file.maps[t.shard];
-            const offset: usize = @intCast(t.offset);
-            const from = offset / page * page;
-            const end = (offset + t.data.len + page - 1) / page * page;
-            touchPages(map[from..@min(end, map.len)]);
+            const file = from[turn % 2];
+            turn += 1;
+            try os.readSpan(md.file.paths[t.shard], t.offset, file.bytes()[0..t.data.len], 4);
             const k: usize = @intCast(t.dims[0]);
             const rows: usize = @intCast(t.elems() / t.dims[0]);
             const size = kernels.Kernels.bankBytes(t.ty, k, rows).?;
             const pack = try md.ker.mxBankPack(t.ty, k, rows);
             const buf = try md.dev.buffer(size);
             try md.banked.put(md.gpa, name, .{ .buf = buf, .off = 0, .ty = t.ty });
-            const file = try md.dev.bufferNoCopy(@alignCast(map.ptr[from..end]));
-            const cmds = md.dev.commands();
-            const encoded = cmds.launch(pack, &.{ .{ .buf = .{ file, offset - from } }, .of(buf) });
-            cmds.commit();
-            const before = pending;
-            pending = .{ .cmds = cmds, .file = file };
-            if (before) |p| {
-                defer p.file.deinit();
-                try p.cmds.wait();
+            // The other half is free once its bank is packed.
+            if (running) |c| {
+                running = null;
+                try c.wait();
             }
+            const cmds = md.dev.commands();
+            const encoded = cmds.launch(pack, &.{ .of(file), .of(buf) });
+            cmds.commit();
+            running = cmds;
             try encoded;
             bytes += size;
         }
-        if (pending) |p| {
-            pending = null;
-            defer p.file.deinit();
-            try p.cmds.wait();
+        if (running) |c| {
+            running = null;
+            try c.wait();
         }
-        if (bytes > 0) std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
-    }
-
-    /// Reads a byte of every page of `span`, on a few threads: the mapping faults page by page.
-    fn touchPages(span: []const u8) void {
-        const touch = struct {
-            fn run(part: []const u8) void {
-                var sum: u64 = 0;
-                var at: usize = 0;
-                while (at < part.len) : (at += std.heap.pageSize()) sum += part[at];
-                std.mem.doNotOptimizeAway(sum);
-            }
-        }.run;
-        const page = std.heap.pageSize();
-        const each = (span.len / 4 + page - 1) / page * page;
-        var threads: [3]?std.Thread = @splat(null);
-        for (&threads, 1..) |*t, i| {
-            const part = span[@min(i * each, span.len)..@min((i + 1) * each, span.len)];
-            if (part.len == 0) continue;
-            t.* = std.Thread.spawn(.{}, touch, .{part}) catch blk: {
-                touch(part);
-                break :blk null;
-            };
-        }
-        touch(span[0..@min(each, span.len)]);
-        for (threads) |t| if (t) |x| x.join();
+        std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
     }
 
     /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
