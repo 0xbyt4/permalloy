@@ -245,7 +245,7 @@ test "a repacked block decodes to its weights within the type's step" {
     var rng = std.Random.DefaultPrng.init(5);
     var x: [32 * 64]f32 = undefined;
     for (&x) |*v| v.* = rng.random().floatNorm(f32) * 0.02;
-    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16, GgmlType.i4, GgmlType.i4s }, .{ 0.1, 0.1, 0.05, 0.05, 0.006, 0.0005, 0.13, 0.1 }) |ty, bound| {
+    inline for (.{ GgmlType.q4_0, GgmlType.q4_1, GgmlType.q5_0, GgmlType.q5_1, GgmlType.q8_0, GgmlType.f16, GgmlType.i4, GgmlType.i4s }, .{ 0.084, 0.071, 0.042, 0.036, 0.0056, 0.0003, 0.103, 0.084 }) |ty, bound| {
         var packed_: [x.len * 2]u8 = undefined;
         const n = x.len / ty.blockElems() * ty.blockBytes();
         quantize(ty, &x, packed_[0..n]);
@@ -257,7 +257,7 @@ test "a repacked block decodes to its weights within the type's step" {
             err += (a - b) * (a - b);
             norm += a * a;
         }
-        // Relative RMS error: 4 bits about 0.07, 5 bits half that, 8 bits 0.004.
+        // The bounds are 1 to 2% over what the fits reach: one that no longer finds its best scale goes past them.
         std.debug.print("repack {s}: relative rms error {d:.4}\n", .{ @tagName(ty), @sqrt(err / norm) });
         try std.testing.expect(@sqrt(err / norm) < bound);
     }
