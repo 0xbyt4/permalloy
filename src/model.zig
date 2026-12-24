@@ -683,9 +683,9 @@ const small_chunk_rows = 256;
 const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
-/// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
-/// stay under: past it the machine swaps.
-const scratch_row_bytes = 585 << 10;
+/// Bytes of scratch a chunk row takes at the longest default context (`Model.scratchBytes`, which a test holds this to),
+/// and the share of the GPU's working set the load aims to stay under: past it the machine swaps.
+const scratch_row_bytes = 682 << 10;
 pub const working_set_share = 0.8;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
@@ -2513,13 +2513,20 @@ pub const Model = struct {
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
+        const outside = fitted.extra;
+        // What the scratch takes beside its rows, the logits of a wide round above all.
+        fitted.extra += try md.scratchBytes(0);
         if (ctx == null) md.fitCtx(fitted);
         md.fitChunkRows(fitted);
         md.fit = fit;
         try md.allocScratch();
         loadPhase("scratch", &phase);
         const swept = table.data.len + embd.data.len;
-        const held = dev.currentAllocatedSize() + fitted.extra + fit.conversations * State.bytes(md);
+        const held = dev.currentAllocatedSize() + outside + fit.conversations * State.bytes(md);
+        if (held > dev.recommendedMaxWorkingSetSize()) std.debug.print("memory: the model takes up to {d:.1} GB and this Mac's GPU holds {d:.1} GB: it may run very slowly; {s}\n", .{
+            @as(f64, @floatFromInt(held)) / 1e9,                                                                                                                              @as(f64, @floatFromInt(dev.recommendedMaxWorkingSetSize())) / 1e9,
+            if (ctx != null and ctx.? > min_ctx) @as([]const u8, "a smaller --ctx or fewer --slots take less") else "fewer --slots, --no-vision or a smaller pack take less",
+        });
         const sweep = fit.warm_table and tableFits(dev.recommendedMaxWorkingSetSize(), held, swept);
         std.debug.print("n-gram table: {s}\n", .{if (sweep) "read into the file cache in the background" else if (fit.warm_table) "read from disk as needed, the memory does not hold it beside the model" else "read from disk as needed (--no-warm)"});
         if (sweep) {
@@ -2949,8 +2956,28 @@ pub const Model = struct {
     }
 
     fn allocScratch(md: *Model) !void {
+        md.scratch = try md.scratchOf(md.chunk_rows, md.dev);
+        if (bench) md.printScratch();
+    }
+
+    /// Bytes of the scratch for chunks of `rows` rows (`md.ctx` set).
+    fn scratchBytes(md: *const Model, rows: usize) !usize {
+        const Count = struct {
+            sum: *usize,
+            pub fn buffer(count: @This(), len: usize) !Buf {
+                count.sum.* += len;
+                return .{ .id = null };
+            }
+            pub const hostBuffer = buffer;
+        };
+        var sum: usize = 0;
+        _ = try md.scratchOf(rows, Count{ .sum = &sum });
+        return sum;
+    }
+
+    /// The scratch for chunks of `r` rows, of the buffers `d` gives.
+    fn scratchOf(md: *const Model, r: usize, d: anytype) !Scratch {
         const hp = md.hp;
-        const r = md.chunk_rows;
         const streams = hp.hc * hp.dim;
         // The largest weight a chunk forward multiplies whole: the token embedding and the output head stay out.
         var widest: usize = 0;
@@ -2958,12 +2985,11 @@ pub const Model = struct {
             if (t.n_dims == 2 and std.mem.startsWith(u8, name, "blk.")) widest = @max(widest, @as(usize, @intCast(t.elems())));
         }
         const f = struct {
-            fn f(d: metal.Device, floats: usize) !Buf {
-                return d.buffer(floats * 4);
+            fn f(from: anytype, floats: usize) !Buf {
+                return from.buffer(floats * 4);
             }
         }.f;
-        const d = md.dev;
-        md.scratch = .{
+        return .{
             .h = try f(d, r * streams),
             .hn = try f(d, r * streams),
             .x = try f(d, r * hp.dim),
@@ -3014,7 +3040,6 @@ pub const Model = struct {
             .kept_gdn = try d.buffer(hp.gdnState()),
             .kept_hist = try d.buffer(hp.histBytes()),
         };
-        if (bench) md.printScratch();
     }
 
     /// The scratch buffers whose size does not grow with `chunk_rows`.
@@ -6524,4 +6549,25 @@ test "a projection for the output head's first stage is taken whole and for its 
     }
     bytes[0] = 0;
     try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
+}
+
+test "the memory fit reserves a chunk row what the scratch takes for it, and counts what does not grow with the rows" {
+    var f = try testModelFile(&.{}, &.{});
+    defer f.deinit();
+    var md: Model = undefined;
+    md.hp = try check(&f);
+    md.hp.vocab = 248320;
+    md.file = f;
+    md.ctx = default_ctx;
+    md.table = f.tensors.get("per_layer_token_embd.weight").?;
+    md.table.ty = .q8_0;
+    md.embd = f.tensors.get("token_embd.weight").?;
+    md.embd.ty = .q8_0;
+    md.logit_rows = 256;
+    const fixed = try md.scratchBytes(0);
+    // The logits alone: 256 rows of a float an id.
+    try std.testing.expect(fixed > 256 * 248320 * 4);
+    const row = try md.scratchBytes(1) - fixed;
+    try std.testing.expectEqual(fixed + 8192 * row, try md.scratchBytes(8192));
+    try std.testing.expect(row <= scratch_row_bytes and row > scratch_row_bytes * 95 / 100);
 }
