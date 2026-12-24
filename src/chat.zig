@@ -204,6 +204,8 @@ pub const Parser = struct {
     /// A stop sequence ended the content.
     stopped: bool = false,
     mode: enum { reasoning, content, call },
+    /// The open call began in the thought.
+    in_thought: bool = false,
     /// The open segment's text that is not final yet; of a call, its whole body.
     held: std.ArrayList(u8) = .empty,
     /// Nothing of the open segment is out yet: its leading whitespace still drops.
@@ -233,7 +235,7 @@ pub const Parser = struct {
         const text = switch (p.mode) {
             // In a call only its end is a mark, and the start of another once its function is whole: any other is text of
             // a value (a file about this format, say).
-            .call => token != p.call_end and !(token == p.call and p.wholeFunction()),
+            .call => token != p.call_end and !(token == p.call and p.wholeFunction()) and !(token == p.think_end and p.onlyNamed()),
             else => token != p.think and token != p.think_end and token != p.call and token != p.call_end,
         };
         if (text) {
@@ -242,9 +244,13 @@ pub const Parser = struct {
             return;
         }
         // A control token closes the open segment and opens the next.
-        if (p.mode != .call) try p.commit(true) else if (!try p.finishCall()) try p.unread(token == p.call_end);
+        if (p.mode != .call) try p.commit(true) else if (token == p.think_end) {
+            try p.reasoning.appendSlice(p.gpa, "<tool_call>");
+            try p.reasoning.appendSlice(p.gpa, pyStrip(p.held.items, .right));
+        } else if (!try p.finishCall()) try p.unread(token == p.call_end);
         p.held.clearRetainingCapacity();
         p.fresh = true;
+        p.in_thought = p.mode == .reasoning;
         p.mode = if (token == p.think) .reasoning else if (token == p.call) .call else .content;
     }
 
@@ -260,6 +266,11 @@ pub const Parser = struct {
     /// Whether the open call's function is closed: only `</tool_call>` is missing.
     fn wholeFunction(p: *const Parser) bool {
         return std.mem.endsWith(u8, pyStrip(p.held.items, .right), "</function>");
+    }
+
+    /// Whether the open call is none: a thought that only named the tag. Its `</think>` ends the thought as ever.
+    fn onlyNamed(p: *const Parser) bool {
+        return p.in_thought and std.mem.indexOf(u8, p.held.items, "<function=") == null;
     }
 
     /// Gives the held body, no call that can be read, back as content: a client must not take the reply for one that
@@ -897,6 +908,18 @@ test "parse: a call that cannot be read is given back as text, not lost" {
         const p = try parseForTest(a, try std.mem.concat(a, u8, &.{ "So: ", text }), "[]", &.{}, false, true);
         try std.testing.expectEqual(@as(usize, 0), p.calls.items.len);
         try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "So:\n", text }), p.content.items);
+    }
+}
+
+test "parse: a thought that names the call tag stays a thought, and the answer after it an answer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |ended| {
+        const p = try parseForTest(a, "A call opens with <tool_call> here.\n</think>\n\nIt is a tag.", "[]", &.{}, true, ended);
+        try std.testing.expectEqualStrings("A call opens with<tool_call> here.", p.reasoning.items);
+        try std.testing.expectEqualStrings("It is a tag.", p.content.items);
+        try std.testing.expectEqual(@as(usize, 0), p.calls.items.len);
     }
 }
 
