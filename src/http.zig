@@ -212,11 +212,14 @@ pub const Conn = struct {
         self.held = null;
     }
 
-    /// Whether the client hung up (it sends nothing after its request, so readable means closed or reset).
+    /// Whether the client hung up: it closed, shut its sending side or reset. Bytes past its request do not hide that.
     pub fn gone(self: *Conn) bool {
         if (self.dead) return true;
         var fds = [1]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
         if (c.poll(&fds, 1, 0) <= 0) return false;
+        // The end of what the client sends, also while bytes before it wait unread: the peek below sees only those.
+        if (fds[0].revents & (c.POLL.HUP | c.POLL.ERR) != 0) self.dead = true;
+        if (self.dead) return true;
         var byte: u8 = 0;
         if (c.recv(self.fd, &byte, 1, c.MSG.PEEK | c.MSG.DONTWAIT) <= 0) self.dead = true;
         return self.dead;
@@ -660,6 +663,10 @@ test "gone: an open client is not gone, even with more bytes waiting; a close or
         _ = c.send(p.client, "GET / HTTP/1.1\r\n", 16, 0);
         _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
         try std.testing.expect(!p.conn.gone());
+        // Nor do they hide one.
+        _ = c.shutdown(p.client, c.SHUT.WR);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expect(p.conn.gone());
     }
     {
         var p = try testPair();
