@@ -1996,13 +1996,14 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
         var fm = WT.fake(c.wide, c.slots);
         var sl = WT.slot();
         sl.force_wide = c.force;
-        // The slot's own weighing: a copy that comes as often as a long quote's, so that it goes wide.
-        if (c.force == 0) sl.wide_comes = @splat(0.995);
         var s = sample.Sampler{ .temperature = c.temperature, .top_k = c.top_k, .top_p = c.top_p, .rng = .init(500 + ci) };
         const want = WT.expected(&s);
         var got: [WT.cells]f64 = @splat(0);
         var ended_inside: usize = 0;
         for (0..trials) |_| {
+            // The slot's own weighing: every reply starts with a copy that comes as often as a long quote's, so that it
+            // goes wide. The toy's breaks soon turn that off.
+            if (c.force == 0) sl.wide_comes = @splat(0.995);
             try WT.start(&sl, &fm);
             var last: ?u32 = null;
             var idx: usize = 0;
@@ -2054,11 +2055,9 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
             c.name, chi, df, crit, fm.wide_forwards, @as(f64, @floatFromInt(fm.wide_rows)) / @as(f64, @floatFromInt(@max(fm.wide_forwards, 1))), fm.narrow_forwards, w.stood, w.breaks, w.again, model.clock.wide_settles, ended_inside,
         });
         try std.testing.expect(chi <= crit);
-        try std.testing.expect(fm.wide_forwards > 0 and fm.wide_rows > fm.wide_forwards * (model.max_rows + 1));
-        // The slot's own weighing turns wide rounds off once the copy's chance falls to the toy's (it breaks often):
-        // the rounds it ran stay exact. The forced cases run every path: wide rounds from the slot's own state and
-        // behind drafts that came, breaks, replies ended inside a round, and the row family running the drafts that
-        // came.
+        try std.testing.expect(fm.wide_forwards > trials / 2 and fm.wide_rows > fm.wide_forwards * (model.max_rows + 1));
+        // The forced cases run every path: wide rounds from the slot's own state and behind drafts that came, breaks,
+        // replies ended inside a round, and the row family running the drafts that came.
         if (c.force == 0) continue;
         try std.testing.expect(fm.wide_forwards > trials / 2 and w.breaks > trials / 10 and w.again > trials / 10 and ended_inside > trials / 10);
         try std.testing.expect(model.clock.wide_settles > trials / 50);
