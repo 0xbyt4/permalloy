@@ -723,7 +723,7 @@ pub const Run = struct {
     /// The model ended the reply (or its caller did), and the stop token it ended it with.
     ended: bool = false,
     stop_token: ?u32 = null,
-    /// `/completion`'s logit changes before the candidates are read (`adjust`), and whether a top-p before any cut
+    /// `/completion`'s logit changes before the candidates are read (`Adjusting`), and whether a top-p before any cut
     /// takes its share of the whole vocabulary's mass (llama.cpp's), not of the candidates'.
     bias: []const Bias = &.{},
     penalty: Penalty = .{},
@@ -731,6 +731,7 @@ pub const Run = struct {
     logprobs: bool = false,
     /// `/completion`'s DRY rule (`dry_multiplier` and the fields with it): off unless the request sets it.
     dry: sample.Dry = .{},
+    adjusting: Adjusting = .{},
     whole: bool = false,
     a: ?std.mem.Allocator = null,
     /// Bench (`force_tokens` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
@@ -768,11 +769,11 @@ pub const Run = struct {
         const t1 = os.nowNs();
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
-        const lowered = try r.adjust(md.logitsRow(r.slot.logitRow()));
+        const changes = try r.adjusting.run(r.a, md.logitsRow(r.slot.logitRow()), r.slot.st.ids.items, r.penalty, r.bias, r.dry);
         r.lse = md.top(r.slot.logitRow(), &r.cands);
-        // `top` takes the row's mass from the GPU's chunk sums: less what `adjust` took off.
+        // `top` takes the row's mass from the GPU's chunk sums: less what the changes took off.
         // What little a ban of nearly all of it leaves is lost in the rounding of the sum: added up anew.
-        if (lowered) |changes| {
+        if (changes.len > 0) {
             const left = 1 + rescaled(changes, r.lse);
             r.lse = if (left < 0.01) md.mass(r.slot.logitRow()) else r.lse + @as(f32, @floatCast(@log(left)));
         }
@@ -882,13 +883,6 @@ pub const Run = struct {
         w.writeAll(" q") catch {};
         for (q.ids[0..q.n], q.p[0..q.n]) |id, v| w.print(" {d}:{d:.5}", .{ id, v }) catch break;
         std.debug.print("{s}\n", .{w.buffered()});
-    }
-
-    /// Applies the logit biases and llama.cpp's penalties (over the last `last_n` text tokens the slot holds, prompt
-    /// included, as llama-server feeds its sampler the prompt's text) to `logits` in place. The changes, or null if
-    /// none.
-    fn adjust(r: *Run, logits: []f32) !?[]const Change {
-        return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
     }
 
     /// Tokens a second the reply has come at.
@@ -1002,52 +996,55 @@ pub const Bias = sample.Bias;
 
 pub const Penalty = sample.Penalty;
 
-const Change = struct { old: f32, new: f32 };
+const Change = struct { id: u32, old: f32, new: f32 };
 
-/// `Run.adjust` on the next token's `logits` after `ids`, a slot's tokens with any pictures' ids among them: the
-/// penalties over the last `p.last_n` text tokens (a picture's ids are no token and index no logit), then `bias`.
-/// `a` holds the changes; null when nothing changes.
-fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias, dry: sample.Dry) !?[]const Change {
-    const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
-    if (bias.len == 0 and !penalised and dry.multiplier <= 0) return null;
-    const a = a_.?;
-    var changes: std.ArrayList(Change) = .empty;
-    // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
-    var hits: [64]sample.Dry.Hit = undefined;
-    for (hits[0..dry.hits(ids, &hits)]) |h| {
-        const old = logits[h.id];
-        logits[h.id] = old - h.by;
-        try changes.append(a, .{ .old = old, .new = logits[h.id] });
-    }
-    if (penalised) {
-        const tail = ids[sample.textTail(ids, p.last_n).at..];
-        const window = try a.alloc(u32, tail.len);
-        var n: usize = 0;
-        for (tail) |id| if (!model.isImage(id)) {
-            window[n] = id;
-            n += 1;
-        };
-        std.mem.sortUnstable(u32, window[0..n], {}, std.sort.asc(u32));
-        var i: usize = 0;
-        while (i < n) {
-            var j = i + 1;
-            while (j < n and window[j] == window[i]) j += 1;
-            const id = window[i];
-            const old = logits[id];
-            var v = if (old <= 0) old * p.repeat else old / p.repeat;
-            v -= @as(f32, @floatFromInt(j - i)) * p.frequency + p.presence;
-            try changes.append(a, .{ .old = old, .new = v });
-            logits[id] = v;
-            i = j;
+/// The logit biases, llama.cpp's penalties and the DRY rule, applied to one row after another of a reply. What it needs
+/// for that is kept from row to row: a request's memory is freed at its end only.
+const Adjusting = struct {
+    changes: std.ArrayList(Change) = .empty,
+    /// How often the penalties' window holds each id: all 0 between two rows. Empty until a penalty runs.
+    counts: []u32 = &.{},
+
+    /// Applies them to the next token's `logits` after `ids`, a slot's tokens (the prompt's included, as llama-server
+    /// feeds its sampler the prompt's text) with any pictures' ids among them: the DRY rule, the penalties over the last
+    /// `p.last_n` text tokens (a picture's ids are no token and index no logit), then `bias`. The changes, in memory of
+    /// `a_` that the next call takes again.
+    fn run(self: *Adjusting, a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias, dry: sample.Dry) ![]const Change {
+        self.changes.clearRetainingCapacity();
+        if (bias.len == 0 and !p.active() and dry.multiplier <= 0) return &.{};
+        const a = a_.?;
+        // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
+        var hits: [64]sample.Dry.Hit = undefined;
+        for (hits[0..dry.hits(ids, &hits)]) |h| {
+            const old = logits[h.id];
+            logits[h.id] = old - h.by;
+            try self.changes.append(a, .{ .id = h.id, .old = old, .new = logits[h.id] });
         }
+        if (p.active()) {
+            if (self.counts.len == 0) {
+                self.counts = try a.alloc(u32, logits.len);
+                @memset(self.counts, 0);
+            }
+            const from = self.changes.items.len;
+            for (ids[sample.textTail(ids, p.last_n).at..]) |id| {
+                if (model.isImage(id)) continue;
+                if (self.counts[id] == 0) try self.changes.append(a, .{ .id = id, .old = logits[id], .new = undefined });
+                self.counts[id] += 1;
+            }
+            for (self.changes.items[from..]) |*c| {
+                c.new = p.on(c.old, self.counts[c.id]);
+                logits[c.id] = c.new;
+                self.counts[c.id] = 0;
+            }
+        }
+        for (bias) |b| {
+            const old = logits[b.id];
+            logits[b.id] = old + b.by;
+            try self.changes.append(a, .{ .id = b.id, .old = old, .new = logits[b.id] });
+        }
+        return self.changes.items;
     }
-    for (bias) |b| {
-        const old = logits[b.id];
-        logits[b.id] = old + b.by;
-        try changes.append(a, .{ .old = old, .new = logits[b.id] });
-    }
-    return changes.items;
-}
+};
 
 /// The share of a row's mass that `changes` add (negative: take off), for a row whose log-sum-exp was `lse`.
 fn rescaled(changes: []const Change, lse: f32) f64 {
@@ -1649,25 +1646,50 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
         var l1: [16]f32 = undefined;
         for (&l1, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) - 6;
         var l2 = l1;
-        const c1 = (try adjustLogits(a, &l1, &with, pen, &bias, .{})).?;
-        const c2 = (try adjustLogits(a, &l2, &without, pen, &bias, .{})).?;
+        var one: Adjusting = .{};
+        var two: Adjusting = .{};
+        const c1 = try one.run(a, &l1, &with, pen, &bias, .{});
+        const c2 = try two.run(a, &l2, &without, pen, &bias, .{});
         try std.testing.expectEqualSlices(f32, &l2, &l1);
         try std.testing.expectEqual(c2.len, c1.len);
         for (c1, c2) |x, y| try std.testing.expect(std.meta.eql(x, y));
     }
     // The window of the first: 2, 2, 5, 3, 4, 4. Token 1 is older than it; 4 twice.
     var l: [16]f32 = @splat(2);
-    _ = try adjustLogits(a, &l, &with, p, &.{}, .{});
+    var on: Adjusting = .{};
+    _ = try on.run(a, &l, &with, p, &.{}, .{});
     try std.testing.expectEqual(@as(f32, 2), l[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 2 * 0.5 - 1.5), l[4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 1.3 - 0.5 - 1.5), l[5], 1e-6);
     // Only pictures in reach: nothing to penalise, the bias still applies.
     var lp: [16]f32 = @splat(0);
-    const only = (try adjustLogits(a, &lp, &[_]u32{ pic, pic, pic }, p, &bias, .{})).?;
+    const only = try on.run(a, &lp, &[_]u32{ pic, pic, pic }, p, &bias, .{});
     try std.testing.expectEqual(@as(usize, 2), only.len);
     try std.testing.expectEqual(@as(f32, -2), lp[3]);
     // No penalty and no bias: nothing to do.
-    try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
+    try std.testing.expectEqual(@as(usize, 0), (try on.run(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{})).len);
+}
+
+test "a reply's penalties take no more memory row after row, and each row counts its own window" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = Penalty{ .last_n = 1 << 20, .frequency = 0.5, .presence = 1 };
+    var ids: [4096]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i % 1000);
+    var logits: [1024]f32 = undefined;
+    var on: Adjusting = .{};
+    var held: usize = 0;
+    for (0..200) |row| {
+        @memset(&logits, 0);
+        const changes = try on.run(a, &logits, ids[0 .. 3000 + row], p, &.{ .{ .id = 5, .by = 3 }, .{ .id = 1001, .by = 1 } }, .{});
+        try std.testing.expectEqual(@as(usize, 1002), changes.len);
+        // Three or four times each, the first `row` ids of the thousand one more.
+        try std.testing.expectEqual(@as(f32, if (row > 700) -3 else -2.5), logits[700]);
+        try std.testing.expectEqual(@as(f32, if (row > 5) 0 else 0.5), logits[5]);
+        try std.testing.expectEqual(@as(f32, 1), logits[1001]);
+        if (row == 0) held = arena.queryCapacity() else try std.testing.expectEqual(held, arena.queryCapacity());
+    }
 }
 
 test "a request's counts come out whole and in range, however large or negative the JSON number" {

@@ -218,7 +218,7 @@ pub const Sampler = struct {
     /// `raw` (best first) after the penalties and the bias, best first again, banned ones left out, into `buf`.
     fn adjusted(self: *const Sampler, raw: []const Cand, history: History, buf: *[max_cands]Cand) []Cand {
         const p = self.penalty;
-        const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+        const penalised = p.active();
         if (self.bias.len == 0 and !penalised) {
             @memcpy(buf[0..raw.len], raw);
             return buf[0..raw.len];
@@ -229,10 +229,7 @@ pub const Sampler = struct {
             var v = c.logit;
             if (penalised) {
                 const seen = window.count(c.id);
-                if (seen > 0) {
-                    v = if (v <= 0) v * p.repeat else v / p.repeat;
-                    v -= @as(f32, @floatFromInt(seen)) * p.frequency + p.presence;
-                }
+                if (seen > 0) v = p.on(v, seen);
             }
             for (self.bias) |b| if (b.id == c.id) {
                 v += b.by;
@@ -355,6 +352,11 @@ pub const Penalty = struct {
 
     pub fn active(p: Penalty) bool {
         return p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
+    }
+
+    /// The logit `v` of an id that the window holds `seen` times.
+    pub fn on(p: Penalty, v: f32, seen: usize) f32 {
+        return (if (v <= 0) v * p.repeat else v / p.repeat) - (@as(f32, @floatFromInt(seen)) * p.frequency + p.presence);
     }
 
     /// Whether the best of a row are still among the ids the two-stage head lists (`model.Model.screen`) once the
