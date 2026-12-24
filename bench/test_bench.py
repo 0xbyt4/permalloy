@@ -522,6 +522,49 @@ class EdgeTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_turn_scenarios_change_turn_2_as_named_and_report_what_was_read(self):
+        def turns(server, scenario, extra=()):
+            server.requests.clear()
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            code, out, err = run(["--url", url, "--runs", "1", "--workloads", f"turns_{scenario}", "--model", "m", "--warmup", "0", *extra])
+            self.assertEqual(code, 0, err)
+            return json.loads(out)["workloads"][f"turns_{scenario}"]["runs"][0]
+
+        whole = fake.serve(reply_tokens=30, reasoning_tokens=20)
+        one_slot = fake.serve(reply_tokens=30, reasoning_tokens=20, slots=1)
+        try:
+            # side: a title request under the same system message between the turns. A cache that keeps it all
+            # serves turn 2 in full; one that keeps one conversation has lost turn 1 to the side request.
+            r = turns(whole, "side")
+            first, side, second = whole.requests
+            self.assertEqual(side["messages"], [first["messages"][0], {"role": "user", "content": bench.SIDE_REQUEST}])
+            self.assertEqual(side["max_tokens"], 16)
+            self.assertEqual(second["messages"][: len(first["messages"])], first["messages"])
+            self.assertEqual(r["reuse_share"], 1.0)
+            self.assertEqual(r["turn2_read_tokens"], r["turn2_prompt_tokens"] - r["turn2_cached_tokens"])
+            lost = turns(one_slot, "side")
+            self.assertLess(lost["reuse_share"], 0.5)
+            self.assertGreater(lost["turn2_reread_tokens"], 50)
+            # edit: a sentence in the middle of the first user message; what follows it is read again.
+            r = turns(whole, "edit", ["--context-records", "40"])
+            first, second = whole.requests
+            user = second["messages"][1]["content"]
+            self.assertIn(bench.EDIT_NOTE, user)
+            self.assertNotEqual(user, first["messages"][1]["content"])
+            self.assertEqual(user.replace("\n" + bench.EDIT_NOTE, "", 1), first["messages"][1]["content"])
+            self.assertGreater(r["turn2_cached_tokens"], 0)
+            self.assertLess(r["reuse_share"], 1.0)
+            self.assertGreaterEqual(r["turn2_reread_tokens"], 50)
+            # sysline: a line before the system message; almost nothing is served.
+            r = turns(whole, "sysline")
+            first, second = whole.requests
+            self.assertEqual(second["messages"][0]["content"], bench.SYSTEM_LINE + "\n" + first["messages"][0]["content"])
+            self.assertLessEqual(r["turn2_cached_tokens"], 1)
+        finally:
+            for s in (whole, one_slot):
+                s.shutdown()
+                s.server_close()
+
     def test_draft_counters_are_recorded(self):
         server = serve(reply_tokens=10, drafts=True)
         try:

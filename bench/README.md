@@ -26,7 +26,7 @@ Useful options (run `--help` for all of them):
 | `--url` | `http://127.0.0.1:8080` | Server base URL. A URL that ends in `/v1` also works. |
 | `--model` | first entry of `/v1/models` | Model name to send. |
 | `--runs` | 3 | Measured runs per workload. |
-| `--workloads` | `prose,code,copy,long,mixed,agent`; `turns` runs only when you name it | Comma-separated subset. |
+| `--workloads` | `prose,code,copy,long,mixed,agent`; `turns` and `turns_side`, `turns_edit`, `turns_sysline` run only when you name them | Comma-separated subset. |
 | `--seed` | 1 | Sampling seed sent with every request. |
 | `--temperature` | 0 | Sampling temperature. `server` sends no temperature, so the server's own default applies (the result then has `"temperature": null`). |
 | `--top-p` | none | `top_p` to send. Without it, the server's own default applies. |
@@ -55,6 +55,7 @@ All prompts are written for this tool and are in `bench.py`.
 | `mixed` | A 19-line file with one bug: find it, explain it, write the fixed file with a `write_file` tool | 3072 tokens | One agent-like turn: thinking, a short explanation and a tool call that repeats most of the file. The tool asks the model to think (`enable_thinking: true`) unless `--thinking` says otherwise. |
 | `agent` | A ledger of 300 entries, a 29-line script with one bug and five tools (`list_dir`, `read_file`, `search`, `edit_file`, `run_command`): find the cause, fix it, run the script | 3072 tokens a turn, 3 turns | The work of a coding agent at a long context: the model thinks, then calls a tool with short arguments or answers in a few sentences. Nothing asks it to repeat a file. The tool asks the model to think unless `--thinking` says otherwise. See below. |
 | `turns` | Turn 1: the `mixed` request. Turn 2: the same messages, turn 1's reply sent back, and the tool's answer | 3072 tokens, then 1 | How much of turn 1 the server's prefix cache serves in turn 2 (see below). No speed is computed. |
+| `turns_side`, `turns_edit`, `turns_sysline` | As `turns`, with a change between the turns (see "Turn scenarios"); turn 1 also takes `--context-records` | 3072 tokens, then 1 | How much of turn 1 the cache still serves after that change. |
 
 The ledger of the `long` workload comes from a seeded random generator, so the same `--seed` and
 `--long-records` give the same text.
@@ -187,6 +188,20 @@ Each run sends turn 1 in full, then turn 2 with a reply limit of 1 token. The ru
 The reply is sent back as the stream gave it: `content`, `reasoning_content` and `tool_calls`. With
 `--drop-reasoning` the thought is left out. A server does not run the last token of a reply (openmx does
 not), so that token is not in its cache: a perfect result shows a share just under 1.
+
+### Turn scenarios
+
+The `turns_*` workloads change one thing between turn 1 and turn 2, as clients do:
+
+| Workload | Between the turns | What it shows |
+|---|---|---|
+| `turns_side` | A side request: the same system message and tools, and a short request for a title (16 tokens). | Whether a side request under the same system prompt (a subagent, a title, a review) costs the conversation its cache. |
+| `turns_edit` | Turn 2 puts a sentence in the middle of the first user message, at the line break nearest its middle. | How much more than the edit itself the server reads again. With `--context-records`, the middle lies in the ledger, far from the end of the prompt. |
+| `turns_sysline` | Turn 2 puts a line (a time) before the system message. | A client that changes the start of its system prompt in every turn: the cache serves almost nothing. |
+
+Each run also reports `turn2_read_tokens`: turn 2's prompt tokens that the server read rather than took from
+its cache (`turn2_prompt_tokens - turn2_cached_tokens`). For openmx, `OPENMX_MARK_INTERVAL` (bench build) sets
+how far apart the saved states are that an edit falls back to (docs/TUNING.md).
 
 ## The agent workload
 

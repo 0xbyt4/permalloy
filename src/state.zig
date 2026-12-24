@@ -1113,11 +1113,23 @@ pub const Cache = struct {
     /// The slots in use, the first `count` (`--slots`).
     count: usize = max_slots,
     clock: u64 = 0,
-    /// Tokens between periodic marks: 8,192, more where the context would take over 16 of them.
+    /// Tokens between periodic marks: 8,192, more where the context would take over 16 of them. A request that
+    /// changes the conversation before its end (an edited or trimmed message) reads again from the last mark before
+    /// the change: up to `interval` - 1 tokens more than the change itself needs.
     interval: usize,
 
     pub fn init(md: *model.Model) Cache {
-        return .{ .md = md, .interval = @max(8192, md.ctx / 16) };
+        return .{ .md = md, .interval = markInterval(md.ctx) };
+    }
+
+    /// OPENMX_MARK_INTERVAL (bench): the tokens between periodic marks, 512 at least. A mark holds the recurrent
+    /// state (`Hparams.gdnState` + `histBytes`: about 66 MB for Qwen4-35B-A3B), and a prompt forward ends at each,
+    /// so a short interval costs memory and splits the prompt's chunks.
+    fn markInterval(ctx: usize) usize {
+        const default = @max(8192, ctx / 16);
+        const v = model.knob("OPENMX_MARK_INTERVAL") orelse return default;
+        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return default;
+        return if (n == 0) default else @max(512, n);
     }
 
     /// Runs the first `count` slots once, the first over a full forward: a slot's buffers, its marks' and the
@@ -2487,6 +2499,31 @@ test "a slot grows and shrinks with its conversation and keeps its bytes, also w
     try st.setRoom(&md, 0);
     try std.testing.expectEqual(@as(?usize, 16), st.room);
     try std.testing.expectEqual(@as(usize, 16 * 4), st.kv_k.bytes().len);
+}
+
+test "OPENMX_MARK_INTERVAL sets the tokens between periodic marks, 512 at least; unset, 0 or unreadable keeps the default" {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = c.unsetenv("OPENMX_MARK_INTERVAL");
+    _ = c.unsetenv("OPENMX_MARK_INTERVAL");
+    try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(32768));
+    try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
+    try std.testing.expectEqual(@as(usize, 16384), Cache.markInterval(262144));
+    _ = c.setenv("OPENMX_MARK_INTERVAL", "2048", 1);
+    if (!model.bench) {
+        // The product build does not read the variable.
+        try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
+        return;
+    }
+    try std.testing.expectEqual(@as(usize, 2048), Cache.markInterval(131072));
+    _ = c.setenv("OPENMX_MARK_INTERVAL", "100", 1);
+    try std.testing.expectEqual(@as(usize, 512), Cache.markInterval(131072));
+    _ = c.setenv("OPENMX_MARK_INTERVAL", "0", 1);
+    try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
+    _ = c.setenv("OPENMX_MARK_INTERVAL", "x", 1);
+    try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
 }
 
 test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {
