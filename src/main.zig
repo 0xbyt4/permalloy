@@ -291,6 +291,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
         .marks = .{ try tok.special("<think>"), try tok.special("</think>"), try tok.special("<tool_call>"), try tok.special("</tool_call>") },
     };
+    if (model.knob("OPENMX_REPLIES") != null) server.replies = .{ .gpa = std.heap.c_allocator };
     model.Model.loadPhase("tokenizer", &phase);
     server.cache.count = opts.slots;
     try server.cache.warm(opts.slots);

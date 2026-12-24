@@ -421,8 +421,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 In a past assistant message, `arguments` can be a JSON string (the OpenAI form), an object, or a list of
-objects. Send back the `reasoning_content` of past turns if you have it. The prompt then matches the tokens
-that the slot holds, and the server does not run them again.
+objects. A key that comes twice in an object counts as its last. Send back the `reasoning_content` of past turns if you
+have it. The prompt then matches the tokens that the slot holds, and the server does not run them again. Where the model
+wrote a call's JSON value in another form than `[1, 2]`, or `True` for a boolean, the prompt parts from the slot there and
+the rest of that reply is read again.
 
 ### Log probabilities
 
@@ -522,6 +524,14 @@ For each request the server picks a slot:
 
 The server runs only the part of the prompt after the shared prefix. `usage.prompt_tokens_details.cached_tokens`
 shows the shared part. An `id_slot` outside the range is ignored.
+
+These change the prompt near its beginning, so the server reads nearly all of it again:
+
+- another reasoning level than the turn before: the prompt starts with it;
+- another `tools` list or order, or `tool_choice: "none"`, which leaves the tools out;
+- a first system message that changes each turn, for example one with the time in it. Put such text in the last message.
+
+A reply sent back without its `reasoning_content` is read again from its start, once.
 
 Use `id_slot` for a side request that shares most of its prompt with a running conversation. Without it,
 the side request can take the conversation's slot and cut it back.
