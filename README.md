@@ -55,7 +55,7 @@ rounds, and speculative sampling of drafts above temperature 0. It also adds fix
    ```
 
    The server listens on 127.0.0.1 only. Wait until the model is loaded. On our test machine, this took
-   25 to 26 seconds. Until then, the API answers 503.
+   14 to 25 seconds. Until then, the API answers 503.
 
 4. Send one request:
 
@@ -118,7 +118,7 @@ this:
 3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
    weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
    these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
-   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.7 GB of
+   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.3 GB of
    memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
@@ -189,9 +189,11 @@ tokens over all decode time.
 | What | Result |
 |---|---|
 | Replies | 159.6 tok/s (two runs: 158.9 and 160.3) |
+| of these: prose, not English, English, code | 143, 148, 153 and 205 tok/s |
 | Replies with `--weights` | 167.1 tok/s (two runs: 164.6 and 169.5) |
 | Replies with `--weights` and `--bend 4` | 177.3 tok/s (one run) |
-| Prompt read, 13,707 tokens | 2,377 to 2,391 tok/s (two runs) |
+| Prompt read, 13,707 tokens | 2,377 to 2,391 tok/s (two runs, earlier build of the same day) |
+| Model load, with `--no-warm` | 14.2 to 24.7 s (12 starts) |
 
 ### 2026-12-20, `--accept 0.5`
 
@@ -203,12 +205,11 @@ An older build with the lenient rule, which was the default at that time.
 | Answers | 111 to 114 tok/s |
 | API chat requests with tool calls | 122 to 150 tok/s |
 | An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
-| Model load | 25 to 26 s |
 | Memory footprint | 24.4 GB (context size and slot count not recorded) |
 | An internal set of 30 hard single-answer tasks | 29 of 30, on two seeds |
 
 We did not measure any other Mac or memory size, the Q8_0 n-gram table, any other model or quant, or the speed of
-the `exact` profile. The product build itself was not measured apart from the bench build.
+the `exact` profile.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
 speed for six public workloads: prose, code, a tool call that copies a file, a long context, a turn that
