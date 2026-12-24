@@ -1692,6 +1692,19 @@ test "a reply's penalties take no more memory row after row, and each row counts
     }
 }
 
+test "the DRY rule leaves a picture that followed the same token alone" {
+    const pic: u32 = 1 << 31 | 12345;
+    var logits: [16]f32 = @splat(0);
+    var on: Adjusting = .{};
+    // The text ends on 7, as it stood before the picture and before 9.
+    const ids = [_]u32{ 7, pic, pic, 7, 9, 7 };
+    const dry = sample.Dry{ .multiplier = 1, .allowed = 1 };
+    defer on.changes.deinit(std.testing.allocator);
+    const changes = try on.run(std.testing.allocator, &logits, &ids, .{}, &.{}, dry);
+    try std.testing.expectEqual(@as(usize, 1), changes.len);
+    try std.testing.expectEqual(@as(u32, 9), changes[0].id);
+}
+
 test "a request's counts come out whole and in range, however large or negative the JSON number" {
     const most = std.math.maxInt(usize);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

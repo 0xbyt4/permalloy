@@ -424,6 +424,8 @@ pub const Dry = struct {
             while (run < most and j >= run and text[j - run] == text[n - 1 - run]) run += 1;
             if (run < d.allowed) continue;
             const id = text[j + 1];
+            // A picture's row is no token, and its id no place in a row of logits.
+            if (isImage(id)) continue;
             const by = d.multiplier * std.math.pow(f32, d.base, @floatFromInt(run - d.allowed));
             const seen = for (out[0..count]) |*h| {
                 if (h.id == id) break h;
