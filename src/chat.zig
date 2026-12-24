@@ -250,19 +250,19 @@ pub const Parser = struct {
         if (p.fresh) text = pyStrip(text, .left);
         var n = utf8Ready(text);
         var keep = over;
-        if (p.mode == .content) for (p.stops) |stop| {
-            if (stop.len == 0) continue;
-            if (std.mem.indexOf(u8, text, stop)) |at| {
+        if (p.mode == .content) {
+            for (p.stops) |stop| if (stop.len > 0) if (std.mem.indexOf(u8, text, stop)) |at| {
                 n = @min(n, at);
                 p.stopped = true;
                 keep = true;
-            } else if (!over) {
-                // A tail that begins a stop sequence waits for the rest of it.
+            };
+            // A tail that begins a stop sequence waits for the rest of it.
+            if (!keep) for (p.stops) |stop| if (stop.len > 0) {
                 var k = @min(stop.len - 1, text.len);
                 while (k > 0 and !std.mem.endsWith(u8, text, stop[0..k])) k -= 1;
                 n = @min(n, text.len - k);
-            }
-        };
+            };
+        }
         n = pyStrip(text[0..n], .right).len;
         try (if (p.mode == .reasoning) &p.reasoning else &p.content).appendSlice(p.gpa, text[0..n]);
         if (n > 0) p.fresh = false;
@@ -719,4 +719,36 @@ test "render: refuses an unknown role, an unknown part type and arguments that a
     try std.testing.expectError(error.BadToolArguments, renderForTest(a,
         \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{"}}]}]
     , "[]", .high, null));
+}
+
+/// A reply in `text`, fed to a parser a token at a time: the control tokens where `text` has them, a byte each for the
+/// rest. `tools` is JSON.
+fn parseForTest(a: std.mem.Allocator, text: []const u8, tools: []const u8, stops: []const []const u8, thinking: bool) !Parser {
+    const tok = try a.create(Tokenizer);
+    tok.* = try Tokenizer.forTests(a, &.{}, &test_controls);
+    var ids: std.ArrayList(u32) = .empty;
+    try tok.encode(a, text, true, &ids);
+    const t = try std.json.parseFromSliceLeaky(Value, a, tools, .{});
+    var p = try Parser.init(a, tok, t.array.items, stops, thinking);
+    for (ids.items) |id| {
+        try p.feed(id);
+        if (p.stopped) break;
+    }
+    try p.finish();
+    return p;
+}
+
+test "parse: the earliest stop sequence cuts the answer, and one that only began before it takes nothing with it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const []const u8{ &.{ "\n", ".\nUser:" }, &.{ ".\nUser:", "\n" } }) |stops| {
+        const p = try parseForTest(a, "Done.\nMore", "[]", stops, false);
+        try std.testing.expect(p.stopped);
+        try std.testing.expectEqualStrings("Done.", p.content.items);
+    }
+    // One that begins and does not come is part of the answer, also at its very end.
+    const p = try parseForTest(a, "a STO b ST", "[]", &.{"STOP"}, false);
+    try std.testing.expect(!p.stopped);
+    try std.testing.expectEqualStrings("a STO b ST", p.content.items);
 }
