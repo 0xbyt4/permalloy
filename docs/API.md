@@ -506,7 +506,7 @@ the side request can take the conversation's slot and cut it back.
 
 ### Context length
 
-The context is `--ctx N` tokens (131072 at most). Without `--ctx`, the server uses as many tokens as memory
+The context is `--ctx N` tokens. Without `--ctx`, the server uses as many tokens as memory
 holds, 131072 at most. The startup line prints the value.
 
 A prompt of the context length or longer gives `400` with code `context_length_exceeded`:
