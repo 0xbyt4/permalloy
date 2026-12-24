@@ -2371,7 +2371,7 @@ pub const Model = struct {
             defer if (trial) |t| t.join();
             if (trial == null) md.tryUnits(tuning);
             // Whether the GPU holds the file's expert banks hangs on the trial.
-            if (md.banksOne()) if (trial) |t| {
+            if (tuning.bank_one) if (trial) |t| {
                 t.join();
                 trial = null;
             };
@@ -2561,21 +2561,44 @@ pub const Model = struct {
         return out[0..n];
     }
 
-    /// Runs each form the matrix units are to take here once against the plain kernels, and leaves the units to the end
-    /// of the process if one gives other numbers or does not run (src/units.zig). OPENMX_NO_UNITS (bench): leaves them.
+    /// Runs each form the matrix units are to take here once against the plain kernels (src/units.zig). A form that gives
+    /// other numbers or does not run turns the units off to the end of the process, but for the packed expert banks: where
+    /// all else passes without them, only they are left, and the GPU holds the file's banks (`bank_one`). OPENMX_NO_UNITS
+    /// (bench): leaves the units.
     fn tryUnits(md: *Model, tuning: Tuning) void {
         if (!md.dev.matrixUnits()) return;
         const from = os.nowNs();
-        const fault = if (knob("OPENMX_NO_UNITS") != null) "OPENMX_NO_UNITS" else md.unitsDiffer(tuning) catch |e| @errorName(e);
+        const Forms = struct {
+            md: *Model,
+            tuning: Tuning,
+            pub fn differ(f: @This(), banks: bool) !?[]const u8 {
+                return f.md.unitsDiffer(f.tuning, banks);
+            }
+        };
+        const fault: UnitsFault = if (knob("OPENMX_NO_UNITS") != null) .{ .units = "OPENMX_NO_UNITS" } else unitsFault(Forms{ .md = md, .tuning = tuning }, md.banksOne());
         if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
-        if (fault) |what| {
+        if (fault.units) |what| {
             std.debug.print("matrix units: a trial against the plain kernels failed ({s}): not used, a prompt is read slower\n", .{what});
             md.dev.leaveUnits();
+        } else if (fault.banks) |what| {
+            std.debug.print("matrix units: a trial of the packed expert banks failed ({s}): the file's banks are used in their place, a reply is slower\n", .{what});
+            md.bank_one = false;
         }
     }
 
-    /// `units.differs` for the packed forms of the weights as they will run.
-    fn unitsDiffer(md: *Model, tuning: Tuning) !?[]const u8 {
+    /// What of the matrix units' forms failed its trial: the packed expert banks alone, or something else.
+    const UnitsFault = struct { banks: ?[]const u8 = null, units: ?[]const u8 = null };
+
+    /// Tries `forms.differ`, with the banks' forms where they are to run (`banks`), and after a failure without them.
+    fn unitsFault(forms: anytype, banks: bool) UnitsFault {
+        const first = (forms.differ(banks) catch |e| @as(?[]const u8, @errorName(e))) orelse return .{};
+        if (!banks) return .{ .units = first };
+        const rest = forms.differ(false) catch |e| @as(?[]const u8, @errorName(e));
+        return if (rest) |what| .{ .units = what } else .{ .banks = first };
+    }
+
+    /// `units.differs` for the packed forms of the weights as they will run, those of the expert banks `with_banks`.
+    fn unitsDiffer(md: *Model, tuning: Tuning, with_banks: bool) !?[]const u8 {
         const gpa = md.gpa;
         const ker = &md.ker;
         const hp = md.hp;
@@ -2613,7 +2636,7 @@ pub const Model = struct {
         };
         var banks: std.ArrayList(units.Bank) = .empty;
         defer banks.deinit(gpa);
-        if (md.banksOne()) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+        if (with_banks) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!md.banksOnly(name, t) or std.mem.endsWith(u8, name, "ffn_up_exps.weight")) continue;
             var other: [64]u8 = undefined;
             const cut = std.mem.lastIndexOf(u8, name, "ffn_").?;
@@ -6427,4 +6450,34 @@ test "a file this engine cannot run is refused before any GPU work, and one it c
     // A pack without an MTP head is one this engine runs.
     try expectCheck({}, &.{.{ "qwen4exp.nextn_predict_layers", null }}, &.{});
     try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.embedding_length_per_layer_input", .{ .int = 256 } }}, &.{});
+}
+
+test "a fault in the packed banks' trial leaves the banks, any other fault the matrix units" {
+    const Fake = struct {
+        banks: anyerror!?[]const u8 = null,
+        rest: anyerror!?[]const u8 = null,
+        runs: *usize,
+        pub fn differ(f: @This(), banks: bool) !?[]const u8 {
+            f.runs.* += 1;
+            if (try f.rest) |what| return what;
+            return if (banks) f.banks else null;
+        }
+    };
+    var runs: usize = 0;
+    const none = Model.unitsFault(Fake{ .runs = &runs }, true);
+    try std.testing.expect(none.banks == null and none.units == null and runs == 1);
+    const bank = Model.unitsFault(Fake{ .banks = "a packed down bank", .runs = &runs }, true);
+    try std.testing.expectEqualStrings("a packed down bank", bank.banks.?);
+    try std.testing.expect(bank.units == null);
+    // A bank's kernel that does not compile or run is a fault of the banks too.
+    const broken = Model.unitsFault(Fake{ .banks = error.KernelCompileFailed, .runs = &runs }, true);
+    try std.testing.expectEqualStrings("KernelCompileFailed", broken.banks.?);
+    try std.testing.expect(broken.units == null);
+    for ([_]bool{ true, false }) |banks| {
+        const units_off = Model.unitsFault(Fake{ .banks = "a packed down bank", .rest = "q8_0", .runs = &runs }, banks);
+        try std.testing.expectEqualStrings("q8_0", units_off.units.?);
+    }
+    // Banks that do not run packed are not tried.
+    const unpacked = Model.unitsFault(Fake{ .banks = "a packed down bank", .runs = &runs }, false);
+    try std.testing.expect(unpacked.banks == null and unpacked.units == null);
 }
