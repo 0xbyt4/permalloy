@@ -464,8 +464,8 @@ and send it with `-d @request.json`.
 The server keeps the encoded rows of the last 32 pictures. A picture that comes again (the same bytes)
 is not encoded again. The kept rows take up to about 19 MB a picture (2,304 rows of 2,048 floats), so up to
 about 600 MB for 32 large pictures. A picture counts as many prompt tokens as it has rows. The fewest rows a picture can
-have depends on the vision tower. The server refuses a prompt that cannot fit the context even with that
-fewest number.
+have depends on the vision tower. The server counts the rows from the sizes that the files declare, and refuses a
+prompt that does not fit the context before it encodes any picture.
 
 Image errors (all `400`):
 

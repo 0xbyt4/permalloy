@@ -190,6 +190,11 @@ pub const Tower = struct {
         return minRows(t.patch);
     }
 
+    /// The rows `embed` makes of the picture in `bytes`, from the size its file declares: nothing is decoded.
+    pub fn rowsOf(t: *const Tower, bytes: []const u8) !usize {
+        return declaredRows(bytes, t.patch);
+    }
+
     /// The image in `bytes`, of any format ImageIO reads, as the trunk's rows, which are `a`'s.
     pub fn embed(t: *Tower, a: std.mem.Allocator, bytes: []const u8) !Rows {
         const clock = os.nowNs();
@@ -317,6 +322,14 @@ fn along(i: usize, n: usize, side: usize) struct { usize, f32 } {
     return .{ @intFromFloat(at), at - @floor(at) };
 }
 
+fn declaredRows(bytes: []const u8, patch: usize) !usize {
+    const source = try sourceOf(bytes);
+    defer CFRelease(source);
+    const size = try declaredSize(source);
+    const to = try fit(size[1], size[0], 2 * patch);
+    return to[0] * to[1] / (4 * patch * patch);
+}
+
 /// `image` at the size `fit` gives it.
 fn fitted(image: Pixels, unit: usize) !Pixels {
     const size = try fit(image.h, image.w, unit);
@@ -354,9 +367,7 @@ fn upright(image: Pixels) !Pixels {
 /// The image over white, as wide and tall as its file has it, not turned yet. A file that is damaged or cut short is
 /// refused: ImageIO draws what it can of one, and the model would take the gray, black or white rest for the picture.
 fn decode(bytes: []const u8) !Pixels {
-    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
-    defer CFRelease(data);
-    const source = CGImageSourceCreateWithData(data, null) orelse return error.UnreadableImage;
+    const source = try sourceOf(bytes);
     defer CFRelease(source);
     const image = try firstImage(source);
     defer CFRelease(image);
@@ -420,6 +431,13 @@ fn whole(bytes: []const u8) bool {
     return true;
 }
 
+/// An image source of the file `bytes`.
+fn sourceOf(bytes: []const u8) !?*anyopaque {
+    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
+    defer CFRelease(data);
+    return CGImageSourceCreateWithData(data, null) orelse error.UnreadableImage;
+}
+
 /// The formats a picture may come in, as ImageIO names them: the common photo and screenshot formats. ImageIO reads
 /// many more (TGA, PNM, Radiance HDR, camera RAW and others); their decoders are refused before any of them reads a
 /// request's bytes past its type.
@@ -439,11 +457,18 @@ fn checkFormat(source: ?*anyopaque) !void {
 /// The first image of `source` (a `CGImageSource`), the caller's to release. Its format is checked first, then the
 /// size its file declares in its header, before ImageIO makes an image of it or anything is allocated.
 fn firstImage(source: ?*anyopaque) !?*anyopaque {
+    _ = try declaredSize(source);
+    return CGImageSourceCreateImageAtIndex(source, 0, null) orelse error.UnreadableImage;
+}
+
+/// The width and height the file of `source` declares, within `checkSize`'s limits, once its format is checked.
+fn declaredSize(source: ?*anyopaque) ![2]usize {
     try checkFormat(source);
     const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
     defer CFRelease(props);
-    try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
-    return CGImageSourceCreateImageAtIndex(source, 0, null) orelse error.UnreadableImage;
+    const size = [2]usize{ try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight) };
+    try checkSize(size[0], size[1]);
+    return size;
 }
 
 /// The width and height of `image` (a `CGImage`), within `checkSize`'s limits.
@@ -692,7 +717,7 @@ test "a picture that is damaged or cut short is refused, not shown in part" {
     bad[png.len / 2] ^= 1;
     try std.testing.expectError(error.DamagedImage, decode(bad));
     // The files ImageIO writes of the same pixels, and those cut.
-    const source = try testSource(png);
+    const source = try sourceOf(png);
     defer CFRelease(source);
     const image = try firstImage(source);
     defer CFRelease(image);
@@ -739,13 +764,6 @@ fn testFile(a: std.mem.Allocator, image: ?*anyopaque, kind: [*:0]const u8) !?[]u
     return try a.dupe(u8, c.CFDataGetBytePtr(data)[0..@intCast(c.CFDataGetLength(data))]);
 }
 
-/// An image source of the file `bytes`.
-fn testSource(bytes: []const u8) !?*anyopaque {
-    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
-    defer CFRelease(data);
-    return CGImageSourceCreateWithData(data, null) orelse error.UnreadableImage;
-}
-
 test "a picture is decoded only within the declared-size limits, and a small one still is" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -772,18 +790,18 @@ test "a picture is decoded only within the declared-size limits, and a small one
     // Each check on its own, so that either one refuses these without the other: no image is made of a file whose
     // header declares too many pixels, and an image of too many is refused by its own size.
     for ([_][]const u8{ bomb, wide, many }) |png| {
-        const source = try testSource(png);
+        const source = try sourceOf(png);
         defer CFRelease(source);
         try std.testing.expectError(error.ImageTooLarge, firstImage(source));
     }
     for ([_][]const u8{ wide, many }) |png| {
-        const source = try testSource(png);
+        const source = try sourceOf(png);
         defer CFRelease(source);
         const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
         defer CFRelease(image);
         try std.testing.expectError(error.ImageTooLarge, imageSize(image));
     }
-    const fine = try testSource(try testPng(a, 8192, 8192, 1, try zlibZeros(a, 8192 * 1025)));
+    const fine = try sourceOf(try testPng(a, 8192, 8192, 1, try zlibZeros(a, 8192 * 1025)));
     defer CFRelease(fine);
     const fine_image = try firstImage(fine);
     defer CFRelease(fine_image);
@@ -826,6 +844,21 @@ test "a picture whose long side is past max_ratio times its short one is refused
     try std.testing.expectError(error.ImageTooThin, fit(1, max_ratio + 1, 32));
     try std.testing.expectError(error.ImageTooThin, fit(10 * max_ratio + 1, 10, 32));
     _ = try fit(1, max_ratio, 32);
+}
+
+test "a picture's rows are known from its header, as many as its pixels then make" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2]u32{ .{ 640, 480 }, .{ 90, 61 }, .{ 2000, 1500 }, .{ 3000, 40 } }) |size| {
+        const png = try testPng(a, size[0], size[1], 8, try zlibZeros(a, size[1] * (size[0] + 1)));
+        const image = try decode(png);
+        defer scratch.free(image.px);
+        const shown = try fitted(image, 32);
+        defer scratch.free(shown.px);
+        try std.testing.expectEqual(shown.w * shown.h / 1024, try declaredRows(png, 16));
+    }
+    try std.testing.expectError(error.ImageTooThin, declaredRows(try testPng(a, 1000, 1, 8, try zlibZeros(a, 1001)), 16));
 }
 
 test "every picture becomes at least minRows rows" {
