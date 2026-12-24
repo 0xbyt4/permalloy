@@ -283,7 +283,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .cache = .init(md),
         .model_name = f.getString("general.name") orelse pack,
         .temperature = @floatCast(f.getFloat("general.sampling.temp") orelse 1.0),
-        .top_k = @intCast(f.getInt("general.sampling.top_k") orelse 0),
+        // Some files say -1 for no top-k; 0 is that here.
+        .top_k = @intCast(@max(0, f.getInt("general.sampling.top_k") orelse 0)),
         .top_p = @floatCast(f.getFloat("general.sampling.top_p") orelse 1.0),
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
         .marks = .{ try tok.special("<think>"), try tok.special("</think>"), try tok.special("<tool_call>"), try tok.special("</tool_call>") },
