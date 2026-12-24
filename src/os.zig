@@ -199,7 +199,8 @@ const max_span_readers = 8;
 /// by up to `readers` threads. `seen` has a bit for each `seen_page` bytes of the table (`seenWords`): what was read
 /// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread. The
 /// system lets go of cached pages as it needs the memory: where many of the rows taken from the mapping had to come from
-/// the disk again, `seen` is cleared, or in a server that runs for days every page would count as cached for good.
+/// the disk again, `seen` is cleared, or in a server that runs for days every page would count as cached for good. The
+/// faults are the whole process's: too few rows from the mapping (`least_mapped`) say nothing about the table's pages.
 /// Threads that fault pages of one mapping in from the disk wait for each other in the kernel, but a pread costs its call
 /// (1 us, one at a time) for a cached row too. On an M5 Pro, 65536 random rows of a 40 GB table: from the disk 156-195
 /// ms by pread and 524-760 by faults, from the cache 70 ms by pread and 1-14 from the mapping.
@@ -251,8 +252,12 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
     job.run();
     for (threads[0..n]) |t| t.join();
     // A fault costs some 8 us, a pread of a cached row 1: past one in eight, the preads are the faster.
-    if (8 * (diskFaults() - faults) > job.mapped.load(.monotonic)) @memset(seen, 0);
+    const mapped = job.mapped.load(.monotonic);
+    if (mapped >= least_mapped and 8 * (diskFaults() - faults) > mapped) @memset(seen, 0);
 }
+
+/// Rows from the mapping in one `readRows` from which on its faults are judged: fewer cost under 10 ms if all fault.
+const least_mapped = 1024;
 
 /// The page faults of this process so far that went to the disk.
 fn diskFaults() usize {
@@ -333,7 +338,7 @@ test "pages the system let go of are read with pread again" {
     const c = struct {
         extern "c" fn mincore(addr: *const anyopaque, len: usize, vec: [*]u8) c_int;
     };
-    const pages = 256;
+    const pages = 2 * least_mapped;
     const size = pages * seen_page;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -357,6 +362,9 @@ test "pages the system let go of are read with pread again" {
     for (&picks, 0..) |*p, i| p.* = i * 101 % pages * (seen_page / row);
     var got: [pages * row]u8 = undefined;
     var seen: [seenWords(size)]u32 = @splat(std.math.maxInt(u32));
+    // A few rows from the disk do not make the marks of all pages worthless.
+    readRows(file.handle, 0, map, &got, picks[0..64], row, 4, &seen);
+    for (seen) |w| try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), w);
     readRows(file.handle, 0, map, &got, &picks, row, 4, &seen);
     for (seen) |w| try std.testing.expectEqual(@as(u32, 0), w);
     // Read once more: all of them count as cached, and are.
