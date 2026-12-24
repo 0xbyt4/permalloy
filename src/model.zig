@@ -692,6 +692,8 @@ pub const default_ctx = 131072;
 /// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
 const fit_chunk_rows = 1024;
 const min_ctx = 4096;
+/// The longest context that can be asked for: its histories' sizes stay far inside 64 bits, its positions inside 32.
+const most_ctx = 1 << 24;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
@@ -2358,6 +2360,10 @@ pub const Model = struct {
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight").?;
         const embd = file.tensors.get("token_embd.weight").?;
+        if (ctx) |n| if (n == 0 or n > most_ctx) {
+            std.debug.print("a context of {d} tokens: --ctx takes 1 to {d}\n", .{ n, most_ctx });
+            return error.BadContext;
+        };
         const tuning = Tuning.resolve();
         loadPhase("open the file and the GPU", &phase);
 
