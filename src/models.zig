@@ -190,7 +190,7 @@ const Scan = struct {
     fn offer(s: *Scan, path: [:0]const u8) !void {
         var buf: [128]u8 = undefined;
         if (!std.mem.eql(u8, gguf.architecture(path, &buf) orelse return, "qwen4exp")) return;
-        var file = gguf.File.open(s.gpa, path) catch return;
+        var file = gguf.File.probe(s.gpa, path) catch return;
         defer file.deinit();
         if (file.firstUnsupportedTensor() != null) return;
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return;
