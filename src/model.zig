@@ -5871,51 +5871,95 @@ pub const Model = struct {
     }
 
     /// Row `m` of the last forward's logits, in memory the CPU and GPU share: a logit lowered here before `top`
-    /// reads the row is the one it sees (the row's chunk maxima stay as the GPU wrote them, at least as high).
+    /// reads the row is the one it sees (the row's chunk maxima stay as the GPU wrote them, at least as high). One that
+    /// was raised needs `raised` too.
     pub fn logitsRow(md: *const Model, m: usize) []f32 {
         return md.scratch.logits.as(f32)[m * md.hp.vocab ..][0..md.hp.vocab];
+    }
+
+    /// Tells `top` that row `m`'s logit of `id` was raised.
+    pub fn raised(md: *const Model, m: usize, id: u32) void {
+        raise(md.logitsRow(m), md.statsRow(m), id);
+    }
+
+    fn statsRow(md: *const Model, m: usize) [][2]f32 {
+        const chunks = (md.hp.vocab + chunk - 1) / chunk;
+        return md.scratch.stats.as([2]f32)[m * chunks ..][0..chunks];
     }
 
     /// The `out.len` largest logits of row `m` of the last forward, best first (the lower id on a tie), and the
     /// row's log-sum-exp: a candidate's log-probability is its logit minus that.
     pub fn top(md: *const Model, m: usize, out: []Cand) f32 {
-        const vocab = md.hp.vocab;
-        const chunks = (vocab + chunk - 1) / chunk;
-        const stats = md.scratch.stats.as([2]f32)[m * chunks ..][0..chunks];
-        const logits = md.scratch.logits.as(f32)[m * vocab ..][0..vocab];
-        var best = -std.math.inf(f32);
-        for (stats) |s| best = @max(best, s[0]);
-        var total: f64 = 0;
-        for (stats) |s| total += @exp(@as(f64, s[0] - best)) * s[1];
-        var n: usize = 0;
-        for (stats, 0..) |s, c| {
-            // A chunk whose maximum would not make the list holds nothing that would.
-            if (n == out.len and s[0] <= out[n - 1].logit) continue;
-            const end = @min((c + 1) * chunk, vocab);
-            var first = c * chunk;
-            while (first < end) {
-                // A full block with nothing above the list's floor holds nothing for it (a NaN is not below it).
-                if (n == out.len and first + scan_lanes <= end) {
-                    const v: @Vector(scan_lanes, f32) = logits[first..][0..scan_lanes].*;
-                    if (@reduce(.And, v <= @as(@Vector(scan_lanes, f32), @splat(out[n - 1].logit)))) {
-                        first += scan_lanes;
-                        continue;
-                    }
-                }
-                const upto = @min(first + scan_lanes, end);
-                for (logits[first..upto], first..) |v, id| {
-                    if (n == out.len and v <= out[n - 1].logit) continue;
-                    if (n < out.len) n += 1;
-                    var at = n - 1;
-                    while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
-                    out[at] = .{ .id = @intCast(id), .logit = v };
-                }
-                first = upto;
-            }
-        }
-        return best + @as(f32, @floatCast(@log(total)));
+        return bestOf(md.logitsRow(m), md.statsRow(m), out);
     }
 };
+
+/// Lifts the maximum of the chunk of `id` to its logit, so that `bestOf` does not pass the chunk over. The chunk's mass
+/// stays what the GPU added up: `api.rescaled` takes the changes into account.
+fn raise(logits: []const f32, stats: [][2]f32, id: u32) void {
+    const s = &stats[id / chunk];
+    const v = logits[id];
+    if (v <= s[0]) return;
+    s[1] *= @exp(s[0] - v);
+    s[0] = v;
+}
+
+/// `Model.top` over a row and its chunks' maxima and sums (kernels/logit_stats.metal).
+fn bestOf(logits: []const f32, stats: []const [2]f32, out: []Cand) f32 {
+    var most = -std.math.inf(f32);
+    for (stats) |s| most = @max(most, s[0]);
+    var total: f64 = 0;
+    for (stats) |s| total += @exp(@as(f64, s[0] - most)) * s[1];
+    var n: usize = 0;
+    for (stats, 0..) |s, c| {
+        // A chunk whose maximum would not make the list holds nothing that would.
+        if (n == out.len and s[0] <= out[n - 1].logit) continue;
+        const end = @min((c + 1) * chunk, logits.len);
+        var first = c * chunk;
+        while (first < end) {
+            // A full block with nothing above the list's floor holds nothing for it (a NaN is not below it).
+            if (n == out.len and first + scan_lanes <= end) {
+                const v: @Vector(scan_lanes, f32) = logits[first..][0..scan_lanes].*;
+                if (@reduce(.And, v <= @as(@Vector(scan_lanes, f32), @splat(out[n - 1].logit)))) {
+                    first += scan_lanes;
+                    continue;
+                }
+            }
+            const upto = @min(first + scan_lanes, end);
+            for (logits[first..upto], first..) |v, id| {
+                if (n == out.len and v <= out[n - 1].logit) continue;
+                if (n < out.len) n += 1;
+                var at = n - 1;
+                while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
+                out[at] = .{ .id = @intCast(id), .logit = v };
+            }
+            first = upto;
+        }
+    }
+    return most + @as(f32, @floatCast(@log(total)));
+}
+
+test "a raised logit is found though its chunk held nothing for the list, and the row's mass stays" {
+    var logits: [4 * chunk]f32 = undefined;
+    for (&logits, 0..) |*v, i| v.* = if (i < chunk) @as(f32, @floatFromInt(i % 97)) / 97 else -20;
+    var stats: [4][2]f32 = undefined;
+    for (&stats, 0..) |*s, c| {
+        const row = logits[c * chunk ..][0..chunk];
+        s.* = .{ std.mem.max(f32, row), 0 };
+        for (row) |v| s[1] += @exp(v - s[0]);
+    }
+    var out: [8]Cand = undefined;
+    const lse = bestOf(&logits, &stats, &out);
+    const id = 3 * chunk + 7;
+    logits[id] += 30;
+    raise(&logits, &stats, id);
+    try std.testing.expectApproxEqAbs(lse, bestOf(&logits, &stats, &out), 1e-4);
+    try std.testing.expectEqual(@as(u32, id), out[0].id);
+    try std.testing.expectEqual(@as(f32, 10), out[0].logit);
+    // A NaN anywhere shows in the mass.
+    stats[2][1] = std.math.nan(f32);
+    try std.testing.expect(std.math.isNan(bestOf(&logits, &stats, &out)));
+}
 
 test "the n-gram table is swept into the file cache only where it fits beside the model" {
     const gb = 1 << 30;

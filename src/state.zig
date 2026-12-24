@@ -1622,7 +1622,7 @@ const RH = struct {
         var fm = Fake{ .slots = cfg.slots, .copy_drafts = cfg.copy, .speculative = cfg.spec, .policy = cfg.policy, .draft_rows = cfg.draft_rows, .short = cfg.short, .same_head = cfg.same_head, .forced = cfg.forced, .rows_adapt = cfg.rows_adapt, .chain = cfg.chain, .least = cfg.least };
         var slot: Slot = .{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
         var s = sample.Sampler{ .temperature = cfg.temperature, .top_k = cfg.top_k, .top_p = cfg.top_p, .min_p = cfg.min_p, .rng = .init(seed) };
-        // With the head equal to the target, q takes the request's penalty as p does (api.Run.adjust's over the
+        // With the head equal to the target, q takes the request's penalty as p does (api.Adjusting's over the
         // slot's tokens, the target's presence over `window`): then q = p on every row.
         if (cfg.same_head) s.penalty = .{ .last_n = last_n, .presence = presence };
         const want = expected(&s);
