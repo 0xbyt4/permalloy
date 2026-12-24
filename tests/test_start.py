@@ -3,11 +3,14 @@
 ./build.sh && python3 -I -B tests/test_start.py
 """
 
+import http.client
+import json
 import os
 import pathlib
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 BINARY = pathlib.Path(__file__).resolve().parent.parent / "out" / "openmx"
@@ -91,6 +94,37 @@ class Start(unittest.TestCase):
         r = run(GONE, "--port", free_port(), OPENMX_ROWS="4", OPENMX_NO_WARM="1")
         self.assertIn("OPENMX_ROWS is set, but only the bench build reads it", r.stderr)
         self.assertNotIn("OPENMX_NO_WARM", r.stderr)
+
+    def test_while_it_loads_a_request_gets_a_503_and_a_refused_one_its_reason(self):
+        # A pipe that nobody writes to for a model: the load waits at its first open, and the API answers.
+        with tempfile.TemporaryDirectory() as folder:
+            model = os.path.join(folder, "model.gguf")
+            os.mkfifo(model)
+            port = int(free_port())
+            server = subprocess.Popen([BINARY, model, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.assertEqual(self.ask(port, "GET", {}, wait=True), (503, "Loading model"))
+                self.assertEqual(self.ask(port, "POST", {"Content-Type": "text/plain"})[0], 415)
+                self.assertEqual(self.ask(port, "GET", {"Host": "example.com"})[0], 403)
+            finally:
+                server.kill()
+                server.wait()
+
+    def ask(self, port, method, headers, wait=False):
+        """The status and the error's message; `wait`: for the server to listen."""
+        end = time.monotonic() + 30
+        while True:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request(method, "/health", headers=headers)
+                r = conn.getresponse()
+                return r.status, json.loads(r.read())["error"]["message"]
+            except ConnectionRefusedError:
+                if not wait or time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

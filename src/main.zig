@@ -335,7 +335,7 @@ const Gate = struct {
         // The request is read first: a socket closed with bytes unread is reset, and the client loses the answer.
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
-        _ = conn.read(arena.allocator()) catch return;
+        _ = conn.read(arena.allocator()) catch |e| return api.unread(conn, arena.allocator(), e);
         conn.respond(503, "application/json", "{\"error\":{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\"}}");
     }
 };

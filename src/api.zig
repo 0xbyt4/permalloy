@@ -187,6 +187,22 @@ fn place(gpa: std.mem.Allocator, kept: *std.ArrayList(model.Image), pictures: []
     }
 }
 
+/// Answers a request that `http.Conn.read` did not take, for its error `e`.
+pub fn unread(conn: *http.Conn, a: std.mem.Allocator, e: anyerror) void {
+    switch (e) {
+        error.ConnectionClosed => {},
+        error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
+        error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
+        error.HeaderTooLarge => fail(conn, a, 431, null, "request head too large"),
+        error.Busy => conn.respond(503, "application/json", http.busy),
+        error.Timeout => fail(conn, a, 408, null, "the request did not arrive in time"),
+        error.ForbiddenHost => fail(conn, a, 403, null, "the Host header must be 127.0.0.1, localhost or [::1] with this server's port"),
+        error.ForbiddenOrigin => fail(conn, a, 403, null, "requests from web pages are only taken from a loopback origin"),
+        error.UnsupportedMediaType => fail(conn, a, 415, null, "a POST body must be sent as Content-Type: application/json"),
+        else => fail(conn, a, 400, null, "malformed request"),
+    }
+}
+
 pub const Server = struct {
     tok: *const Tokenizer,
     md: *model.Model,
@@ -217,18 +233,7 @@ pub const Server = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const req = conn.read(a) catch |e| return switch (e) {
-            error.ConnectionClosed => {},
-            error.LengthRequired => fail(conn, a, 411, null, "a Content-Length is required"),
-            error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
-            error.HeaderTooLarge => fail(conn, a, 431, null, "request head too large"),
-            error.Busy => conn.respond(503, "application/json", http.busy),
-            error.Timeout => fail(conn, a, 408, null, "the request did not arrive in time"),
-            error.ForbiddenHost => fail(conn, a, 403, null, "the Host header must be 127.0.0.1, localhost or [::1] with this server's port"),
-            error.ForbiddenOrigin => fail(conn, a, 403, null, "requests from web pages are only taken from a loopback origin"),
-            error.UnsupportedMediaType => fail(conn, a, 415, null, "a POST body must be sent as Content-Type: application/json"),
-            else => fail(conn, a, 400, null, "malformed request"),
-        };
+        const req = conn.read(a) catch |e| return unread(conn, a, e);
         const get = std.mem.eql(u8, req.method, "GET");
         // A known path with the wrong method is a 405, as on the POST endpoints below, not a 404.
         if (!get and (std.mem.eql(u8, req.path, "/health") or std.mem.eql(u8, req.path, "/v1/models"))) return fail(conn, a, 405, null, "use GET");

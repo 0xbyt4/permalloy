@@ -62,7 +62,7 @@ The examples use port 8080, the default. Change it with `--port N`.
 ### Before the model has loaded
 
 The server accepts connections while the model loads. Until the load is complete, every request that passes the
-connection rules gets this reply (a refused request gets no reply; the server closes the connection):
+connection rules gets this reply (one that does not is refused as after the load):
 
 ```
 HTTP/1.1 503 Service Unavailable
