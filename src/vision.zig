@@ -41,6 +41,12 @@ extern "c" fn CFDictionaryGetValue(dict: ?*anyopaque, key: ?*const anyopaque) ?*
 extern "c" fn CFNumberGetValue(number: ?*anyopaque, kind: isize, out: *i64) bool;
 extern "c" const kCGImagePropertyPixelWidth: ?*const anyopaque;
 extern "c" const kCGImagePropertyPixelHeight: ?*const anyopaque;
+extern "c" const kCGImagePropertyOrientation: ?*const anyopaque;
+extern "c" fn CGImageSourceGetStatusAtIndex(source: ?*anyopaque, index: usize) i32;
+extern "c" fn CGImageGetDataProvider(image: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGDataProviderCopyData(provider: ?*anyopaque) ?*anyopaque;
+/// CGImageSourceStatus kCGImageStatusComplete.
+const image_complete = 0;
 /// CFNumberType kCFNumberSInt64Type.
 const cf_sint64 = 4;
 extern "c" fn CGImageGetWidth(image: ?*anyopaque) usize;
@@ -52,8 +58,9 @@ extern "c" fn CGContextFillRect(ctx: ?*anyopaque, rect: Rect) void;
 extern "c" fn CGContextDrawImage(ctx: ?*anyopaque, rect: Rect, image: ?*anyopaque) void;
 const Rect = extern struct { x: f64 = 0, y: f64 = 0, w: f64, h: f64 };
 
-/// Pixels of four bytes, red, green, blue and one unused, row by row from the top.
-const Pixels = struct { px: []u8, w: usize, h: usize };
+/// Pixels of four bytes, red, green, blue and one unused, row by row from the top. `turn`: the way they lie, as
+/// EXIF's orientation counts it (1: upright); a camera stores a picture as its sensor was held.
+const Pixels = struct { px: []u8, w: usize, h: usize, turn: u8 = 1 };
 
 /// kernels/vision.h `Grid`.
 const Grid = extern struct { rows: u32, gw: u32 };
@@ -194,9 +201,10 @@ pub const Tower = struct {
     }
 
     fn run(t: *Tower, a: std.mem.Allocator, image: Pixels) !Rows {
-        const size = try fit(image.h, image.w, 2 * t.patch);
-        const px = try resize(image, size[1], size[0]);
-        defer scratch.free(px);
+        const sized = try upright(try fitted(image, 2 * t.patch));
+        defer scratch.free(sized.px);
+        const px = sized.px;
+        const size = [2]usize{ sized.h, sized.w };
         // The grid in patches, and the patches in merge order.
         const gh = size[0] / t.patch;
         const gw = size[1] / t.patch;
@@ -309,7 +317,42 @@ fn along(i: usize, n: usize, side: usize) struct { usize, f32 } {
     return .{ @intFromFloat(at), at - @floor(at) };
 }
 
-/// The image over white, as wide and tall as its file has it.
+/// `image` at the size `fit` gives it.
+fn fitted(image: Pixels, unit: usize) !Pixels {
+    const size = try fit(image.h, image.w, unit);
+    return .{ .px = try resize(image, size[1], size[0]), .w = size[1], .h = size[0], .turn = image.turn };
+}
+
+/// `image` turned upright; its pixels, `scratch`'s, are freed or given back.
+fn upright(image: Pixels) !Pixels {
+    if (image.turn == 1) return image;
+    defer scratch.free(image.px);
+    const from = std.mem.bytesAsSlice([4]u8, image.px);
+    const px = try scratch.alloc(u8, image.px.len);
+    const right = image.w - 1;
+    const low = image.h - 1;
+    // From 5 on the picture lies on its side.
+    const w, const h = if (image.turn >= 5) .{ image.h, image.w } else .{ image.w, image.h };
+    for (std.mem.bytesAsSlice([4]u8, px), 0..) |*to, i| {
+        const x = i % w;
+        const y = i / w;
+        const at: [2]usize = switch (image.turn) {
+            2 => .{ right - x, y },
+            3 => .{ right - x, low - y },
+            4 => .{ x, low - y },
+            5 => .{ y, x },
+            6 => .{ y, low - x },
+            7 => .{ right - y, low - x },
+            8 => .{ right - y, x },
+            else => unreachable,
+        };
+        to.* = from[at[1] * image.w + at[0]];
+    }
+    return .{ .px = px, .w = w, .h = h };
+}
+
+/// The image over white, as wide and tall as its file has it, not turned yet. A file that is damaged or cut short is
+/// refused: ImageIO draws what it can of one, and the model would take the gray, black or white rest for the picture.
 fn decode(bytes: []const u8) !Pixels {
     const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
     defer CFRelease(data);
@@ -317,6 +360,7 @@ fn decode(bytes: []const u8) !Pixels {
     defer CFRelease(source);
     const image = try firstImage(source);
     defer CFRelease(image);
+    if (!whole(bytes)) return error.DamagedImage;
     // The image's own size too: it sets the bitmap's.
     const w, const h = try imageSize(image);
     const px = try scratch.alloc(u8, w * h * 4);
@@ -330,7 +374,50 @@ fn decode(bytes: []const u8) !Pixels {
     CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
     CGContextFillRect(ctx, all);
     CGContextDrawImage(ctx, all, image);
-    return .{ .px = px, .w = w, .h = h };
+    // Known once the pixels are decoded, for a JPEG.
+    if (CGImageSourceGetStatusAtIndex(source, 0) != image_complete) return error.DamagedImage;
+    // Nothing is drawn of a damaged HEIC: an all-white picture is asked for its pixels, and a damaged one has none.
+    if (std.mem.allEqual(u32, @alignCast(std.mem.bytesAsSlice(u32, px)), std.mem.bytesToValue(u32, px[0..4])))
+        CFRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)) orelse return error.DamagedImage);
+    return .{ .px = px, .w = w, .h = h, .turn = orientation(source) };
+}
+
+/// The way the first image of `source` lies (`Pixels.turn`); upright where its file does not say or says nonsense.
+fn orientation(source: ?*anyopaque) u8 {
+    const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return 1;
+    defer CFRelease(props);
+    var n: i64 = 1;
+    const v = CFDictionaryGetValue(props, kCGImagePropertyOrientation) orelse return 1;
+    return if (CFNumberGetValue(v, cf_sint64, &n) and n >= 1 and n <= 8) @intCast(n) else 1;
+}
+
+/// Whether the PNG or BMP `bytes` hold all their picture, which ImageIO does not tell: every critical chunk of a PNG up
+/// to its end chunk whole and with the right sum, every row of an uncompressed BMP there. True of the other formats.
+fn whole(bytes: []const u8) bool {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) {
+        var rest = bytes[8..];
+        while (rest.len >= 8) {
+            const len = std.mem.readInt(u32, rest[0..4], .big);
+            if (std.mem.eql(u8, rest[4..8], "IEND")) return true;
+            if (rest.len < @as(usize, len) + 12) return false;
+            const sum = std.mem.readInt(u32, rest[8 + len ..][0..4], .big);
+            // A lower-case first letter: a chunk that a reader may leave out.
+            if (rest[4] & 0x20 == 0 and std.hash.Crc32.hash(rest[4 .. 8 + len]) != sum) return false;
+            rest = rest[12 + len ..];
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, bytes, "BM") and bytes.len >= 34 and std.mem.readInt(u32, bytes[14..18], .little) >= 40) {
+        const bits = std.mem.readInt(u16, bytes[28..30], .little);
+        const packing = std.mem.readInt(u32, bytes[30..34], .little);
+        // 0: none; 3: colour masks, the pixels as they are.
+        if (packing != 0 and packing != 3) return true;
+        const w: u64 = @abs(std.mem.readInt(i32, bytes[18..22], .little));
+        const h: u64 = @abs(std.mem.readInt(i32, bytes[22..26], .little));
+        const row = (w * bits + 31) / 32 * 4;
+        return bytes.len >= std.mem.readInt(u32, bytes[10..14], .little) + @as(u128, row) * h;
+    }
+    return true;
 }
 
 /// The formats a picture may come in, as ImageIO names them: the common photo and screenshot formats. ImageIO reads
@@ -486,19 +573,19 @@ fn testPng(a: std.mem.Allocator, w: u32, h: u32, depth: u8, z: []const u8) ![]u8
     std.mem.writeInt(u32, ihdr[0..4], w, .big);
     std.mem.writeInt(u32, ihdr[4..8], h, .big);
     ihdr[8..13].* = .{ depth, 0, 0, 0, 0 };
-    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |c| {
-        var n: [4]u8 = undefined;
-        std.mem.writeInt(u32, &n, @intCast(c[1].len), .big);
-        try out.appendSlice(a, &n);
-        try out.appendSlice(a, c[0]);
-        try out.appendSlice(a, c[1]);
-        var crc = std.hash.Crc32.init();
-        crc.update(c[0]);
-        crc.update(c[1]);
-        std.mem.writeInt(u32, &n, crc.final(), .big);
-        try out.appendSlice(a, &n);
-    }
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |c| try out.appendSlice(a, try pngChunk(a, c[0], c[1]));
     return out.items;
+}
+
+fn pngChunk(a: std.mem.Allocator, kind: []const u8, data: []const u8) ![]u8 {
+    var n: [4]u8 = undefined;
+    std.mem.writeInt(u32, &n, @intCast(data.len), .big);
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(data);
+    var sum: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sum, crc.final(), .big);
+    return std.mem.concat(a, u8, &.{ &n, kind, data, &sum });
 }
 
 /// `raw` as a zlib stream of one stored block.
@@ -555,6 +642,101 @@ fn zlibZeros(a: std.mem.Allocator, n: usize) ![]u8 {
     std.mem.writeInt(u32, &adler, @intCast((n % 65521) << 16 | 1), .big);
     try b.out.appendSlice(a, &adler);
     return b.out.items;
+}
+
+test "a picture is turned upright as its file says" {
+    // 3 wide, 2 high, a pixel's red its number:  0 1 2 / 3 4 5
+    const want = [_]struct { w: usize, px: [6]u8 }{
+        .{ .w = 3, .px = .{ 0, 1, 2, 3, 4, 5 } }, .{ .w = 3, .px = .{ 2, 1, 0, 5, 4, 3 } },
+        .{ .w = 3, .px = .{ 5, 4, 3, 2, 1, 0 } }, .{ .w = 3, .px = .{ 3, 4, 5, 0, 1, 2 } },
+        .{ .w = 2, .px = .{ 0, 3, 1, 4, 2, 5 } }, .{ .w = 2, .px = .{ 3, 0, 4, 1, 5, 2 } },
+        .{ .w = 2, .px = .{ 5, 2, 4, 1, 3, 0 } }, .{ .w = 2, .px = .{ 2, 5, 1, 4, 0, 3 } },
+    };
+    for (want, 1..) |w, turn| {
+        const px = try scratch.alloc(u8, 24);
+        for (0..6) |i| px[i * 4 ..][0..4].* = .{ @intCast(i), 0, 0, 0 };
+        const got = try upright(.{ .px = px, .w = 3, .h = 2, .turn = @intCast(turn) });
+        defer scratch.free(got.px);
+        try std.testing.expectEqual(w.w, got.w);
+        try std.testing.expectEqual(6 / w.w, got.h);
+        for (w.px, 0..) |red, i| try std.testing.expectEqual(red, got.px[i * 4]);
+    }
+    // The file's word for it: a PNG's eXIf chunk, a big-endian TIFF header and one entry, 0x0112, a short.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const png = try testPng(a, 2, 1, 8, try zlibStored(a, &.{ 0, 10, 200 }));
+    for ([_]u8{ 1, 6, 8, 9 }) |turn| {
+        const exif = [_]u8{ 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, turn, 0, 0, 0, 0, 0, 0 };
+        const head = 8 + 25;
+        const file = try std.mem.concat(a, u8, &.{ png[0..head], try pngChunk(a, "eXIf", &exif), png[head..] });
+        const got = try decode(file);
+        defer scratch.free(got.px);
+        try std.testing.expectEqual(if (turn == 9) 1 else turn, got.turn);
+    }
+}
+
+test "a picture that is damaged or cut short is refused, not shown in part" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw: [64 * 65]u8 = undefined;
+    for (&raw, 0..) |*b, i| b.* = if (i % 65 == 0) 0 else @truncate(i * 31);
+    const png = try testPng(a, 64, 64, 8, try zlibStored(a, &raw));
+    scratch.free((try decode(png)).px);
+    // Cut in its pixels, before its end chunk, and one byte of the pixels another.
+    for ([_]usize{ png.len / 2, png.len - 12 }) |n| try std.testing.expectError(error.DamagedImage, decode(png[0..n]));
+    // Without the end chunk's sum it is all there.
+    scratch.free((try decode(png[0 .. png.len - 4])).px);
+    const bad = try a.dupe(u8, png);
+    bad[png.len / 2] ^= 1;
+    try std.testing.expectError(error.DamagedImage, decode(bad));
+    // The files ImageIO writes of the same pixels, and those cut.
+    const source = try testSource(png);
+    defer CFRelease(source);
+    const image = try firstImage(source);
+    defer CFRelease(image);
+    for ([_][*:0]const u8{ "public.jpeg", "com.compuserve.gif", "com.microsoft.bmp", "public.heic" }) |kind| {
+        const file = try testFile(a, image, kind) orelse continue;
+        scratch.free((try decode(file)).px);
+        for ([_]usize{ file.len * 6 / 10, file.len * 9 / 10 }) |n| {
+            if (decode(file[0..n])) |shown| {
+                scratch.free(shown.px);
+                std.debug.print("{s} cut to {d} of {d} bytes was taken\n", .{ kind, n, file.len });
+                return error.TestUnexpectedResult;
+            } else |e| try std.testing.expect(e == error.DamagedImage or e == error.UnreadableImage);
+        }
+    }
+    // White pictures, which a damaged HEIC looks like once drawn, are taken.
+    const white = try testPng(a, 64, 64, 8, try zlibStored(a, &@as([64 * 65]u8, white: {
+        @setEvalBranchQuota(10_000);
+        var px: [64 * 65]u8 = @splat(255);
+        for (0..64) |y| px[y * 65] = 0;
+        break :white px;
+    })));
+    scratch.free((try decode(white)).px);
+}
+
+/// `image` as a file of the type `kind`; null: this system writes none.
+fn testFile(a: std.mem.Allocator, image: ?*anyopaque, kind: [*:0]const u8) !?[]u8 {
+    const c = struct {
+        extern "c" fn CFStringCreateWithCString(allocator: ?*anyopaque, text: [*:0]const u8, encoding: u32) ?*anyopaque;
+        extern "c" fn CFDataCreateMutable(allocator: ?*anyopaque, capacity: isize) ?*anyopaque;
+        extern "c" fn CFDataGetBytePtr(data: ?*anyopaque) [*]const u8;
+        extern "c" fn CFDataGetLength(data: ?*anyopaque) isize;
+        extern "c" fn CGImageDestinationCreateWithData(data: ?*anyopaque, kind: ?*anyopaque, count: usize, options: ?*anyopaque) ?*anyopaque;
+        extern "c" fn CGImageDestinationAddImage(to: ?*anyopaque, image: ?*anyopaque, props: ?*anyopaque) void;
+        extern "c" fn CGImageDestinationFinalize(to: ?*anyopaque) bool;
+    };
+    const name = c.CFStringCreateWithCString(null, kind, cf_utf8);
+    defer CFRelease(name);
+    const data = c.CFDataCreateMutable(null, 0);
+    defer CFRelease(data);
+    const to = c.CGImageDestinationCreateWithData(data, name, 1, null) orelse return null;
+    defer CFRelease(to);
+    c.CGImageDestinationAddImage(to, image, null);
+    if (!c.CGImageDestinationFinalize(to)) return null;
+    return try a.dupe(u8, c.CFDataGetBytePtr(data)[0..@intCast(c.CFDataGetLength(data))]);
 }
 
 /// An image source of the file `bytes`.
