@@ -381,14 +381,15 @@ fn reasoningText(a: std.mem.Allocator, v: ?Value) Error![]const u8 {
 
 const Pair = struct { key: []const u8, value: Value };
 
-/// A tool call's arguments as ordered (key, value) pairs: a JSON string (OpenAI), an object, or a list of objects.
+/// A tool call's arguments as ordered (key, value) pairs: a JSON string (OpenAI), an object, or a list of objects. A key
+/// that comes twice in an object counts as its last, as in Python's reader and the reference's.
 fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
     var args = v orelse return &.{};
     if (args == .null) return &.{};
     if (args == .string) {
         const s = pyStrip(pyStrip(args.string, .left), .right);
         if (s.len == 0) return &.{};
-        args = std.json.parseFromSliceLeaky(Value, a, s, .{}) catch return error.BadToolArguments;
+        args = std.json.parseFromSliceLeaky(Value, a, s, .{ .duplicate_field_behavior = .use_last }) catch return error.BadToolArguments;
     }
     var pairs: std.ArrayList(Pair) = .empty;
     switch (args) {
@@ -719,4 +720,13 @@ test "render: refuses an unknown role, an unknown part type and arguments that a
     try std.testing.expectError(error.BadToolArguments, renderForTest(a,
         \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{"}}]}]
     , "[]", .high, null));
+}
+
+test "render: a key that comes twice in a call's arguments counts as its last" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try renderForTest(arena.allocator(),
+        \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"p\": \"a\", \"p\": \"b\", \"l\": [{\"x\": 1, \"x\": 2}]}"}}]}]
+    , "[]", .high, null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "<function=f>\n<parameter=p>\nb\n</parameter>\n<parameter=l>\n[{\"x\": 2}]\n</parameter>\n</function>") != null);
 }

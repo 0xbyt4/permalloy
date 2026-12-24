@@ -401,7 +401,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 In a past assistant message, `arguments` can be a JSON string (the OpenAI form), an object, or a list of
-objects. Send back the `reasoning_content` of past turns if you have it. The prompt then matches the tokens
+objects. A key that comes twice in an object counts as its last. Send back the `reasoning_content` of past turns if you have it. The prompt then matches the tokens
 that the slot holds, and the server does not run them again.
 
 ### Log probabilities
