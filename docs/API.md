@@ -16,7 +16,7 @@ Items marked **Not confirmed** are what the code suggests, but nobody checked th
 | `POST` | `/detokenize` | Token ids to text. |
 | `POST` | `/slots/N/erase` | Empties a conversation slot. See [Conversation slots](#conversation-slots). |
 
-Any other path returns `404`. A wrong method on any of these paths returns `405`.
+Any other path returns `404` with a message that lists the endpoints. A wrong method on any of these paths returns `405`.
 `/v1/completions` and `/v1/embeddings` do not exist.
 
 The examples use port 8080, the default. Change it with `--port N`.
@@ -42,6 +42,9 @@ The examples use port 8080, the default. Change it with `--port N`.
 - The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
 - The arrays and objects of a request body may nest 512 levels deep at most. A deeper body gives `400`
   with the message `request body nests deeper than 512 levels`.
+- The body must be a JSON object. A body that is not JSON gives `400` with the line and column where it stops being
+  JSON. A key that comes twice in an object counts as its last. Half a surrogate pair (`"\ud83d"` alone, which JavaScript
+  and Python write for a text cut inside an emoji) is read as U+FFFD.
 - The bodies of all requests in progress may be 1 GiB together (by their `Content-Length`). A request past
   that limit gets `503` with the message `server busy: too many requests at once`.
 - The server serves 64 connections at once. Connection 65 gets the same `503` and the server closes it.

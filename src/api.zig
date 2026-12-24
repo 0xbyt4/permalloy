@@ -26,6 +26,10 @@ const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on 
 const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
 const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
+/// The 404: a client set up with the wrong base URL is the usual reason.
+const no_endpoint = "no such endpoint: there are GET /health, GET /v1/models, POST /v1/chat/completions, POST /completion, " ++
+    "POST /tokenize, POST /detokenize and POST /slots/N/erase (the base URL of an OpenAI client ends in /v1)";
+
 /// The 500 of a request whose slot could not grow (`state.Cache.acquire`): what the slots hold stays.
 const no_room = "not enough memory for this conversation's length; the server keeps what it holds";
 
@@ -263,7 +267,7 @@ pub const Server = struct {
             if (at >= self.cache.count) return fail(conn, a, 400, null, "no such slot");
             return self.erase(conn, at) catch |e| self.failed(conn, a, e);
         }
-        fail(conn, a, 404, null, "no such endpoint");
+        fail(conn, a, 404, null, no_endpoint);
     }
 
     /// Lets go of a slot's conversation and of the memory it took.
@@ -288,8 +292,10 @@ pub const Server = struct {
     }
 
     fn chatCompletions(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
-        if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         const messages = field(root, "messages") orelse return fail(conn, a, 400, null, "`messages` is required");
         if (messages != .array) return fail(conn, a, 400, null, "`messages` must be an array");
         // What openmx does not do is refused, not ignored: several choices, and output constrained to JSON.
@@ -402,8 +408,10 @@ pub const Server = struct {
     /// one id a chunk (`"tokens":[id]`, `"content":""`), and a last chunk with `stop_type` and `timings`. A reply that
     /// ends on a stop token sends that token in a chunk of its own first, as llama-server does.
     fn completion(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
-        if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         const vocab = self.md.hp.vocab;
         const listed = field(root, "prompt") orelse return fail(conn, a, 400, null, "`prompt` is required");
         if (listed != .array or listed.array.items.len == 0) return fail(conn, a, 400, null, "`prompt` must be a non-empty list of token ids");
@@ -552,7 +560,10 @@ pub const Server = struct {
     /// llama-server's `POST /tokenize`: `content` as ids, control-token strings in it as their ids unless
     /// `parse_special` is false. Qwen4 adds no BOS, so `add_special` changes nothing.
     fn tokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         const content = string(field(root, "content")) orelse return fail(conn, a, 400, null, "`content` must be a string");
         var ids: std.ArrayList(u32) = .empty;
         try self.tok.encode(a, content, boolean(field(root, "parse_special")) orelse true, &ids);
@@ -566,7 +577,10 @@ pub const Server = struct {
     /// llama-server's `POST /detokenize`: `tokens`, a list of ids, as their text, control tokens written out. A client
     /// of `/completion`, which streams ids only, reads its reply with it.
     fn detokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         switch (try detokenized(a, root, self.tok.tokens)) {
             .ok => |out| conn.respond(200, "application/json", out),
             .bad => |text| fail(conn, a, 400, null, text),
@@ -1282,6 +1296,90 @@ fn nestsDeeper(body: []const u8, limit: usize) bool {
     return false;
 }
 
+/// A request's body as a JSON object, or why it is none, with the place. A key that comes twice counts as its last,
+/// as in Python and JavaScript.
+fn parseBody(a: std.mem.Allocator, body: []const u8) !union(enum) { ok: Value, bad: []const u8 } {
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{ .bad = "the request body is empty: send a JSON object" };
+    var at: Place = .{};
+    const root = parseJson(a, body, &at) catch |e| again: {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (try mendSurrogates(a, body)) |mended| {
+            if (parseJson(a, mended, &at)) |v| break :again v else |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory;
+        }
+        return .{ .bad = try std.fmt.allocPrint(a, "request body is not valid JSON: line {d}, column {d} of its {d} bytes", .{ at.line, at.column, body.len }) };
+    };
+    return if (root == .object) .{ .ok = root } else .{ .bad = "request body must be a JSON object" };
+}
+
+fn parseJson(a: std.mem.Allocator, body: []const u8, at: *Place) !Value {
+    var scanner = std.json.Scanner.initCompleteInput(a, body);
+    var d: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&d);
+    errdefer at.* = .{ .line = d.getLine(), .column = d.getColumn() };
+    return std.json.parseFromTokenSourceLeaky(Value, a, &scanner, .{ .duplicate_field_behavior = .use_last });
+}
+
+/// Where a body stops being JSON, both from 1.
+const Place = struct { line: u64 = 1, column: u64 = 1 };
+
+/// `body` with every `\uXXXX` escape of half a surrogate pair as `\ufffd`; null when it has none. JavaScript and Python
+/// write such an escape for a text cut inside an emoji, and the JSON parser refuses it: one such tool result in a
+/// history would refuse every later turn of that chat.
+fn mendSurrogates(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    var out: ?[]u8 = null;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, i, '\\')) |at| {
+        const code = unitAt(body, at) orelse {
+            i = at + 2;
+            continue;
+        };
+        i = at + 6;
+        if (code < 0xD800 or code > 0xDFFF) continue;
+        if (code < 0xDC00) if (unitAt(body, i)) |low| if (low >= 0xDC00 and low <= 0xDFFF) {
+            i += 6;
+            continue;
+        };
+        if (out == null) out = try a.dupe(u8, body);
+        @memcpy(out.?[at + 2 ..][0..4], "fffd");
+    }
+    return out;
+}
+
+/// The code unit of the escape `\uXXXX` at `at`; null: something else is there.
+fn unitAt(body: []const u8, at: usize) ?u16 {
+    if (at + 6 > body.len or body[at] != '\\' or body[at + 1] != 'u') return null;
+    for (body[at + 2 ..][0..4]) |ch| if (!std.ascii.isHex(ch)) return null;
+    return std.fmt.parseInt(u16, body[at + 2 ..][0..4], 16) catch unreachable;
+}
+
+test "a text cut inside an emoji is read with U+FFFD in place of the half, whole pairs untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "\\ud83d\\ude00 ok \\ud83d", "\u{1F600} ok \u{FFFD}" }, // a high half at the end
+        .{ "\\ude00 \\uDC80x", "\u{FFFD} \u{FFFD}x" }, // low halves alone, as Python writes a byte of a file name
+        .{ "\\ud83d\\ud83d\\ude00", "\u{FFFD}\u{1F600}" }, // a half before a whole pair
+        .{ "\\\\ud83d \\ud83d\\n", "\\ud83d \u{FFFD}\n" }, // an escaped backslash before a u is text
+    };
+    for (cases) |case| {
+        const root = (try parseBody(a, try std.fmt.allocPrint(a, "{{\"t\":\"{s}\"}}", .{case[0]}))).ok;
+        try std.testing.expectEqualStrings(case[1], string(field(root, "t")).?);
+    }
+    try std.testing.expect(try mendSurrogates(a, "{\"t\":\"\\ud83d\\ude00 \\\\ud83d\"}") == null);
+}
+
+test "a body that is no JSON object is refused with the place; a key that comes twice counts as its last" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("request body is not valid JSON: line 2, column 7 of its 10 bytes", (try parseBody(a, "{\n \"a\": x}")).bad);
+    try std.testing.expectEqualStrings("the request body is empty: send a JSON object", (try parseBody(a, " \r\n")).bad);
+    for ([_][]const u8{ "{", "{\"a\":1}}", "{\"a\":NaN}", "{\"a\":\"\xff\"}", "{\"a\":\"\\ud83d\",}", "{\"a\":\"\\u12\"}" }) |body|
+        try std.testing.expect(std.mem.startsWith(u8, (try parseBody(a, body)).bad, "request body is not valid JSON: line 1, column "));
+    try std.testing.expectEqual(@as(f64, 2), number(field((try parseBody(a, "{\"n\":1,\"n\":2}")).ok, "n")).?);
+}
+
 pub fn field(v: Value, key: []const u8) ?Value {
     const x = if (v == .object) v.object.get(key) orelse return null else return null;
     return if (x == .null) null else x;
@@ -1834,11 +1932,12 @@ test "requests the server refuses get their status and message, before any model
     server.tower = null;
     const Case = struct { method: []const u8 = "POST", path: []const u8, body: []const u8 = "", status: []const u8, message: []const u8 };
     const cases = [_]Case{
-        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = "no such endpoint" },
+        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = no_endpoint },
         .{ .method = "GET", .path = "/v1/chat/completions", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/completion", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/tokenize", .status = "405", .message = "use POST" },
-        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON" },
+        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON: line 1, column 2 of its 1 bytes" },
+        .{ .path = "/tokenize", .status = "400", .message = "the request body is empty: send a JSON object" },
         .{ .path = "/v1/chat/completions", .body = "[]", .status = "400", .message = "request body must be a JSON object" },
         .{ .path = "/v1/chat/completions", .body = "{}", .status = "400", .message = "`messages` is required" },
         .{ .path = "/v1/chat/completions", .body = "{\"messages\":{}}", .status = "400", .message = "`messages` must be an array" },
