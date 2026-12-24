@@ -129,6 +129,9 @@ pub const speed_profile = struct {
     /// at temperature 1) ran at 561 tokens a second with 256 against 465 with 64; a file with a change every ten lines
     /// or so at 366 against 346, and with 512 no faster. 256 rows of logits take 243 MB, 64 take 61.
     pub const wide: usize = 256;
+    /// Wide rounds (1), and short chunks too (2), multiply the dense weights as `mx` packed them, with no pass that
+    /// decodes them to memory first (`Builder.wideOf`). 0, not at all: it was never timed.
+    pub const wide_packed: u8 = 0;
     /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
     pub const head_file = true;
     /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`). From 4 rows on
@@ -1989,6 +1992,8 @@ const Scratch = struct {
     xh: Buf,
     ah: Buf,
     wh: Buf,
+    /// The sums over every 32 values of the rows a packed weight with minimums multiplies (kernels/mx_wide_sums.metal).
+    x_sums: Buf,
     /// An MoE's (token, expert) pairs sorted by expert, where each expert's run starts, and the pairs' rows of x.
     order: Buf,
     runs: Buf,
@@ -2910,6 +2915,8 @@ pub const Model = struct {
             .xh = try d.buffer(r * hp.dim * 2),
             .ah = try d.buffer(r * streams * 2),
             .wh = try d.buffer(widest * 2),
+            // The MTP head's input has the longest rows a token; a wide round runs up to `max_wide` tokens again ahead of its own.
+            .x_sums = try f(d, if (bench or speed_profile.wide_packed != 0) @min(r, @max(nax_small_chunk_rows, 2 * max_wide)) * streams * 2 / 32 else 4),
             .order = try f(d, r * hp.picks),
             .runs = try f(d, 2 * (hp.experts + 1)),
             .xg = try d.buffer(r * hp.picks * hp.dim * 2),
@@ -2923,7 +2930,7 @@ pub const Model = struct {
     }
 
     /// The scratch buffers whose size does not grow with `chunk_rows`.
-    const scratch_fixed = [_][]const u8{ "attn_part", "logits", "stats", "wh", "runs", "gdn_work", "kept_gdn", "kept_hist" };
+    const scratch_fixed = [_][]const u8{ "attn_part", "logits", "stats", "wh", "x_sums", "runs", "gdn_work", "kept_gdn", "kept_hist" };
 
     /// Bench: the bytes the scratch took, a chunk row's and the fixed part, beside what the fit reserves a row
     /// (`scratch_row_bytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
@@ -3249,6 +3256,8 @@ pub const Model = struct {
         tile: usize = kernels.MOE_TILE_ROWS,
         /// A short chunk's forward, where there are no matrix units: its linears run straight off the weights' blocks.
         small: bool = false,
+        /// A chunk or wide round that multiplies the dense weights as they are packed (`wideOf`).
+        off_packed: bool = false,
         /// The streams a hyper-connection reads, if not the scratch's `h`.
         h: ?Buf = null,
         /// The last block was a row family's MoE, whose output the next `streams` sums from its parts.
@@ -3432,6 +3441,20 @@ pub const Model = struct {
             try b.linear(up, x, out, .{ .act = .swiglu, .gate = mid, .picks = picks });
         }
 
+        /// `wt` as kernels/mx_wide.metal reads it: packed at load for the row family, or the file's own bf16 rows. Null
+        /// where this program decodes it to halfs instead.
+        fn wideOf(b: *Builder, wt: Weight) !?Weight {
+            if (!b.off_packed or !b.md.ker.widens(wt.ty, wt.k, wt.rows)) return null;
+            return if (wt.ty == .bf16) wt else b.md.mxOf(wt, max_rows);
+        }
+
+        /// The sums of `a`'s rows of `k` halfs that a packed weight of `ty` needs beside them.
+        fn sumsOf(b: *Builder, ty: quants.GgmlType, a: Buf, k: usize, times: usize) !void {
+            if (!kernels.Kernels.sumsX(ty)) return;
+            try b.add("mx_wide_sums", try b.md.ker.mxWideSums(k, times), &.{ fx(0, a), fx(1, b.md.scratch.x_sums), fx(2, b.ctl) });
+            b.last().rows = .{ .axis = 1, .per = 1, .mul = times };
+        }
+
         /// `linear` over a chunk: the weight decoded to halfs once, then the matrix units over the rows as halfs,
         /// which `x` holds if `o.halfs`; `out` gets halfs if `o.half_out`. A short chunk without matrix units runs
         /// `qgemm` straight off the weight's blocks instead: its multiply is slower, but it skips the dequant pass.
@@ -3439,9 +3462,10 @@ pub const Model = struct {
             const md = b.md;
             const s = &md.scratch;
             const direct = b.small and !md.nax and wt.k % 64 == 0;
-            const halfs = if (direct) null else try md.halfOf(wt);
+            const wide_wt = if (direct or @backingInt(o.act) > @backingInt(kernels.Act.swiglu)) null else try b.wideOf(wt);
+            const halfs = if (direct or wide_wt != null) null else try md.halfOf(wt);
             const wh = halfs orelse s.wh;
-            if (!direct and halfs == null) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
+            if (!direct and halfs == null and wide_wt == null) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
             if (!o.halfs and a.id == s.ah.id) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, a), fx(2, b.ctl) });
@@ -3455,6 +3479,17 @@ pub const Model = struct {
                 nb += 1;
             }
             binds[nb] = fx(4, b.ctl);
+            if (wide_wt) |mx| {
+                try b.sumsOf(mx.ty, a, mx.k, o.per);
+                binds[1] = .{ .index = 1, .src = .{ .fixed = mx.buf }, .off = mx.off };
+                var all: [6]Bind = undefined;
+                @memcpy(all[0 .. nb + 1], binds[0 .. nb + 1]);
+                all[nb + 1] = fx(5, s.x_sums);
+                const sums = kernels.Kernels.sumsX(mx.ty);
+                try b.add(wt.leaf, try md.ker.mxWide(mx.ty, mx.k, mx.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), all[0 .. nb + 1 + @as(usize, @intFromBool(sums))]);
+                b.last().rows = .{ .axis = 0, .per = kernels.Kernels.wideShape(mx.ty, mx.k, mx.rows).tile, .mul = o.per };
+                return;
+            }
             if (direct) {
                 // Fewer than 512 outputs make few threadgroups of QGEMM_ROWS rows: half as many rows, twice the threadgroups.
                 const tr: usize = if (wt.rows < 512) kernels.QGEMM_ROWS / 2 else kernels.QGEMM_ROWS;
@@ -3498,9 +3533,17 @@ pub const Model = struct {
             try b.linear(dn, s.hn, s.low, .{ .act = .hc });
             const u = try b.w(up);
             if (b.m > max_rows) {
-                const halfs = try md.halfOf(u);
-                if (halfs == null) try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
+                const packed_up = try b.wideOf(u);
+                const halfs = if (packed_up != null) null else try md.halfOf(u);
+                if (halfs == null and packed_up == null) try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
                 try b.kernel("to_half", &.{ mac("K", hp.low), mac("XS", dn.rows) }, .{ (hp.low / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.low), fx(1, s.ah), fx(2, b.ctl) });
+                if (packed_up) |mx| {
+                    try b.sumsOf(mx.ty, s.ah, mx.k, 1);
+                    const binds = [_]Bind{ fx(0, s.ah), .{ .index = 1, .src = .{ .fixed = mx.buf }, .off = mx.off }, fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl), fx(6, s.x_sums) };
+                    try b.add("hc_tile", try md.ker.mxWideHc(mx.ty, hp.low, hp.dim, hp.hc), binds[0..if (kernels.Kernels.sumsX(mx.ty)) 7 else 6]);
+                    b.last().rows = .{ .axis = 0, .per = kernels.Kernels.WIDE_HC_ROWS };
+                    return;
+                }
                 try b.kernel("hc_tile", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("LOW", hp.low), md.ker.run() }, .{ hp.dim / 64, 0, 1 }, .{ 128, 1, 1 }, &.{
                     fx(0, s.ah), fx(1, halfs orelse s.wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
                 });
@@ -4556,9 +4599,10 @@ pub const Model = struct {
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
         const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const off_packed = if (knob("OPENMX_WIDE_PACKED")) |v| v[0] -| '0' else if (fast()) speed_profile.wide_packed else 0;
         const packed_before = md.mx_bytes;
         defer md.packReport(packed_before);
-        var b = Builder{ .md = md, .picks = md.hp.picks, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
+        var b = Builder{ .md = md, .picks = md.hp.picks, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small, .off_packed = md.nax and (if (which == .wide) off_packed >= 1 else which == .chunk_small and off_packed >= 2) };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;

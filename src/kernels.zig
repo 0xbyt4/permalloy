@@ -163,6 +163,22 @@ test "a kernel source passes only with the sum it was built with" {
     try std.testing.expect(!sameSource(list, "a.h", "abc"));
 }
 
+test "a wide weight's shape: tiles of 64 rows where its groups fill the cores, else K split in whole blocks within the threadgroup's memory" {
+    const shape = Kernels.wideShape;
+    try std.testing.expectEqual(shape(.q4_k, 2048, 12288), shape(.iq4_xs, 2048, 8192));
+    try std.testing.expect(shape(.q4_k, 2048, 12288).split == 1 and shape(.q4_k, 2048, 12288).tile == 64);
+    for ([_]GgmlType{ .q8_0, .q4_1, .q4_k, .q5_k, .q6_k, .iq4_xs, .i4, .i4s, .bf16 }) |ty| {
+        const block: usize = if (ty == .q8_0 or ty == .q4_1 or ty == .bf16) 32 else 256;
+        for ([_][2]usize{ .{ 8192, 260 }, .{ 2048, 512 }, .{ 512, 2048 }, .{ 4096, 2048 }, .{ 2048, 64 } }) |w| {
+            const s = shape(ty, w[0], w[1]);
+            try std.testing.expect(s.tile == 32 and w[0] % (s.split * block) == 0);
+            try std.testing.expect(s.split * s.tile * Kernels.mxGroup(ty, w[1]) * 4 <= 16 << 10);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 8), shape(.q8_0, 8192, 260).split);
+    try std.testing.expectEqual(@as(usize, 2), shape(.q6_k, 4096, 2048).split);
+}
+
 pub const Kernels = struct {
     gpa: std.mem.Allocator,
     dev: metal.Device,
@@ -474,6 +490,77 @@ pub const Kernels = struct {
             .{ .name = "SLOTS", .value = @intCast(c.slots) }, .{ .name = "SLOT", .value = @intCast(c.slot) },
         });
         return .{ .pipeline = try self.get("mx_matvec", macros.items), .groups = .{ groups, 1, 1 }, .group = .{ SIMD_WIDTH * split * halves, 1, 1 } };
+    }
+
+    /// The most threadgroup memory `mxWide` gives its partial sums.
+    const WIDE_SUMS = 16 << 10;
+
+    /// Whether `mxWide` takes a weight of `n` rows of a type that `packs`: the file's own bf16 rows go by whole groups.
+    pub fn widens(self: *const Kernels, ty: GgmlType, k: usize, n: usize) bool {
+        return self.packs(ty, k) and n % 4 == 0 and (ty != .bf16 or n % 32 == 0);
+    }
+
+    /// Whether a packed weight's kernels read the sums of x that `mxWideSums` leaves: a type with minimums.
+    pub fn sumsX(ty: GgmlType) bool {
+        return ty == .q4_1 or ty == .q4_k or ty == .q5_k;
+    }
+
+    /// The simdgroups that split the K of `mxWide`'s weight, and the rows of a tile: 64 rows where the weight's groups
+    /// alone keep the cores busy, so that they are read half as often; else 32, and K split while a round of 64 rows
+    /// makes fewer than MX_SIMDGROUPS simdgroups. By the weight alone, so a row's sums do not depend on the forward.
+    pub fn wideShape(ty: GgmlType, k: usize, n: usize) struct { split: usize, tile: usize } {
+        const nt = mxGroup(ty, n);
+        const groups = (n + nt - 1) / nt;
+        if (groups >= MX_SIMDGROUPS) return .{ .split = 1, .tile = 64 };
+        const least: usize = switch (ty) {
+            .i4 => 128,
+            .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
+            else => 32,
+        };
+        var split: usize = 1;
+        while (2 * groups * split < MX_SIMDGROUPS and k % (2 * split * least) == 0 and 2 * split * 32 * nt * 4 <= WIDE_SUMS) split *= 2;
+        return .{ .split = split, .tile = 32 };
+    }
+
+    /// `gemm` off a packed weight or the file's bf16 rows (kernels/mx_wide.metal): no pass that decodes it to memory.
+    /// Buffers: 0 a (halfs, memory for whole sixteens of rows), 1 the weight, 2 out, 3 the gate rows (`.swiglu`), 4 the
+    /// control block, 5 `mxWideSums`' output (`sumsX`). The grid's x counts tiles of `wideShape` rows.
+    pub fn mxWide(self: *Kernels, ty: GgmlType, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
+        std.debug.assert(self.widens(ty, k, n) and @backingInt(act) <= @backingInt(Act.swiglu));
+        const nt = mxGroup(ty, n);
+        const shape = wideShape(ty, k, n);
+        const p = try self.get("mx_wide", &.{
+            .{ .name = "TY", .value = @backingInt(ty) },          .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },               .{ .name = "NT", .value = @intCast(nt) },
+            .{ .name = "TR", .value = @intCast(shape.tile) },     .{ .name = "SPLIT", .value = @intCast(shape.split) },
+            .{ .name = "ACT", .value = @backingInt(act) },        .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },           .{ .name = "PER", .value = @intCast(per) },
+            .{ .name = "HOUT", .value = @intFromBool(half_out) },
+        });
+        return .{ .pipeline = p, .groups = .{ 1, (n + nt - 1) / nt, 1 }, .group = .{ SIMD_WIDTH * shape.split, 1, 1 } };
+    }
+
+    /// What the minimums of a packed weight are multiplied by: buffers 0 a (halfs), 1 out, 2 the control block. The
+    /// grid's y counts rows.
+    pub fn mxWideSums(self: *Kernels, k: usize, per: usize) !Launch {
+        const p = try self.get("mx_wide_sums", &.{ .{ .name = "K", .value = @intCast(k) }, .{ .name = "PER", .value = @intCast(per) } });
+        return .{ .pipeline = p, .groups = .{ (k / 32 + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
+    }
+
+    /// The rows of a `mxWideHc` tile.
+    pub const WIDE_HC_ROWS = 32;
+
+    /// hc_tile.metal off a packed up projection (kernels/mx_wide_hc.metal): buffers 0 the low-rank rows as halfs, 1 the
+    /// weight, 2 the normed streams, 3 out, 4 out as halfs, 5 the control block, 6 `mxWideSums`' output (`sumsX`). The
+    /// grid's x counts tiles of WIDE_HC_ROWS rows.
+    pub fn mxWideHc(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize) !Launch {
+        std.debug.assert(dim % 32 == 0 and mxGroup(ty, dim * hc) == 32 and self.widens(ty, low, dim * hc));
+        const p = try self.get("mx_wide_hc", &.{
+            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) },
+            .{ .name = "NT", .value = 32 },              .{ .name = "TR", .value = WIDE_HC_ROWS },
+            .{ .name = "HC", .value = @intCast(hc) },    .{ .name = "DIM", .value = @intCast(dim) },
+        });
+        return .{ .pipeline = p, .groups = .{ 1, dim / 32, 1 }, .group = .{ SIMD_WIDTH, 1, 1 } };
     }
 
     /// Whether a weight of `k` values a row can be scored at 2 bits (kernels/mx_coarse.h).
