@@ -95,6 +95,8 @@ After the load, errors have the OpenAI shape:
   `415` "a POST body must be sent as Content-Type: application/json".
 - If the error happens after a stream has started, the server sends the same JSON object as one SSE event
   (`data: {...}`). The HTTP status is then already `200`. No `[DONE]` follows.
+- `LogitsNotFinite` means that the model's scores for a token were not numbers: a damaged model file, or a bias or
+  penalty too large to add.
 - `GpuCommandFailed` and `GpuTimeout` mean that the GPU failed, or did not answer for 120 seconds. The server
   sends a token only after the GPU reports that the forward it came from completed. So all text before the
   error is correct. The next request starts from an empty slot and reads its whole prompt again.
