@@ -115,7 +115,7 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 
 | Script | What it checks | What it needs besides the model |
 |---|---|---|
-| `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, and the chat API end to end (`tests/api.py`) | `curl` and `python3`. Ports 8794 and 8795 must be free. |
+| `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, and the chat API end to end (`tests/api.py`) | `curl` and `python3`. Port 8794 must be free. |
 | `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `numpy`, `torch`, `transformers` and `pillow` for the vision part |
 | `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | llmprobe and mlx-serve (`LLMPROBE`, `MLX_SERVE` name them) |
 
