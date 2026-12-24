@@ -10,8 +10,11 @@ pub const max_body = 512 << 20;
 /// The body bytes that all requests being read and handled may declare together: a client past it gets a 503, so
 /// parallel large requests cannot take the memory the model needs.
 pub const body_budget = 1 << 30;
-/// The connections served at once; one past it gets a 503 at accept and is closed.
+/// The connections served at once; one past it gets a 503 and is closed.
 pub const max_connections = 64;
+/// The connections past `max_connections` that are being told so at once, each on a thread of its own. One past these
+/// too is closed without a word.
+const max_refused = 64;
 /// A request's head and body must arrive within this time.
 const read_deadline_ns = 60 * std.time.ns_per_s;
 /// One receive waits at most this long for bytes.
@@ -19,6 +22,8 @@ const recv_timeout = c.timeval{ .sec = 10, .usec = 0 };
 /// A body is received in steps of at most this many bytes, so memory follows the bytes that came, not the length
 /// a client declares.
 const recv_step = 1 << 20;
+/// How long the client of a refused request may pause before its connection is closed (`Conn.settle`).
+const settle_wait = c.timeval{ .sec = 2, .usec = 0 };
 
 /// The declared body bytes of the requests in flight (`body_budget`).
 var bodies_in_flight: std.atomic.Value(usize) = .init(0);
@@ -51,6 +56,8 @@ pub const Conn = struct {
     held: ?struct { gpa: std.mem.Allocator, bytes: std.ArrayList(u8) = .empty } = null,
     /// The bytes of `body_budget` this connection's request holds, given back by `release`.
     reserved: usize = 0,
+    /// The client may still be sending a request that nobody will read (`settle`).
+    unread: bool = false,
 
     /// Gives back the body budget the request took.
     pub fn release(self: *Conn) void {
@@ -62,6 +69,7 @@ pub const Conn = struct {
     /// error.Busy: the body does not fit `body_budget` now; error.Timeout: the request did not arrive in time.
     pub fn read(self: *Conn, gpa: std.mem.Allocator) !Request {
         const t0 = os.nowNs();
+        self.unread = true;
         var buf: std.ArrayList(u8) = .empty;
         var head_end: usize = 0;
         while (true) {
@@ -96,13 +104,11 @@ pub const Conn = struct {
             if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = if (content_type == null) value else return error.UnsupportedMediaType;
         }
         if (content_length > max_body) return error.BodyTooLarge;
-        // Judged now, while the header slices point into `buf`; refused once the body is in, as a socket closed with
-        // bytes unread is reset and the client would lose the refusal.
-        const admitted = admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
+        // Before the body gets memory or budget: a web page must not take either from the user's own requests.
+        self.unread = buf.items.len < head_end + content_length;
+        try admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
         if (!reserveBody(content_length)) {
-            // Read and dropped, not kept: a socket closed with bytes unread is reset and the client would lose the 503.
-            if (expect_continue) return error.Busy;
-            try self.drain(buf.items.len - head_end, content_length, t0);
+            // `settle` drops the body, if the client sends it.
             return error.Busy;
         }
         self.reserved += content_length;
@@ -115,7 +121,7 @@ pub const Conn = struct {
             if (os.nowNs() - t0 > read_deadline_ns) return error.Timeout;
             try self.recvInto(gpa, &buf, @min(recv_step, head_end + content_length - buf.items.len));
         }
-        try admitted;
+        self.unread = false;
         return .{ .method = buf.items[0..method_len], .path = buf.items[target_at..][0..target_len], .body = buf.items[head_end..][0..content_length] };
     }
 
@@ -127,22 +133,25 @@ pub const Conn = struct {
         return std.mem.bigToNative(u16, addr.port);
     }
 
-    /// Receives and drops the rest of a body of `total` bytes, `have` of them already in: no memory is kept for it.
-    fn drain(self: *Conn, have: usize, total: usize, t0: u64) !void {
-        var left = total -| have;
+    /// Before the close of a refused request's connection: the reply ends here, and what the client still sends is read
+    /// and dropped until it closes, pauses for `settle_wait` or `read_deadline_ns` has passed. A socket closed with bytes
+    /// unread is reset, and most clients then report a broken connection instead of the refusal.
+    fn settle(self: *Conn) void {
+        if (!self.unread or self.dead) return;
+        _ = c.shutdown(self.fd, c.SHUT.WR);
+        _ = c.setsockopt(self.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &settle_wait, @sizeOf(c.timeval));
+        const t0 = os.nowNs();
         var sink: [64 << 10]u8 = undefined;
-        while (left > 0) {
-            if (os.nowNs() - t0 > read_deadline_ns) return error.Timeout;
-            const n = c.recv(self.fd, &sink, @min(left, sink.len), 0);
-            if (n <= 0) return error.ConnectionClosed;
-            left -= @intCast(n);
-        }
+        while (os.nowNs() - t0 < read_deadline_ns) if (c.recv(self.fd, &sink, sink.len, 0) <= 0) return;
     }
 
     fn recvInto(self: *Conn, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), want: usize) !void {
         try buf.ensureUnusedCapacity(gpa, want);
         const n = c.recv(self.fd, buf.items.ptr + buf.items.len, want, 0);
-        if (n <= 0) return error.ConnectionClosed;
+        if (n <= 0) {
+            self.unread = false;
+            return error.ConnectionClosed;
+        }
         buf.items.len += @intCast(n);
     }
 
@@ -202,14 +211,64 @@ pub const Conn = struct {
         self.held = null;
     }
 
-    /// Whether the client hung up (it sends nothing after its request, so readable means closed or reset).
+    /// Whether the client hung up: it closed, shut its sending side or reset. Bytes past its request do not hide that.
     pub fn gone(self: *Conn) bool {
         if (self.dead) return true;
         var fds = [1]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
         if (c.poll(&fds, 1, 0) <= 0) return false;
+        // The end of what the client sends, also while bytes before it wait unread: the peek below sees only those.
+        if (fds[0].revents & (c.POLL.HUP | c.POLL.ERR) != 0) self.dead = true;
+        if (self.dead) return true;
         var byte: u8 = 0;
         if (c.recv(self.fd, &byte, 1, c.MSG.PEEK | c.MSG.DONTWAIT) <= 0) self.dead = true;
         return self.dead;
+    }
+};
+
+/// The requests that wait for the engine, which runs one at a time: first come, first served. A client that hangs up
+/// leaves the line, so requests given up on do not hold their connections, and with them the server's limits, until
+/// the reply ahead of them is done.
+pub const Line = struct {
+    m: c.pthread_mutex_t = .{},
+    moved: c.pthread_cond_t = .{},
+    /// Someone has the engine.
+    taken: bool = false,
+    waiting: std.DoublyLinkedList = .{},
+
+    /// How often a waiting request looks whether its client is still there.
+    const look_ns = 500 * std.time.ns_per_ms;
+
+    /// Waits for the engine; true: it is this request's until `leave`. False: `conn`'s client hung up.
+    pub fn enter(self: *Line, conn: *Conn) bool {
+        _ = c.pthread_mutex_lock(&self.m);
+        defer _ = c.pthread_mutex_unlock(&self.m);
+        var me: std.DoublyLinkedList.Node = .{};
+        self.waiting.append(&me);
+        // Whoever goes from the front, with the engine or without it, makes another the first.
+        defer _ = c.pthread_cond_broadcast(&self.moved);
+        defer self.waiting.remove(&me);
+        while (true) {
+            if (conn.gone()) return false;
+            if (!self.taken and self.waiting.first == &me) {
+                self.taken = true;
+                return true;
+            }
+            var until: c.timespec = undefined;
+            _ = c.clock_gettime(.REALTIME, &until);
+            until.nsec += look_ns;
+            if (until.nsec >= std.time.ns_per_s) {
+                until.nsec -= std.time.ns_per_s;
+                until.sec += 1;
+            }
+            _ = c.pthread_cond_timedwait(&self.moved, &self.m, &until);
+        }
+    }
+
+    pub fn leave(self: *Line) void {
+        _ = c.pthread_mutex_lock(&self.m);
+        defer _ = c.pthread_mutex_unlock(&self.m);
+        self.taken = false;
+        _ = c.pthread_cond_broadcast(&self.moved);
     }
 };
 
@@ -295,10 +354,14 @@ pub fn listen(port: u16) !c.fd_t {
 pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Conn) void) noreturn {
     const one: c_int = 1;
     const Worker = struct {
-        fn run(cx: @TypeOf(ctx), client: c.fd_t) void {
+        fn run(cx: @TypeOf(ctx), client: c.fd_t, full: bool) void {
             var conn = Conn{ .fd = client };
-            handler(cx, &conn);
+            if (full) {
+                conn.unread = true;
+                conn.respond(503, "application/json", busy);
+            } else handler(cx, &conn);
             conn.release();
+            conn.settle();
             _ = c.close(client);
             _ = connections.fetchSub(1, .monotonic);
         }
@@ -312,14 +375,11 @@ pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Con
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));
         // A client that stops sending must not hold a thread: its receive fails instead.
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.RCVTIMEO, &recv_timeout, @sizeOf(c.timeval));
-        if (connections.fetchAdd(1, .monotonic) >= max_connections) {
-            var conn = Conn{ .fd = client };
-            conn.respond(503, "application/json", busy);
-            _ = c.close(client);
-            _ = connections.fetchSub(1, .monotonic);
-            continue;
-        }
-        const t = std.Thread.spawn(.{}, Worker.run, .{ ctx, client }) catch {
+        const open = connections.fetchAdd(1, .monotonic);
+        const t = (if (open < max_connections + max_refused)
+            std.Thread.spawn(.{}, Worker.run, .{ ctx, client, open >= max_connections })
+        else
+            error.SystemResources) catch {
             _ = c.close(client);
             _ = connections.fetchSub(1, .monotonic);
             continue;
@@ -393,7 +453,7 @@ test "a POST must carry application/json; other methods need no type" {
     try admit("GET", "127.0.0.1:8080", null, null, 8080);
 }
 
-test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a real socket, after its body" {
+test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a real socket" {
     const gpa = std.testing.allocator;
     const server = try listen(0);
     defer _ = c.close(server);
@@ -502,7 +562,7 @@ test "a request reads, and gives its body budget back" {
     try std.testing.expectEqual(before, bodies_in_flight.load(.monotonic));
 }
 
-test "a body past what the budget has left is read, dropped and refused as busy" {
+test "a body past what the budget has left is refused as busy, and dropped before the close" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     // Leave 3 bytes of the budget.
@@ -517,8 +577,105 @@ test "a body past what the budget has left is read, dropped and refused as busy"
     try std.testing.expectEqual(0, p.conn.reserved);
     try std.testing.expectEqual(body_budget - 3, bodies_in_flight.load(.monotonic));
     // The body is gone from the socket: nothing is left to reset the connection on close.
+    _ = c.shutdown(p.client, c.SHUT.WR);
+    p.conn.settle();
     var byte: u8 = 0;
-    try std.testing.expect(c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT) < 0);
+    try std.testing.expectEqual(0, c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT));
+}
+
+/// Sends a POST with 4 MB of body, `declared` in its Content-Length, to the server at `addr`. Every byte must go out, and
+/// then the reply must come whole, up to the end of the stream: how a client that sends first and reads later sees it.
+fn testRefused(addr: *const c.sockaddr.in, declared: usize, status: []const u8) !void {
+    const client = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer _ = c.close(client);
+    const one: c_int = 1;
+    _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    try std.testing.expectEqual(0, c.connect(client, @ptrCast(addr), @sizeOf(c.sockaddr.in)));
+    try testPost(client, std.mem.bigToNative(u16, addr.port), "/completion", declared, "");
+    const block: [64 << 10]u8 = @splat('a');
+    for (0..64) |_| try std.testing.expectEqual(@as(isize, block.len), c.send(client, &block, block.len, 0));
+    var reply: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const n = c.recv(client, reply[len..].ptr, reply.len - len, 0);
+        try std.testing.expect(n >= 0);
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, reply[0..len], "HTTP/1.1 "));
+    try std.testing.expectEqualStrings(status, reply["HTTP/1.1 ".len..][0..3]);
+}
+
+test "a refusal reaches a client that is still sending its body" {
+    const Refuse = struct {
+        fn handle(_: *const u8, conn: *Conn) void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            if (conn.read(arena.allocator())) |_| conn.respond(200, "text/plain", "") else |_| conn.respond(413, "text/plain", "too large");
+        }
+    };
+    const none: u8 = 0;
+    const fd = try listen(0);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    _ = c.getsockname(fd, @ptrCast(&addr), &len);
+    (try std.Thread.spawn(.{}, accept, .{ fd, &none, Refuse.handle })).detach();
+    for (0..5) |_| try testRefused(&addr, max_body + 1, "413");
+    while (connections.load(.monotonic) > 0) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+}
+
+test "requests take the engine in the order they came, and one whose client left lets go of its place" {
+    const Asker = struct {
+        line: *Line,
+        conn: *Conn,
+        order: *[4]u8,
+        served: *std.atomic.Value(usize),
+        name: u8,
+        got: std.atomic.Value(u8) = .init(0),
+
+        fn run(self: *@This()) void {
+            const mine = self.line.enter(self.conn);
+            self.got.store(if (mine) 'y' else 'n', .release);
+            if (!mine) return;
+            self.order[self.served.fetchAdd(1, .monotonic)] = self.name;
+            self.line.leave();
+        }
+
+        fn waiting(line: *Line) usize {
+            _ = c.pthread_mutex_lock(&line.m);
+            defer _ = c.pthread_mutex_unlock(&line.m);
+            return line.waiting.len();
+        }
+    };
+    var line: Line = .{};
+    var order: [4]u8 = @splat(' ');
+    var served: std.atomic.Value(usize) = .init(0);
+    var first = try testPair();
+    defer _ = c.close(first.client);
+    defer _ = c.close(first.conn.fd);
+    try std.testing.expect(line.enter(&first.conn));
+    var pairs: [4]@TypeOf(first) = undefined;
+    var askers: [4]Asker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&pairs, &askers, &threads, "abcd", 1..) |*p, *asker, *t, name, n| {
+        p.* = try testPair();
+        asker.* = .{ .line = &line, .conn = &p.conn, .order = &order, .served = &served, .name = name };
+        t.* = try std.Thread.spawn(.{}, Asker.run, .{asker});
+        while (Asker.waiting(&line) < n) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    }
+    // The second one's client goes: it leaves the line while the engine is still taken.
+    _ = c.close(pairs[1].client);
+    threads[1].join();
+    try std.testing.expectEqual('n', askers[1].got.load(.acquire));
+    try std.testing.expectEqual(3, Asker.waiting(&line));
+    line.leave();
+    for ([_]usize{ 0, 2, 3 }) |i| threads[i].join();
+    try std.testing.expectEqualStrings("acd ", &order);
+    try std.testing.expect(!line.taken);
+    for (pairs, 0..) |p, i| {
+        if (i != 1) _ = c.close(p.client);
+        _ = c.close(p.conn.fd);
+    }
 }
 
 test "a head past 64 KiB is refused" {
@@ -535,6 +692,22 @@ test "a head past 64 KiB is refused" {
     try std.testing.expectEqual(@as(isize, start.len), c.send(p.client, start, start.len, 0));
     try std.testing.expectEqual(@as(isize, long.len), c.send(p.client, &long, long.len, 0));
     try std.testing.expectError(error.HeaderTooLarge, p.conn.read(arena.allocator()));
+}
+
+test "a request from a web page takes no body budget and no memory for its body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    const before = bodies_in_flight.load(.monotonic);
+    var head: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&head, "POST /completion HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://evil.example\r\nContent-Length: {d}\r\n\r\n", .{ p.port, max_body });
+    _ = c.send(p.client, text.ptr, text.len, 0);
+    // None of the body has come, and the answer stands already.
+    try std.testing.expectError(error.ForbiddenOrigin, p.conn.read(arena.allocator()));
+    try std.testing.expectEqual(before, bodies_in_flight.load(.monotonic));
+    try std.testing.expect(p.conn.unread);
 }
 
 test "a declared body past the limit is refused" {
@@ -585,6 +758,8 @@ test "a connection past the limit gets a 503 and the others go on" {
     defer for (clients) |client| {
         _ = c.close(client);
     };
+    // One more, with a body on its way, gets its 503 too.
+    try testRefused(&addr, 4 << 20, "503");
     // The held ones get nothing; the last one gets the 503 at once.
     var reply: [512]u8 = undefined;
     const n = c.recv(clients[max_connections], &reply, reply.len, 0);
@@ -604,6 +779,10 @@ test "gone: an open client is not gone, even with more bytes waiting; a close or
         _ = c.send(p.client, "GET / HTTP/1.1\r\n", 16, 0);
         _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
         try std.testing.expect(!p.conn.gone());
+        // Nor do they hide one.
+        _ = c.shutdown(p.client, c.SHUT.WR);
+        _ = c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expect(p.conn.gone());
     }
     {
         var p = try testPair();

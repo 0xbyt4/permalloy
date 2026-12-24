@@ -1,6 +1,6 @@
 //! The OpenAI-compatible surface: `POST /v1/chat/completions` (stream and non-stream), `GET /v1/models`,
 //! `GET /health`; and llama-server's token-id surface: `POST /completion`, `POST /tokenize`. One generation runs at
-//! a time; other requests wait on the engine lock.
+//! a time; other requests wait in line (`http.Line`).
 const std = @import("std");
 const http = @import("http.zig");
 const os = @import("os.zig");
@@ -203,7 +203,7 @@ pub const Server = struct {
     /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`: where a reply's thought, text and tool calls start
     /// and end, for OPENMX_TIMING's draft counts by phase (`Run.phaseOf`). None: no such tokens.
     marks: [4]u32 = @splat(std.math.maxInt(u32)),
-    lock: os.Mutex = .{},
+    line: http.Line = .{},
     requests: u64 = 0,
     gpu_failures: GpuFailures = .{},
 
@@ -268,8 +268,8 @@ pub const Server = struct {
 
     /// Lets go of a slot's conversation and of the memory it took.
     fn erase(self: *Server, conn: *http.Conn, at: usize) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        if (!self.line.enter(conn)) return;
+        defer self.line.leave();
         self.md.faults.begin();
         try self.md.drain();
         try self.cache.mend();
@@ -335,9 +335,8 @@ pub const Server = struct {
             if (least >= s.ctx) return fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is at least {d} tokens with its pictures, the context {d} (--ctx)", .{ least, s.ctx }));
         }
 
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (conn.gone()) return;
+        if (!self.line.enter(conn)) return;
+        defer self.line.leave();
         self.requests += 1;
         // The bench sends a short request ahead of each reply: a turn takes both.
         self.md.takeTurn(self.requests / 2);
@@ -473,9 +472,8 @@ pub const Server = struct {
             dry.close = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
         };
 
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (conn.gone()) return;
+        if (!self.line.enter(conn)) return;
+        defer self.line.leave();
         self.requests += 1;
         // The bench sends a short request ahead of each reply: a turn takes both.
         self.md.takeTurn(self.requests / 2);
