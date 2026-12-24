@@ -1,5 +1,5 @@
 //! Conversation slots and the prefix cache. A request runs in the slot that already holds the longest stretch of its
-//! prompt. The per-token histories (attention keys and values, QSA keys) are append-only, so cutting them back is
+//! prompt, or in another with that stretch copied (`Cache.place`). The per-token histories (attention keys and values, QSA keys) are append-only, so cutting them back is
 //! free; the recurrent state (GatedDeltaNet, the n-gram conv's window) is not, so a slot keeps marks of it (copies
 //! the GPU makes: tens of megabytes each): one about
 //! every `interval` tokens (`marks_most` at most), one near the end of its first prompt (`Mark.opening`), and two near
@@ -1117,6 +1117,12 @@ pub const Slot = struct {
         return pos;
     }
 
+    /// Where `rewind` to `keep` tokens leaves the slot.
+    fn standsAt(self: *const Slot, keep: usize) usize {
+        const held = self.wide_from orelse self.st.ids.items.len;
+        return if (held <= keep) held else self.markBefore(keep);
+    }
+
     /// This slot as `from` stood at its last mark at or before `keep` tokens (none: no tokens), `from` left whole: the
     /// marks up to there, the tokens' histories and the recurrent state, copied on the GPU. What the slot held before
     /// is let go.
@@ -1238,45 +1244,76 @@ pub const Cache = struct {
         };
     }
 
-    /// The slot to run `prompt` in, cut back to the longest stretch of the prompt it can resume from: the one
-    /// sharing the longest prefix when that is over half the prompt, else the one unused longest (a side request
-    /// does not evict the conversation it interrupts). A side request that shares most of its prompt with a
-    /// conversation but would cut away most of it (a subagent or a title request under the same system prompt and
-    /// tools) runs in the slot unused longest instead, with the shared part copied there: the conversation stays
-    /// whole for its next turn. `want` (a request's `id_slot`) names the slot instead, if there is such a one.
+    /// What a slot has for a prompt.
+    const Offer = struct {
+        /// The tokens it holds, and those of them that the prompt starts with.
+        held: usize = 0,
+        shared: usize = 0,
+        /// Where the prompt's reading would go on in the slot itself, and in a copy of it.
+        here: usize = 0,
+        copied: usize = 0,
+        used: u64 = 0,
+
+        /// What taking the slot for other tokens costs (`place`).
+        fn loss(o: Offer, clock: u64) f64 {
+            return @as(f64, @floatFromInt(o.held - @min(o.here, o.held))) / @as(f64, @floatFromInt(clock - o.used + 1));
+        }
+    };
+
+    /// The slot to read the prompt in, and the one whose start to copy there first.
+    const Place = struct { at: usize, from: ?usize = null };
+
+    /// Where a prompt goes. `want` names the slot. Else the slot that saves the most reading takes it, unless that would
+    /// cut away over half of what it holds (a side request, a new chat under the same system prompt). Then the slot
+    /// goes that costs the least to lose: the tokens that would have to be read again, over how many requests ago it was
+    /// used, so that neither a short side request pushes out the long conversation it interrupts, nor a chat long left the
+    /// one in use. In both cases the start is copied from the slot that has the most of it, where that saves reading.
+    fn place(offers: []const Offer, want: ?usize, clock: u64) Place {
+        var best: usize = 0;
+        var source: usize = 0;
+        for (offers, 0..) |o, i| {
+            if (o.here > offers[best].here) best = i;
+            if (o.copied > offers[source].copied) source = i;
+        }
+        const at = want orelse at: {
+            if (offers[best].here > 0 and 2 * offers[best].shared >= offers[best].held) return .{ .at = best };
+            var least: usize = 0;
+            for (offers, 0..) |o, i| {
+                if (o.loss(clock) < offers[least].loss(clock)) least = i;
+            }
+            break :at least;
+        };
+        // A copy moves every token it saves, at a small part of what reading them costs: not for a few tokens more.
+        const gain = offers[source].copied -| offers[at].here;
+        return .{ .at = at, .from = if (source != at and gain > offers[source].copied / 64) source else null };
+    }
+
+    /// The slot to run `prompt` in (`place`; `want`: a request's `id_slot`), holding the longest start of the prompt
+    /// that a slot had a state for: cut back to it, or copied from another slot, which stays whole.
     /// The slot gets room for the prompt and a reply of `reply` tokens before any of it runs, so nothing grows, stalls
     /// or runs out of memory in the middle of a reply. Without that memory: error.NoRoomInMemory, and the slot keeps
-    /// what the prompt shares with it.
+    /// what the prompt shares with it, or nothing where another slot's start was to be copied.
     pub fn acquire(self: *Cache, prompt: []const u32, want: ?usize, reply: usize) !*Slot {
-        var shared: [4]usize = undefined;
-        var best: usize = 0;
-        var oldest: usize = 0;
-        for (self.slots[0..self.count], 0..) |*s, i| {
-            shared[i] = if (s.*) |x| std.mem.indexOfDiff(u32, x.st.ids.items, prompt) orelse prompt.len else 0;
-            if (shared[i] > shared[best]) best = i;
-            if ((if (s.*) |x| x.used else 0) < (if (self.slots[oldest]) |x| x.used else 0)) oldest = i;
-        }
-        const named = want != null and want.? < self.count;
-        const resumes = !named and 2 * shared[best] > prompt.len;
-        var at = if (named) want.? else if (resumes) best else oldest;
-        // Cutting the best slot would lose over half of what it holds: fork it into another slot.
-        var fork = false;
-        if (resumes and self.count > 1 and 2 * shared[best] < self.slots[best].?.st.ids.items.len) {
-            var other: ?usize = null;
-            for (self.slots[0..self.count], 0..) |s, i| {
-                if (i == best) continue;
-                if (other == null or (if (s) |x| x.used else 0) < (if (self.slots[other.?]) |x| x.used else 0)) other = i;
-            }
-            at = other.?;
-            fork = true;
-        }
+        // A token is always left to run: its logits are the reply's first.
+        const most = prompt.len - 1;
+        var offers: [max_slots]Offer = @splat(.{});
+        for (self.slots[0..self.count], offers[0..self.count]) |*s, *o| if (s.*) |*x| {
+            const ids = x.st.ids.items;
+            const shared = std.mem.indexOfDiff(u32, ids, prompt) orelse prompt.len;
+            const keep = @min(shared, most);
+            o.* = .{ .held = ids.len, .shared = shared, .here = x.standsAt(keep), .copied = x.markBefore(keep), .used = x.used };
+        };
+        const named = if (want) |w| (if (w < self.count) w else null) else null;
+        const to = place(offers[0..self.count], named, self.clock);
+        const at = to.at;
+        const keep = @min(offers[at].shared, most);
         // A round may run past the reply's last token: a wide one's rows, and the forward sent ahead of it.
         const need = prompt.len +| reply +| 4 * model.max_wide;
         if (self.slots[at] == null) self.slots[at] = .{ .st = model.State.init(self.md, need) catch return error.NoRoomInMemory };
         const slot = &self.slots[at].?;
         {
             errdefer slot.spoiled = true;
-            slot.rewind(self.md, if (fork) 0 else @min(shared[at], prompt.len - 1));
+            slot.rewind(self.md, if (to.from != null) 0 else keep);
             if (slot.spoiled or self.md.dev.copyFailed()) return error.GpuCommandFailed;
         }
         const clock = os.nowNs();
@@ -1284,11 +1321,9 @@ pub const Cache = struct {
         slot.st.setRoom(self.md, need) catch |e| return if (e == error.OutOfMemory) error.NoRoomInMemory else e;
         if (slot.st.room != had) std.debug.print("conversation {d}: room for {d} tokens, before {d} ({d} held, {d:.0} ms)\n", .{ at, slot.st.room.?, had.?, slot.st.ids.items.len, os.msSince(clock) });
         errdefer slot.spoiled = true;
-        if (fork) try slot.forkFrom(self.md, &self.slots[best].?, @min(shared[best], prompt.len - 1));
+        if (to.from) |i| try slot.forkFrom(self.md, &self.slots[i].?, @min(offers[i].shared, most));
         self.clock += 1;
         slot.used = self.clock;
-        // A token is always left to run: its logits are the reply's first.
-        slot.rewind(self.md, @min(shared[if (fork) best else at], prompt.len - 1));
         if (slot.spoiled or self.md.dev.copyFailed()) return error.GpuCommandFailed;
         return slot;
     }
@@ -2479,41 +2514,6 @@ test "forget cuts each slot holding an image id back to its last mark before the
     try std.testing.expectEqualSlices(u32, a[0..10], s[3].?.st.ids.items);
 }
 
-test "a request that names its slot runs there: a side request that shares most of its prompt leaves the conversation whole" {
-    var md = try forgetModel();
-    var cache: Cache = .{ .md = &md, .interval = 8192, .count = 2 };
-    defer for (&cache.slots) |*s| if (s.*) |*slot| {
-        for (slot.marks.items) |m| {
-            m.state.deinit();
-        }
-        slot.marks.deinit(gpa);
-        slot.st.ids.deinit(gpa);
-        slot.st.gdn.deinit();
-        slot.st.hist.deinit();
-    };
-    const talk = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
-    const other = [_]u32{ 40, 41, 42 };
-    // A review of the conversation: its first 12 tokens, then 4 of the review's own. Over half is the conversation's.
-    const side = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 30, 31, 32, 33 };
-    cache.slots[0] = try forgetSlot(&md, &talk, &.{ 4, 8, 16 });
-    cache.slots[1] = try forgetSlot(&md, &other, &.{});
-    const s = &cache.slots;
-
-    // Named: the review runs in slot 1, and the conversation keeps its tokens, its marks and its state.
-    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1, 0));
-    try std.testing.expectEqual(@as(usize, 0), s[1].?.st.ids.items.len);
-    try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
-    try expectMarks(&s[0].?, &.{ 4, 8, 16 });
-    try expectRecurrent(&s[0].?.st, &md, 0xff, 0xff);
-
-    // A slot there is none of: the server picks, as for a request that names none. It takes the slot that shares
-    // the most, the conversation's, and cuts it back to its mark at 8: what naming the slot is for.
-    try std.testing.expectEqual(&s[0].?, try cache.acquire(&side, 2, 0));
-    try std.testing.expectEqualSlices(u32, talk[0..8], s[0].?.st.ids.items);
-    try expectMarks(&s[0].?, &.{ 4, 8 });
-    try expectRecurrent(&s[0].?.st, &md, 8, 8);
-}
-
 test "a slot grows and shrinks with its conversation and keeps its bytes, also when it cannot grow" {
     var md = try forgetModel();
     md.hp.mtp = false;
@@ -2595,38 +2595,17 @@ test "OPENMX_MARK_INTERVAL sets the tokens between periodic marks, 512 at least;
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
 }
 
-test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {
-    var md = try forgetModel();
+/// Two slots, the first holding `talk` with marks at `marks`, the second other tokens. Their per-token histories (4
+/// bytes a token or block) hold each token's or block's place in the first, 0xee in the second.
+fn twoSlots(md: *model.Model, talk: []const u32, marks: []const usize) !Cache {
     md.hp.mtp = false;
     md.hp.kv = 1;
     md.hp.hd = 2;
     md.hp.idx_dim = 2;
     md.hp.compress = 4;
-    var cache: Cache = .{ .md = &md, .interval = 8192, .count = 2 };
-    defer for (&cache.slots) |*s| if (s.*) |*slot| {
-        for (slot.marks.items) |m| {
-            m.state.deinit();
-        }
-        slot.marks.deinit(gpa);
-        slot.st.ids.deinit(gpa);
-        slot.st.where.deinit(gpa);
-        slot.st.gdn.deinit();
-        slot.st.hist.deinit();
-        slot.st.kv_k.deinit();
-        slot.st.kv_v.deinit();
-        slot.st.idx_k.deinit();
-        slot.st.idx_b.deinit();
-    };
-    var talk: [40]u32 = undefined;
-    for (&talk, 0..) |*t, i| t.* = @intCast(1 + i);
-    const other = [_]u32{ 90, 91, 92 };
-    // A subagent under the conversation's system prompt: its first 12 tokens, then 4 of its own. Over half of its
-    // prompt is the conversation's, but cutting the conversation there would lose 28 of its 40 tokens.
-    const side = talk[0..12].* ++ [_]u32{ 70, 71, 72, 73 };
-    cache.slots[0] = try forgetSlot(&md, &talk, &.{ 4, 8, 16, 32 });
-    cache.slots[1] = try forgetSlot(&md, &other, &.{});
-    // Every slot's per-token histories (4 bytes a token or block here), each byte its token's or block's place in
-    // the conversation's, 0xee in the other's.
+    var cache: Cache = .{ .md = md, .interval = 8192, .count = 2 };
+    cache.slots[0] = try forgetSlot(md, talk, marks);
+    cache.slots[1] = try forgetSlot(md, &.{ 90, 91, 92 }, &.{});
     for (&cache.slots, 0..) |*s, k| if (s.*) |*slot| {
         slot.st.kv_k = try md.dev.buffer(md.ctx * 4);
         slot.st.kv_v = try md.dev.buffer(md.ctx * 4);
@@ -2636,26 +2615,69 @@ test "a side request under a conversation's opening runs in another slot with th
             for (b.bytes(), 0..) |*x, i| x.* = if (k == 0) @intCast(i / 4) else 0xee;
         }
     };
-    const s = &cache.slots;
+    return cache;
+}
 
-    const got = try cache.acquire(&side, null, 0);
-    try std.testing.expectEqual(&s[1].?, got);
-    // The conversation: untouched.
+fn freeSlots(cache: *Cache) void {
+    for (&cache.slots) |*s| if (s.*) |*slot| {
+        for (slot.marks.items) |m| m.state.deinit();
+        slot.marks.deinit(gpa);
+        slot.st.ids.deinit(gpa);
+        slot.st.where.deinit(gpa);
+        inline for (.{ slot.st.gdn, slot.st.hist, slot.st.kv_k, slot.st.kv_v, slot.st.idx_k, slot.st.idx_b }) |b| b.deinit();
+    };
+}
+
+/// Slot 1 holds the first slot's 8 first tokens, copied: its marks at 4 and 8, the state at 8, their histories.
+fn expectCopied(slot: *const Slot, md: *const model.Model, talk: []const u32) !void {
+    try std.testing.expectEqualSlices(u32, talk[0..8], slot.st.ids.items);
+    try expectMarks(slot, &.{ 4, 8 });
+    try expectRecurrent(&slot.st, md, 8, 8);
+    // Two whole blocks of 4 tokens' pooled keys.
+    inline for (.{ slot.st.kv_k, slot.st.kv_v, slot.st.idx_k, slot.st.idx_b }, .{ 8, 8, 8, 2 }) |b, n| {
+        for (b.bytes()[0 .. n * 4], 0..) |x, i| try std.testing.expectEqual(@as(u8, @intCast(i / 4)), x);
+    }
+}
+
+test "a request that names its slot runs there, with what another slot holds of its prompt copied" {
+    var md = try forgetModel();
+    const talk = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    var cache = try twoSlots(&md, &talk, &.{ 4, 8, 16 });
+    defer freeSlots(&cache);
+    const s = &cache.slots;
+    // A review of the conversation: its first 12 tokens, then 4 of the review's own.
+    const side = talk[0..12].* ++ [_]u32{ 30, 31, 32, 33 };
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1, 0));
+    try expectCopied(&s[1].?, &md, &talk);
+    // The conversation keeps its tokens, its marks and its state.
+    try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
+    try expectMarks(&s[0].?, &.{ 4, 8, 16 });
+    try expectRecurrent(&s[0].?.st, &md, 0xff, 0xff);
+    // Its next step, there again: from what the slot holds itself.
+    @memset(s[1].?.st.gdn.bytes(), 0x77);
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1, 0));
+    try std.testing.expectEqualSlices(u32, talk[0..8], s[1].?.st.ids.items);
+    for (s[1].?.st.gdn.bytes()[0..md.hp.gdnState()]) |x| try std.testing.expectEqual(@as(u8, 0x77), x);
+}
+
+test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {
+    var md = try forgetModel();
+    var talk: [40]u32 = undefined;
+    for (&talk, 0..) |*t, i| t.* = @intCast(1 + i);
+    var cache = try twoSlots(&md, &talk, &.{ 4, 8, 16, 32 });
+    defer freeSlots(&cache);
+    const s = &cache.slots;
+    // A subagent under the conversation's system prompt: its first 12 tokens, then 4 of its own. Cutting the
+    // conversation there would lose 28 of its 40 tokens. A slot there is none of is as none named.
+    const side = talk[0..12].* ++ [_]u32{ 70, 71, 72, 73 };
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 2, 0));
     try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
     try expectMarks(&s[0].?, &.{ 4, 8, 16, 32 });
     try expectRecurrent(&s[0].?.st, &md, 0xff, 0xff);
-    // The side request's slot: the conversation at its mark at 8, the last before the 12 tokens shared.
-    try std.testing.expectEqualSlices(u32, talk[0..8], s[1].?.st.ids.items);
-    try expectMarks(&s[1].?, &.{ 4, 8 });
-    try expectRecurrent(&s[1].?.st, &md, 8, 8);
-    inline for (.{ s[1].?.st.kv_k, s[1].?.st.kv_v, s[1].?.st.idx_k }) |b| {
-        for (b.bytes()[0 .. 8 * 4], 0..) |x, i| try std.testing.expectEqual(@as(u8, @intCast(i / 4)), x);
-    }
-    // Two whole blocks of 4 tokens' pooled keys.
-    for (s[1].?.st.idx_b.bytes()[0 .. 2 * 4], 0..) |x, i| try std.testing.expectEqual(@as(u8, @intCast(i / 4)), x);
+    try expectCopied(&s[1].?, &md, &talk);
 
-    // The conversation's next turn resumes from all it held.
-    const next = talk ++ [_]u32{ 41, 42 };
+    // The conversation's next turn resumes from all it held, however much it adds.
+    const next = talk ++ @as([50]u32, @splat(41));
     try std.testing.expectEqual(&s[0].?, try cache.acquire(&next, null, 0));
     try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
     try expectMarks(&s[0].?, &.{ 4, 8, 16, 32 });
@@ -2664,6 +2686,37 @@ test "a side request under a conversation's opening runs in another slot with th
     const retry = talk[0..30].* ++ [_]u32{ 80, 81 };
     try std.testing.expectEqual(&s[0].?, try cache.acquire(&retry, null, 0));
     try std.testing.expectEqualSlices(u32, talk[0..16], s[0].?.st.ids.items);
+}
+
+test "where a prompt goes: the slot that saves the most reading, else the one that costs the least to lose, with the longest start copied" {
+    const O = Cache.Offer;
+    const expect = struct {
+        fn expect(at: usize, from: ?usize, offers: []const O, want: ?usize, clock: u64) !void {
+            try std.testing.expectEqual(Cache.Place{ .at = at, .from = from }, Cache.place(offers, want, clock));
+        }
+    }.expect;
+    const chat = O{ .held = 100_000, .shared = 9000, .here = 8800, .copied = 8800, .used = 9 };
+    // Nothing held: the first slot.
+    try expect(0, null, &.{ .{}, .{} }, null, 0);
+    // A tool's long result behind a short conversation: all of what is held serves, though it is under half the prompt.
+    try expect(1, null, &.{ .{ .held = 20_000, .used = 8 }, .{ .held = 10_000, .shared = 10_000, .here = 10_000, .copied = 9999, .used = 9 } }, null, 9);
+    // A new chat under the system prompt of two: the one left 40 requests ago goes, whichever slot it is in.
+    const left = O{ .held = 60_000, .shared = 9000, .here = 8800, .copied = 8800, .used = 1 };
+    const busy = O{ .held = 40_000, .shared = 9000, .here = 8800, .copied = 8800, .used = 41 };
+    try expect(0, null, &.{ left, busy }, null, 41);
+    try expect(1, null, &.{ busy, left }, null, 41);
+    // A second side request takes the first one's place, not the long conversation's, though that is unused longer.
+    const title = O{ .held = 1200, .used = 10 };
+    try expect(1, 0, &.{ chat, title }, null, 10);
+    try expect(0, 1, &.{ title, chat }, null, 10);
+    // Nothing shared: the same.
+    try expect(0, null, &.{ title, .{ .held = 100_000, .used = 9 } }, null, 10);
+    // One slot: what it shares serves, however little of it that is.
+    try expect(0, null, &.{chat}, null, 9);
+    // Named: there, with another slot's longer start copied, but not for a few tokens more.
+    try expect(1, 0, &.{ chat, title }, 1, 10);
+    try expect(0, null, &.{ chat, title }, 0, 10);
+    try expect(1, null, &.{ chat, .{ .held = 9000, .shared = 8750, .here = 8750, .copied = 8750 } }, 1, 10);
 }
 
 /// A model for the marks that `prefill` and `next` make, without a state: what a forward adds are its tokens.
