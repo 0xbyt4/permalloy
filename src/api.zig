@@ -779,6 +779,8 @@ pub const Run = struct {
             const left = 1 + rescaled(changes, r.lse);
             r.lse = if (left > 0.01 and left < 100) r.lse + @as(f32, @floatCast(@log(left))) else md.mass(r.slot.logitRow());
         }
+        // A NaN in the row: any token drawn from it would be noise, and so would every one after it.
+        if (!std.math.isFinite(r.lse)) return error.LogitsNotFinite;
         const t2 = os.nowNs();
         if (tm.on and r.slot.chunked) {
             const w = &tm.wide[model.WideStats.bucket(r.slot.wide_out)];

@@ -5785,6 +5785,9 @@ test "a raised logit is found though its chunk held nothing for the list, and th
     try std.testing.expectApproxEqAbs(lse, bestOf(&logits, &stats, &out), 1e-4);
     try std.testing.expectEqual(@as(u32, id), out[0].id);
     try std.testing.expectEqual(@as(f32, 10), out[0].logit);
+    // A NaN anywhere shows in the mass.
+    stats[2][1] = std.math.nan(f32);
+    try std.testing.expect(std.math.isNan(bestOf(&logits, &stats, &out)));
 }
 
 test "the n-gram table is swept into the file cache only where it fits beside the model" {
