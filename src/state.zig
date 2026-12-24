@@ -1083,7 +1083,9 @@ pub const Slot = struct {
             near += 1;
         }
         const reused = if (periodic) self.thin(pos, marks_most - 1) else if (near >= 2) self.retire(oldest, pos) else null;
-        const m = Mark{ .pos = pos, .periodic = periodic, .opening = !periodic and !opened and near == 0, .state = reused orelse try .init(md) };
+        // Without memory for one more, the conversation goes on without this mark: it only saves reading later.
+        const kept = reused orelse (model.Recurrent.init(md) catch return);
+        const m = Mark{ .pos = pos, .periodic = periodic, .opening = !periodic and !opened and near == 0, .state = kept };
         errdefer m.state.deinit();
         if (state) |from| md.copyRecurrent(m.state, from) else try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
@@ -1101,12 +1103,14 @@ pub const Slot = struct {
             replies += 1;
         }
         const reused = if (replies >= 2) self.retire(oldest, pos) else null;
+        // The next one is a `reply_interval` on, also where there was no memory for this one (`mark`).
+        self.reply_mark = pos;
+        const kept = reused orelse (model.Recurrent.init(md) catch return);
         // Periodic: the prompt-end marks' reuse in `mark` leaves it be.
-        const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = reused orelse try .init(md) };
+        const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = kept };
         errdefer m.state.deinit();
         try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
-        self.reply_mark = pos;
     }
 
     /// Mark `i` has served near an end, a new one at `pos` taking its place: its memory, for the new one. Where the
@@ -1361,7 +1365,7 @@ pub const Cache = struct {
         slot.st.setRoom(self.md, need) catch |e| return if (e == error.OutOfMemory) error.NoRoomInMemory else e;
         if (slot.st.room != had) std.debug.print("conversation {d}: room for {d} tokens, before {d} ({d} held, {d:.0} ms)\n", .{ at, slot.st.room.?, had.?, slot.st.ids.items.len, os.msSince(clock) });
         errdefer slot.spoiled = true;
-        if (to.from) |i| try slot.forkFrom(self.md, &self.slots[i].?, @min(offers[i].shared, most));
+        if (to.from) |i| slot.forkFrom(self.md, &self.slots[i].?, @min(offers[i].shared, most)) catch |e| return if (e == error.OutOfMemory) error.NoRoomInMemory else e;
         self.clock += 1;
         slot.used = self.clock;
         if (slot.spoiled or self.md.dev.copyFailed()) return error.GpuCommandFailed;
@@ -2566,6 +2570,33 @@ test "a mark whose state cannot be copied leaves nothing behind: its memory is l
     try std.testing.expect(md.dev.currentAllocatedSize() < before + (128 << 20));
 }
 
+test "without memory for one more mark a conversation goes on without it" {
+    const Full = struct {
+        dev: @import("gpu.zig").Device,
+        hp: struct {
+            pub fn gdnState(_: @This()) usize {
+                return 1 << 60;
+            }
+            pub fn histBytes(_: @This()) usize {
+                return 16;
+            }
+        } = .{},
+        pub fn copyState(_: *@This(), _: model.Recurrent, _: *const model.State) !void {}
+        pub fn copyRecurrent(_: *@This(), _: model.Recurrent, _: model.Recurrent) void {}
+    };
+    var md = Full{ .dev = try @import("gpu.zig").Device.init() };
+    var slot = Slot{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    defer slot.marks.deinit(gpa);
+    defer slot.st.ids.deinit(gpa);
+    try slot.st.ids.appendSlice(gpa, &.{ 1, 2, 3 });
+    try slot.mark(&md, false, 2, null);
+    try slot.mark(&md, true, 3, null);
+    try slot.markReply(&md);
+    try std.testing.expectEqual(@as(usize, 0), slot.marks.items.len);
+    // Not tried again at every token.
+    try std.testing.expectEqual(@as(usize, 3), slot.reply_mark);
+}
+
 /// A slot holding `ids`, with marks at `marks` and its own recurrent state, each filled with a byte of its own:
 /// a mark's its position, the slot's 0xff.
 fn forgetSlot(md: *model.Model, ids: []const u32, marks: []const usize) !Slot {
@@ -2799,6 +2830,27 @@ test "a request that names its slot runs there, with what another slot holds of 
     try std.testing.expectEqual(&s[1].?, try cache.acquire(&side, 1, 0));
     try std.testing.expectEqualSlices(u32, talk[0..8], s[1].?.st.ids.items);
     for (s[1].?.st.gdn.bytes()[0..md.hp.gdnState()]) |x| try std.testing.expectEqual(@as(u8, 0x77), x);
+}
+
+test "without memory for another slot's start the request ends as one without room, and that slot stays whole" {
+    var md = try forgetModel();
+    const talk = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var cache = try twoSlots(&md, &talk, &.{ 4, 8 });
+    defer freeSlots(&cache);
+    const s = &cache.slots;
+    s[1].?.st.ids.clearRetainingCapacity();
+    // A recurrent state of a size no device gives.
+    const nv = md.hp.nv;
+    md.hp.nv = 1 << 50;
+    try std.testing.expectError(error.NoRoomInMemory, cache.acquire(&talk, 1, 0));
+    md.hp.nv = nv;
+    try std.testing.expect(s[1].?.spoiled and !s[0].?.spoiled);
+    try std.testing.expectEqualSlices(u32, &talk, s[0].?.st.ids.items);
+    try expectMarks(&s[0].?, &.{ 4, 8 });
+    // The next request clears the slot, and copies there where there is memory again.
+    try cache.mend();
+    try std.testing.expectEqual(&s[1].?, try cache.acquire(&talk, 1, 0));
+    try expectCopied(&s[1].?, &md, &talk);
 }
 
 test "a side request under a conversation's opening runs in another slot with that opening copied, and the conversation stays whole" {
