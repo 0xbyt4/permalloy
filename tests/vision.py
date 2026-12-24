@@ -5,7 +5,7 @@
 Pictures made here go through `openmx tower` and through `Qwen4ExpVisionModel` holding the mmproj's tensors (as
 `openmx weights` decodes them), fed by the release's image processor within openmx's pixel bounds. Every row of every
 picture must point the way the reference's does: a cosine of 0.99 at least. They cover a picture taken as it is,
-one enlarged, one shrunk, and one under the least size.
+one enlarged, one shrunk, one under the least size, and one that its file says to turn.
 """
 
 import re
@@ -16,7 +16,7 @@ import tempfile
 
 import numpy as np
 import torch
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
@@ -80,9 +80,11 @@ def picture(w, h, seed):
 
 failures = 0
 with tempfile.TemporaryDirectory() as tmp:
-    for i, (w, h) in enumerate([(640, 480), (500, 375), (1700, 1100), (90, 61)]):
-        im = picture(w, h, i)
-        im.save(f"{tmp}/{i}.png")
+    for i, (w, h) in enumerate([(640, 480), (500, 375), (1700, 1100), (90, 61), (1000, 600)]):
+        exif = Image.Exif()
+        exif[0x0112] = 6 if i == 4 else 1  # 6: a camera held upright, its picture stored on its side
+        picture(w, h, i).save(f"{tmp}/{i}.png", exif=exif)
+        im = ImageOps.exif_transpose(Image.open(f"{tmp}/{i}.png")).convert("RGB")
         subprocess.run([binary, "tower", mmproj, f"{tmp}/{i}.png", f"{tmp}/{i}.rows", str(config.out_hidden_size)], check=True, capture_output=True)
         raw = open(f"{tmp}/{i}.rows", "rb").read()
         grid = struct.unpack("<II", raw[:8])
