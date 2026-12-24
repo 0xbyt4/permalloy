@@ -54,7 +54,7 @@ def user(text):
 SUM = [user("What is 17 * 23? Answer with just the number.")]
 
 status, r = request("GET", "/health")
-check("health", status == 200 and r == {"status": "ok"}, r)
+check("health", status == 200 and r["status"] == "ok" and isinstance(r["images"], bool), r)
 status, r = request("GET", "/v1/models")
 check("models", status == 200 and len(r["data"]) == 1 and r["data"][0]["id"], r)
 status, r = request("GET", "/v1/nothing")
