@@ -263,7 +263,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
     "prompt_tokens": 31,
     "completion_tokens": 120,
     "total_tokens": 151,
-    "prompt_tokens_details": {"cached_tokens": 0}
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 104}
   },
   "timings": {"cache_n": 0, "prompt_n": 31, "prompt_ms": 20.000, "prompt_per_second": 1550.000,
               "predicted_n": 121, "predicted_ms": 1100.000, "predicted_per_second": 110.000}
@@ -276,7 +277,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   not after a restart of the server.
 - `reasoning_content` is there only when the thought is not empty.
 - `content` is `null` when the reply has tool calls and no text.
-- `completion_tokens` does not count the token that ended the reply.
+- `completion_tokens` does not count the token that ended the reply. `reasoning_tokens` is the part of it that the
+  thought took, its closing `</think>` included.
 - `cached_tokens` is the number of prompt tokens that the server did not run again (see
   [Conversation slots](#conversation-slots)).
 - `draft_n`, `draft_n_accepted`, `draft_repeat_n` and `draft_repeat_n_accepted` are not OpenAI fields. They

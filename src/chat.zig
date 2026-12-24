@@ -199,6 +199,8 @@ pub const Parser = struct {
     reasoning: std.ArrayList(u8) = .empty,
     content: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(Call) = .empty,
+    /// The tokens of the thought, the one that ended it included.
+    thought: usize = 0,
     /// A stop sequence ended the content.
     stopped: bool = false,
     mode: enum { reasoning, content, call },
@@ -227,6 +229,7 @@ pub const Parser = struct {
     }
 
     pub fn feed(p: *Parser, token: u32) !void {
+        p.thought += @intFromBool(p.mode == .reasoning);
         const text = switch (p.mode) {
             // In a call only its end is a mark, and the start of another once its function is whole: any other is text of
             // a value (a file about this format, say).
@@ -808,6 +811,7 @@ test "parse: a thought, an answer and two calls, the parameters typed by the sch
         \\[{"type": "function", "function": {"name": "read", "parameters": {"properties": {"path": {"type": "string"}, "n": {"type": "integer"}, "all": {"type": "boolean"}}}}}]
     , &.{}, true, true);
     try std.testing.expectEqualStrings("plan", p.reasoning.items);
+    try std.testing.expectEqual("\n plan \n".len + 1, p.thought);
     try std.testing.expectEqualStrings("Reading.", p.content.items);
     try std.testing.expectEqual(@as(usize, 2), p.calls.items.len);
     try std.testing.expectEqualStrings("read", p.calls.items[0].name);
