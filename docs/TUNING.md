@@ -45,17 +45,17 @@ These variables set the same values that the `fast` profile sets. In the bench b
 | Variable | Default | What it does | Output | `fast` |
 |---|---|---|---|---|
 | `OPENMX_REPACK` | unset | Quantizes weights again at load. The value is `class=type` pairs separated by commas, for example `out=q4_1`. The classes are `hcup`, `hcdown`, `shexp`, `router`, `kv`, `idx`, `out` (the output head), `qkv` and `ssm` (linear attention), `q` and `attnout` (full attention). The type `i4` is the engine's own: 128 weights share one scale, and the matrix units read its 4-bit integers as they are. `i4s` is the same with a scale for each 32 weights. | lossy | `out=q4_1`, or nothing where `OPENMX_SCREEN` and `OPENMX_HEAD_SCREEN` are in effect |
-| `OPENMX_LAYER_PICKS` | unset | The experts per token by layer, the first entry that fits: `17:4,*:6` is 4 in layer 17 and 6 in the others. Forwards of up to 8 rows; a prompt's chunks keep the model's. | lossy |
+| `OPENMX_LAYER_PICKS` | unset | The experts per token by layer, the first entry that fits: `17:4,*:6` is 4 in layer 17 and 6 in the others. Forwards of up to 8 rows; a prompt's chunks keep the model's. | lossy | - |
 | `OPENMX_LENIENT` | 1 | The share of the draft head's probability that a draft is held to when it is accepted. 1 is exact; a lower value accepts more drafts. It wins over `--accept`, the option of both builds for the `fast` profile. See [Lenient acceptance](#lenient-acceptance). | lossy below 1 | 1, or the value of `--accept` |
 | `OPENMX_LENIENT_REPEAT` | 0 | A draft that continues a repeat of this many tokens or more is held to the exact rule, whatever `OPENMX_LENIENT` says. 0: never. | exact (it limits `OPENMX_LENIENT`) | 16 |
 | `OPENMX_BEND` | unset | As `--bend`, over which it wins. `k`: a row draws from the distribution nearest the draft's that gives no candidate more than `k` times, or less than 1/`k` of, its chance under the model. The draft is then held to it by the exact rule. | lossy | - |
 | `OPENMX_BEND_BELOW` | 1; 0.7 with `--bend` | The bend acts only on rows whose best candidate has less than this chance. With 0.7, digits and copied text keep the model's own distribution. 1: on every row. | limits them | - |
 | `OPENMX_KEEP_REPEATS` | 2 | Under a bend, a candidate that would go on as the text did after the same last tokens, this many, keeps the model's own chance: the draft head likes a repeat more than the model does. 0: none does. | limits them | - |
-| `OPENMX_LENIENT_TV` | unset | The most that a lenient row's draw may differ from the model's own distribution (total variation distance, 0 to 1). The lenient rule moves exactly as much probability as it adds to the chance that a draft stands; this caps that added chance on every row. Unset: no cap. When set, every lenient row draws one random number, so a run is not draw for draw the same as one without it, even at a large cap. | lossy, by at most this much a row (it limits `OPENMX_LENIENT`) | unset |
-| `OPENMX_MX` | unset | Weights that run on `mx_matvec` and `mx_hc` in forwards of 1 to 8 rows, where the matrix units multiply the weight's own 4-bit to 8-bit integers. `auto`: the weights, by row count, that ran faster so on an M5 Pro. `all`: every weight outside the expert banks that has a packed layout. Else: parts of weight names, separated by commas, where the part `auto` is the `auto` list (`none`: no weight has this name, so none). The load packs a copy of each weight with the same values, beside the original: 1.7 GB for the 35B model. Needs matrix units and Metal 4.1 (macOS 27); without them the engine uses `OPENMX_TILE` and the plain matvec, without a message. | not bit-identical to `exact`: the numbers add up in another order, and an activation keeps about 22 bits. Mean KL 7e-8 from the plain matvec with `all` (592 rows of logits, no best token changed). A row's result does not depend on the number of rows as long as the same weights are packed (tests/quants.zig) | `auto` |
-| `OPENMX_BANK` | unset | A row count. Decode forwards of that many rows and more read each expert once for all the rows that picked it, off a packed copy of the IQ2 and IQ3 expert banks (`kernels/mx_bank.h`, `mx_bank.metal`), which the matrix units multiply. The copy lies beside the file's banks (about 12 GB). `0`: no forward. | the activations enter as halfs: a product differs by up to 3e-4 of its size |
-| `OPENMX_BANK_IQ2` | as `OPENMX_BANK` | The row count for the IQ2 banks alone, if `OPENMX_BANK` is set. | as `OPENMX_BANK` |
-| `OPENMX_BANK_SPLIT_PAIR`, `OPENMX_BANK_SPLIT` | `8` (`4` for `iq2_s` at 8 rows), `4` | The simdgroups that share a row of the packed gate and up banks, and of the packed down banks. | sums in another order |
+| `OPENMX_LENIENT_TV` | unset | The most that a lenient row's draw may differ from the model's own distribution (total variation distance, 0 to 1). The lenient rule moves exactly as much probability as it adds to the chance that a draft stands; this caps that added chance on every row. Unset: no cap. When set, every lenient row draws one random number, so a run is not draw for draw the same as one without it, even at a large cap. | lossy, by at most this much a row (it limits `OPENMX_LENIENT`) | - |
+| `OPENMX_MX` | unset | Weights that run on `mx_matvec` and `mx_hc` in forwards of 1 to 8 rows, where the matrix units multiply the weight's own 4-bit to 8-bit integers. `auto`: the weights, by row count, that ran faster so on an M5 Pro. `all`: every weight outside the expert banks that has a packed layout. Else: parts of weight names, separated by commas, where the part `auto` is the `auto` list (`none`: no weight has this name, so none). The load packs a copy of each weight with the same values, beside the original: 1.3 GB in the `fast` profile. Needs matrix units and Metal 4.1 (macOS 27); without them the engine uses `OPENMX_TILE` and the plain matvec, without a message. | not bit-identical to `exact`: the numbers add up in another order, and an activation keeps about 22 bits. Mean KL 7e-8 from the plain matvec with `all` (592 rows of logits, no best token changed). A row's result does not depend on the number of rows as long as the same weights are packed (tests/quants.zig) | `auto` |
+| `OPENMX_BANK` | unset | A row count. Decode forwards of that many rows and more read each expert once for all the rows that picked it, off a packed copy of the IQ2 and IQ3 expert banks (`kernels/mx_bank.h`, `mx_bank.metal`), which the matrix units multiply. The copy lies beside the file's banks (about 12 GB). `0`: no forward. | the activations enter as halfs: a product differs by up to 3e-4 of its size | - |
+| `OPENMX_BANK_IQ2` | as `OPENMX_BANK` | The row count for the IQ2 banks alone, if `OPENMX_BANK` is set. | as `OPENMX_BANK` | - |
+| `OPENMX_BANK_SPLIT_PAIR`, `OPENMX_BANK_SPLIT` | `8` (`4` for `iq2_s` at 8 rows), `4` | The simdgroups that share a row of the packed gate and up banks, and of the packed down banks. | sums in another order | - |
 | `OPENMX_TILE` | unset | Parts of weight names, separated by commas. The matvec of these weights runs on the `dense_tile` kernel, which rounds the activations to halfs. Only on GPUs with matrix units (M5). | lossy (half activations; mean KL 1.3e-3 from the plain matvec over 643 rows of logits, 2 best tokens changed) | `attn_qkv_gate,attn_q.,output.weight` |
 | `OPENMX_TILE_MIN` | 1 | The smallest number of rows of a forward that uses `dense_tile` for the `OPENMX_TILE` weights. | lossy with `OPENMX_TILE` (it decides which forwards use `dense_tile`) | 3 |
 | `OPENMX_ROWS` | unset | Row counts separated by commas. Decode forwards run these row counts in turn (the token and its drafts). | exact | 8 |
@@ -83,12 +83,23 @@ The packed weights change the logits by rounding only. The `exact` profile does 
 promises the results of the plain matvec. The other parts change only how many drafts
 run and where they come from; the engine verifies every draft.
 
+The product build uses `screen.proj` too, where it lies in the kernels' folder. Only another name (`OPENMX_SCREEN_FILE`)
+needs the bench build. The repository holds neither the file nor a tool that writes the output head's inputs, from which
+`tools/screen_file.py` makes it.
+
 ### Lenient acceptance
 
-By default the engine accepts drafts by the exact rule. `--accept 0.5` made replies faster: 192.3 tok/s against 172.0 tok/s
+By default the engine accepts drafts by the exact rule. `--accept 0.5` made replies faster (measured 2026-12-22): 192.3 tok/s against 172.0 tok/s
 with the exact rule, on prose and code (24 replies a side, trained draft head, M5 Pro). On 121 tasks with checkable answers
 it solved 85 and the exact rule 92; on the 39 extraction tasks among them it solved 22 and the exact rule 30. This does not
 prove harm, but the lenient rule was not shown harmless, so you must ask for it.
+
+### Bending towards the drafts
+
+`--bend 4` made replies 5.5% faster (standard error 1.4) on 32 prompts of mixed kinds and 3.7% (2.2) on code, against the
+exact rule (M5 Pro, 2026-12-23). On 243 tasks with checkable answers, written out in free text, it
+solved 158 and the exact rule 159. That rules out a loss of more than about 7 points, not a smaller one. Long thoughts and
+tool calls were not tested. Use it in place of `--accept`, not beside it: the two were not measured together.
 
 ## Bench-only variables
 

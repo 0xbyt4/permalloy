@@ -27,9 +27,11 @@ https://github.com/ddalcu/mlx-serve
 Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
-The GGUF reader (`src/gguf.zig`), the block decoders (`kernels/blocks/*.h`) and
-the matvec kernels (`kernels/matvec.h`) are lifted or ported from mlx-serve's
-GGUF backend, as are the pieces listed under llama.cpp and oMLX below.
+The GGUF reader (`src/gguf.zig`), the CPU decoders (`src/quants.zig`), the block
+decoders (`kernels/quant.h`, `kernels/blocks/*.h`) and the matvec kernels
+(`kernels/matvec.h`) are lifted or ported from mlx-serve's GGUF backend, as are
+the pieces listed under llama.cpp and oMLX below. `kernels/moe_gather.metal`
+follows its gather kernels.
 
 --------------------------------------------------------------------------------
 llama.cpp
@@ -40,7 +42,7 @@ Licensed under the MIT License.
 `src/iq_tables.zig` and `kernels/tables/*.h` are generated from
 ggml/src/ggml-common.h, `src/quants.zig` is a port of the reference
 dequantization in ggml/src/ggml-quants.c, and `tests/fixtures/*.bin` hold ggml's
-own dequant output.
+own dequant output. `kernels/simd_mm.h` follows llama.cpp's `mul_mm` kernel.
 
 --------------------------------------------------------------------------------
 oMLX, by jundot

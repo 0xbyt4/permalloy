@@ -4,8 +4,8 @@ openmx is an inference engine for one model, Qwen4-35B-A3B, on Apple Silicon Mac
 It serves an OpenAI-compatible chat completions API on your own machine.
 
 openmx is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License).
-openmx adds speed work to it: a `fast` profile, wide copy rounds, and speculative sampling of
-drafts above temperature 0. It also adds fixes in the API and in image handling.
+openmx adds speed work to it: a `fast` profile, expert banks and weights packed for the M5's matrix units, wide copy
+rounds, and speculative sampling of drafts above temperature 0. It also adds fixes in the API and in image handling.
 [NOTICE](NOTICE) lists it and the other work that openmx uses.
 
 - Zig and Metal on the system frameworks only. There is no Python, MLX or llama.cpp at run time.
@@ -24,8 +24,8 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
 - The Xcode Command Line Tools, for the system frameworks and the linker.
   [docs/BUILD.md](docs/BUILD.md) tells how to install Zig.
 - About 57.4 GB of free disk space for the model files.
-- Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB. This number will be
-  measured again; see [Measurements](#measurements).
+- Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB; see
+  [Measurements](#measurements). No smaller Mac was tried.
 
 ## Quick start
 
@@ -55,7 +55,7 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
    ```
 
    The server listens on 127.0.0.1 only. Wait until the model is loaded. On our test machine, this took
-   25 to 26 seconds. Until then, the API answers 503.
+   14 to 25 seconds. Until then, the API answers 503.
 
 4. Send one request:
 
@@ -65,7 +65,15 @@ drafts above temperature 0. It also adds fixes in the API and in image handling.
        -d '{"messages":[{"role":"user","content":"Write a haiku about the sea."}],"max_tokens":512}'
    ```
 
+The model thinks before it answers: the thought comes in `reasoning_content` and counts against `max_tokens`. Send
+`"reasoning_effort":"off"` for an answer without one.
+
 [docs/API.md](docs/API.md) describes the endpoints and the request fields.
+
+### Use it from another program
+
+Give an OpenAI client the base URL `http://127.0.0.1:8080/v1` and any API key; the server reads neither the key nor the
+`model` field. A container or another computer cannot reach the server, because it listens on 127.0.0.1 only.
 
 ## The model files
 
@@ -105,31 +113,40 @@ this:
    agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
    the best 32 scored again. It uses the file's head for the ids of the conversation that
    are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
-2. Wide copy rounds take the logits of their rows from the chunk path. They run only on GPUs with matrix units.
+2. Wide copy rounds (text that the model gives back, up to 256 rows at a time) take the logits of their rows from the chunk
+   path. They run only on GPUs with matrix units.
 3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
    weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
    these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
-   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.7 GB of
+   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.3 GB of
    memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
-4. On GPUs with matrix units, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
+4. On GPUs with matrix units and Metal 4.1, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
    order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
    activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
    logits. Smaller forwards and prompts keep their precision.
 
-The other parts of the `fast` profile change only how many drafts run and where they come from. One of them is a
-draft head trained for the pack, if its file is beside the weights ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)). The engine
-verifies every draft.
+The other parts of the `fast` profile change only how many drafts run and where they come from. The engine verifies every
+draft.
 
 Both profiles accept a draft by the exact rule, so drafts do not change the output distribution. `--accept` with a value
 below 1 selects a lenient rule for the `fast` profile: more drafts stand and replies are faster, but the output
 distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
 
-All numbers in [Measurements](#measurements) use the
-`fast` profile. [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
+[docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
 Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
 them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
+
+### Files that make it faster
+
+The `fast` profile runs without these files. You make them with the tools in `tools/`; the repository does not hold them.
+
+| File | Where | What it gives | Output |
+|---|---|---|---|
+| the trained draft head, `<pack>.head` | beside the weights; found on its own | 2 to 4% more tokens a second, more in some languages ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)) | not changed |
+| the dense weights at 4.3 bits, `*.owt` | anywhere; named with `--weights` | about 5% more ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)) | lossy |
+| the coarse output head, `screen.proj` | in the `kernels` folder; found on its own | 0.3 ms less a forward, of about 12 ([docs/TUNING.md](docs/TUNING.md#profile-settings), `OPENMX_SCREEN_FILE`) | lossy: a mean total variation distance of 2.0e-4 a token |
 
 ## Options
 
@@ -160,13 +177,27 @@ The server makes one reply at a time. Other requests wait.
 
 ## Measurements
 
-We measured openmx on one machine only:
+All numbers come from one machine, an M5 Pro with 20 GPU cores and 48 GB, on macOS 27, with the model
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, the BF16 n-gram table and the `fast` profile. They are true only under the conditions given.
 
-- Machine: M5 Pro, 48 GB, macOS 27
-- Date: 2026-12-20
-- Model: Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with the BF16 n-gram table and the vision tower
-- Profile: `fast`, with the lenient acceptance rule at 0.5, which was the default at that time (now `--accept 0.5`). With
-  the exact rule, today's default, replies are slower ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance))
+### 2026-12-23, exact draft acceptance (the default)
+
+Bench build, with the trained draft head and `screen.proj`. The replies: 16 fixed prompts (English questions, questions
+that are not in English, code, prose), up to 450 tokens each, at temperature 1, `top_p` 0.95 and `top_k` 20. The rate is all
+tokens over all decode time.
+
+| What | Result |
+|---|---|
+| Replies | 159.6 tok/s (two runs: 158.9 and 160.3) |
+| of these: prose, not English, English, code | 143, 148, 153 and 205 tok/s |
+| Replies with `--weights` | 167.1 tok/s (two runs: 164.6 and 169.5) |
+| Replies with `--weights` and `--bend 4` | 177.3 tok/s (one run) |
+| Prompt read, 13,707 tokens | 2,377 to 2,391 tok/s (two runs, earlier build of the same day) |
+| Model load, with `--no-warm` | 14.2 to 24.7 s (12 starts) |
+
+### 2026-12-20, `--accept 0.5`
+
+An older build with the lenient rule, which was the default at that time.
 
 | What | Result |
 |---|---|
@@ -174,37 +205,17 @@ We measured openmx on one machine only:
 | Answers | 111 to 114 tok/s |
 | API chat requests with tool calls | 122 to 150 tok/s |
 | An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
-| Prompt read | about 2,000 tok/s (prompt length not recorded; to be measured again, see below) |
-| Model load | 25 to 26 s |
-| Memory footprint | 24.4 GB (context size and slot count not recorded; to be measured again, see below) |
+| Memory footprint | 24.4 GB (context size and slot count not recorded) |
 | An internal set of 30 hard single-answer tasks | 29 of 30, on two seeds |
 
-We did not measure:
-
-- any other Mac, or a Mac with less memory
-- the Q8_0 n-gram table
-- any other model or quant
-- the `exact` profile
-
-These numbers are true only under the conditions above. The record of these runs does not say whether the
-engine's extra timing pass (`OPENMX_TIMING`) was on. We will measure again on the release build before the
-first release.
-
-Two rows of the table do not give all the conditions that change them. Before the first release, we will
-measure them again on the release build and give these conditions with each number:
-
-- Prompt read: the prompt length in tokens, the profile, and the quant of the weights. The read speed
-  depends on the prompt length: a short prompt pays a fixed cost for each forward, a long one does not.
-- Memory footprint: the context size (`--ctx`), the number of slots (`--slots`), the profile, the quant of
-  the weights, whether the vision tower is loaded, and the counter that was read (footprint or resident
-  size). The `fast` profile keeps a 2-bit copy of the output head (or a repacked one) and packed copies of the large weights, and the context and slots set the size of the
-  caches.
+We did not measure any other Mac or memory size, the Q8_0 n-gram table, any other model or quant, or the speed of
+the `exact` profile.
 
 To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
-speed for five public workloads: prose, code, a tool call that copies a file, a long context, and a turn that
-thinks, explains and calls a tool. The table
-above was not made with this tool: it came from earlier runs with other prompts. Thus a result of
-`bench/bench.py` and a row of the table are not directly comparable. To compare two machines or two builds,
+speed for six public workloads: prose, code, a tool call that copies a file, a long context, a turn that
+thinks, explains and calls a tool, and three turns of a coding agent. The tables
+above were not made with this tool but with other prompts. Thus a result of
+`bench/bench.py` and a row of the tables are not directly comparable. To compare two machines or two builds,
 run `bench/bench.py` on each with the same options.
 
 ## Tests
@@ -214,6 +225,7 @@ These tests do not need a model file. [docs/TESTING.md](docs/TESTING.md) has the
 ```sh
 ./build.sh test      # unit tests
 ./build.sh kernels   # every quant type on the GPU against the CPU reference
+./build.sh check     # both, the two builds and the Python tests; one summary line
 ```
 
 ## Layout
@@ -221,8 +233,10 @@ These tests do not need a model file. [docs/TESTING.md](docs/TESTING.md) has the
 ```
 src/       the engine and the API
 kernels/   Metal sources; the engine compiles them when it starts (it reads them from beside the binary)
-tests/     kernel tests and the scripts that need a model
-docs/      build, models, API, tuning, sandbox and testing guides
+tests/     kernel tests, checks in Python and the scripts that need a model
+tools/     Python tools that make the files under "Files that make it faster"
+sandbox/   profiles for `sandbox-exec`
+docs/      guides: build, models, API, tuning, hardware, sandbox and testing
 bench/     a measurement tool for any OpenAI-compatible server
 ```
 

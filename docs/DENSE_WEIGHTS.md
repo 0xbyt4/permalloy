@@ -11,7 +11,15 @@ many bytes, and nothing is lost. Small weights at 16 or 32 bits (the router, the
 The shared expert stays too, unless `--shared-expert` is given: it saves a tenth of a millisecond a forward and costs as much
 as the hyper-connections, which save three times that.
 
+## What it gives
+
+167.1 tok/s against 159.6 with the pack's own weights: 16 fixed prompts, two runs each, a step 13.1 ms and not 13.8 (M5 Pro,
+48 GB, 2026-12-23; the conditions are those of the [README](../README.md#measurements)). `--weights` needs the `fast` profile.
+
 ## Steps
+
+You need the bench build and Python 3 with `numpy`.
+
 
 1. Texts, as a JSON list of lists of 1025 ids. 48 texts of several kinds did 15 to 25% better than 12, by the output's
    error on texts left out.
@@ -33,6 +41,9 @@ as the hyper-connections, which save three times that.
    not the pack: use it only with the model it was made from.
 
 ## What it costs
+
+On 2,304 rows of hard tasks with checkable answers 82.2% were right against 82.9% (standard error 0.6): no loss shown, and a
+small one not ruled out. The table is the finer measure.
 
 The change of the loss (-log p a token, standard error in brackets) on 16 texts of 768 scored tokens each, none of them
 among the texts above: ten that people wrote (manuals, source code, prose in two languages) and six that the model wrote.
