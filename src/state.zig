@@ -1,8 +1,9 @@
 //! Conversation slots and the prefix cache. A request runs in the slot that already holds the longest stretch of its
 //! prompt. The per-token histories (attention keys and values, QSA keys) are append-only, so cutting them back is
 //! free; the recurrent state (GatedDeltaNet, the n-gram conv's window) is not, so a slot keeps marks of it (copies
-//! the GPU makes: tens of megabytes each): one
-//! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where a retry
+//! the GPU makes: tens of megabytes each): one about
+//! every `interval` tokens (`marks_most` at most), one near the end of its first prompt (`Mark.opening`), and two near
+//! the end of its last. One of these sits a token before the end, where a retry
 //! picks up, or a next turn whose client changed the reply it sends back (dropped or edited the thought). A client
 //! that sends the reply back as it came, thought included, needs no mark there: through the chat endpoint the
 //! rendered turn matched the tokens it was generated as, and the next turn read none of the reply again. The other
@@ -22,6 +23,9 @@ const tail = 256;
 /// Tokens of a reply between two of its marks, of which a slot keeps the last two: a follow-up that drops or changes
 /// the reply's last tokens picks up from the nearest rather than reading the whole reply again.
 const reply_interval = 1024;
+/// The most marks a slot keeps along its conversation (`Slot.lasting`), beside the opening's, two near the prompt's end
+/// and the reply's two.
+const marks_most = 16;
 /// The shortest run of tokens that must repeat for the tokens after its earlier occurrence to be drafted, and how far
 /// back the search looks.
 const copy_match = 3;
@@ -58,7 +62,16 @@ const Mark = struct {
     periodic: bool,
     /// Made while a reply was decoded (`reply_interval`).
     reply: bool = false,
+    /// The first mark near a prompt's end since the slot was empty: `tail` tokens before the end of a conversation's
+    /// first prompt, or its last token. It stays: what later requests share with the conversation when they change all
+    /// that came after (a client that shortens a long chat, a new chat under the same system prompt and tools).
+    opening: bool = false,
     state: model.Recurrent,
+
+    /// One of those along the conversation, not near an end.
+    fn lasting(m: Mark) bool {
+        return m.periodic and !m.reply;
+    }
 };
 
 pub const Slot = struct {
@@ -69,6 +82,8 @@ pub const Slot = struct {
     spoiled: bool = false,
     /// When a request last ran here.
     used: u64 = 0,
+    /// Tokens between the marks along the conversation, as the last prompt was read with (`Cache.interval`).
+    interval: usize = std.math.maxInt(usize),
     /// Where the reply's last mark went, or its prompt ended.
     reply_mark: usize = 0,
     /// Decoding: the tokens the MTP head drafted behind the last one taken, which the last forward ran too, and how
@@ -155,8 +170,9 @@ pub const Slot = struct {
 
     /// Runs the next tokens of `prompt` the slot does not hold yet, one forward's worth: false once it holds them
     /// all, the last forward's logits (its last row's) the first new token's.
-    pub fn prefill(self: *Slot, md: *model.Model, prompt: []const u32, interval: usize) !bool {
+    pub fn prefill(self: *Slot, md: anytype, prompt: []const u32, interval: usize) !bool {
         const at = self.st.ids.items.len;
+        self.interval = interval;
         if (at == prompt.len) {
             self.reply_mark = at;
             return false;
@@ -1020,11 +1036,16 @@ pub const Slot = struct {
         if (self.marks.items.len > 0 and self.marks.getLast().pos == pos) return;
         // The marks near the end of the prompt before have served: the older one's memory goes to this one.
         var near: usize = 0;
-        for (self.marks.items) |old| near += @intFromBool(!old.periodic);
-        const reused = if (!periodic and near >= 2) for (self.marks.items, 0..) |old, i| {
-            if (!old.periodic) break self.marks.orderedRemove(i).state;
-        } else null else null;
-        const m = Mark{ .pos = pos, .periodic = periodic, .state = reused orelse try .init(md) };
+        var oldest: usize = 0;
+        var opened = false;
+        for (self.marks.items, 0..) |old, i| {
+            opened = opened or old.opening;
+            if (old.periodic or old.opening) continue;
+            if (near == 0) oldest = i;
+            near += 1;
+        }
+        const reused = if (periodic) self.thin(pos, marks_most - 1) else if (near >= 2) self.retire(oldest, pos) else null;
+        const m = Mark{ .pos = pos, .periodic = periodic, .opening = !periodic and !opened and near == 0, .state = reused orelse try .init(md) };
         errdefer m.state.deinit();
         if (state) |from| md.copyRecurrent(m.state, from) else try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
@@ -1035,16 +1056,65 @@ pub const Slot = struct {
     pub fn markReply(self: *Slot, md: anytype) !void {
         const pos = self.st.ids.items.len;
         var replies: usize = 0;
-        for (self.marks.items) |m| replies += @intFromBool(m.reply);
-        const reused = if (replies >= 2) for (self.marks.items, 0..) |m, i| {
-            if (m.reply) break self.marks.orderedRemove(i).state;
-        } else null else null;
+        var oldest: usize = 0;
+        for (self.marks.items, 0..) |m, i| {
+            if (!m.reply) continue;
+            if (replies == 0) oldest = i;
+            replies += 1;
+        }
+        const reused = if (replies >= 2) self.retire(oldest, pos) else null;
         // Periodic: the prompt-end marks' reuse in `mark` leaves it be.
         const m = Mark{ .pos = pos, .periodic = true, .reply = true, .state = reused orelse try .init(md) };
         errdefer m.state.deinit();
         try md.copyState(m.state, &self.st);
         try self.marks.append(gpa, m);
         self.reply_mark = pos;
+    }
+
+    /// Mark `i` has served near an end, a new one at `pos` taking its place: its memory, for the new one. Where the
+    /// marks along the conversation left a gap of `interval` before it (tokens that a reply brought, which no prompt
+    /// forward ends in), it stays as one of them instead.
+    fn retire(self: *Slot, i: usize, pos: usize) ?model.Recurrent {
+        const m = &self.marks.items[i];
+        var before: usize = 0;
+        for (self.marks.items[0..i]) |old| if (old.lasting() or old.opening) {
+            before = old.pos;
+        };
+        if (m.pos - before < self.interval) return self.marks.orderedRemove(i).state;
+        m.periodic = true;
+        m.reply = false;
+        return self.thin(pos, marks_most);
+    }
+
+    /// With more than `most` marks along the conversation, takes out the one whose neighbours lie closest together
+    /// (`pos`: the mark to come), for its memory.
+    fn thin(self: *Slot, pos: usize, most: usize) ?model.Recurrent {
+        const marks = self.marks.items;
+        var count: usize = 0;
+        var least: usize = std.math.maxInt(usize);
+        var at: usize = 0;
+        for (marks, 0..) |m, i| {
+            if (!m.lasting()) continue;
+            count += 1;
+            const gap = (if (i + 1 < marks.len) marks[i + 1].pos else pos) - (if (i > 0) marks[i - 1].pos else 0);
+            if (gap < least) {
+                least = gap;
+                at = i;
+            }
+        }
+        return if (count > most) self.marks.orderedRemove(at).state else null;
+    }
+
+    /// The last mark at or before `keep` tokens, for a copy of the slot to start from: 0 without one. Tokens past a wide
+    /// round's saved state are not settled yet.
+    fn markBefore(self: *const Slot, keep: usize) usize {
+        const limit = @min(keep, self.wide_from orelse keep);
+        var pos: usize = 0;
+        for (self.marks.items) |m| {
+            if (m.pos > limit) break;
+            pos = m.pos;
+        }
+        return pos;
     }
 
     /// This slot as `from` stood at its last mark at or before `keep` tokens (none: no tokens), `from` left whole: the
@@ -1056,12 +1126,11 @@ pub const Slot = struct {
             m.state.deinit();
         }
         self.marks.clearRetainingCapacity();
-        // Tokens past a wide round's saved state are not settled yet.
-        const limit = @min(keep, from.wide_from orelse keep);
+        const limit = from.markBefore(keep);
         var last: ?Mark = null;
         for (from.marks.items) |m| {
             if (m.pos > limit) break;
-            const copy = Mark{ .pos = m.pos, .periodic = m.periodic, .reply = m.reply, .state = try .init(md) };
+            const copy = Mark{ .pos = m.pos, .periodic = m.periodic, .reply = m.reply, .opening = m.opening, .state = try .init(md) };
             errdefer copy.state.deinit();
             md.copyRecurrent(copy.state, m.state);
             try self.marks.append(gpa, copy);
@@ -2595,6 +2664,87 @@ test "a side request under a conversation's opening runs in another slot with th
     const retry = talk[0..30].* ++ [_]u32{ 80, 81 };
     try std.testing.expectEqual(&s[0].?, try cache.acquire(&retry, null, 0));
     try std.testing.expectEqualSlices(u32, talk[0..16], s[0].?.st.ids.items);
+}
+
+/// A model for the marks that `prefill` and `next` make, without a state: what a forward adds are its tokens.
+const Reader = struct {
+    hp: @FieldType(RH.Fake, "hp") = .{},
+    dev: RH.Fake.Dev = .{},
+    read_rows: usize = 24,
+    chunk_rows: usize = 8192,
+    slots: usize = model.slots,
+    whole_head: bool = false,
+    pub fn forward(_: *Reader, st: *model.State, ids: []const u32, _: usize, _: bool) !void {
+        try st.ids.appendSlice(gpa, ids);
+        st.cur = @intCast(@min(ids.len, model.slots) - 1);
+    }
+    pub fn kept(_: *Reader) model.Recurrent {
+        return .{ .gdn = .{ .id = null }, .hist = .{ .id = null } };
+    }
+    pub fn copyState(_: *Reader, _: model.Recurrent, _: *const model.State) !void {}
+    pub fn copyRecurrent(_: *Reader, _: model.Recurrent, _: model.Recurrent) void {}
+    pub fn loadWide(_: *Reader, _: *model.State, _: model.Recurrent) void {}
+
+    /// Reads a prompt of `n` tokens, then a reply of `reply` tokens, with the marks each makes.
+    fn turn(md: *Reader, slot: *Slot, n: usize, reply: usize, interval: usize) !void {
+        const prompt = try gpa.alloc(u32, n);
+        defer gpa.free(prompt);
+        @memset(prompt, 1);
+        while (try slot.prefill(md, prompt, interval)) {}
+        for (0..reply) |_| {
+            if (slot.st.ids.items.len >= slot.reply_mark + reply_interval) try slot.markReply(md);
+            try slot.st.ids.append(gpa, 1);
+        }
+    }
+};
+
+test "a long conversation keeps the mark at its opening, and no gap much over the interval where replies went past it" {
+    var md: Reader = .{};
+    for ([_][2]usize{ .{ 600, 900 }, .{ 3000, 200 }, .{ 100, 30 }, .{ 20_000, 100 }, .{ 40, 6000 } }) |step| {
+        const reply, const result = step;
+        var slot = Slot{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+        defer slot.marks.deinit(gpa);
+        defer slot.st.ids.deinit(gpa);
+        const first = 11_000;
+        try md.turn(&slot, first, reply, 8192);
+        // The first prompt's: whatever comes later, a request that shares it all but its last `tail` tokens has it.
+        const opening = slot.markBefore(first - tail);
+        try std.testing.expect(opening > first - tail - model.gdn_block);
+        while (slot.st.ids.items.len + result + reply <= model.default_ctx) {
+            try md.turn(&slot, slot.st.ids.items.len + result, reply, 8192);
+            try std.testing.expectEqual(opening, slot.markBefore(first - tail));
+            var before: usize = 0;
+            for (slot.marks.items) |m| {
+                try std.testing.expect(m.pos > before);
+                // A reply keeps a mark each `reply_interval`; what has no mark is less than two of these more.
+                try std.testing.expect(m.pos - before <= 8192 + @max(result, 2 * reply_interval) + reply_interval);
+                before = m.pos;
+            }
+            try std.testing.expect(slot.marks.items.len <= marks_most + 5);
+        }
+    }
+}
+
+test "marks along a conversation stop at marks_most, spread over it, and those near its ends stay" {
+    var md: Reader = .{};
+    var slot = Slot{ .st = .{ .gdn = undefined, .hist = undefined, .kv_k = undefined, .kv_v = undefined, .idx_k = undefined, .idx_b = undefined, .far = undefined } };
+    defer slot.marks.deinit(gpa);
+    defer slot.st.ids.deinit(gpa);
+    try md.turn(&slot, 700, 10, 512);
+    while (slot.st.ids.items.len < 100_000) {
+        try md.turn(&slot, slot.st.ids.items.len + 700, 10, 512);
+        const all = slot.st.ids.items.len;
+        var count: usize = 0;
+        var before: usize = 0;
+        for (slot.marks.items) |m| {
+            count += @intFromBool(m.lasting());
+            try std.testing.expect(m.pos - before <= @max(2048, all / 3));
+            before = m.pos;
+        }
+        try std.testing.expect(count <= marks_most);
+        // The last prompt's end.
+        try std.testing.expect(all - before <= 11);
+    }
 }
 
 test "a prompt's last tokens read by decode forwards: the logits once, a mark a token before the end and at the interval, each the state of the tokens ahead of it" {
