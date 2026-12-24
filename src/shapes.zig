@@ -160,6 +160,8 @@ fn expect(f: *const gguf.File, prefix: []const u8, wants: []const Want) !void {
         };
         const n = std.mem.indexOfScalar(u64, &want.dims, 0) orelse want.dims.len;
         if (t.n_dims == n and std.mem.eql(u64, t.dims[0..n], want.dims[0..n])) continue;
+        // `loadParams` copies a conv's kernel as plain floats, taps first: [taps, 1, channels] is the same to it.
+        if (std.mem.endsWith(u8, name, "conv1d.weight") and t.n_dims == 3 and t.dims[1] == 1 and t.dims[0] == want.dims[0] and t.dims[2] == want.dims[1]) continue;
         say("unsupported model: tensor {s} is {any}, its metadata makes it {any}\n", .{ name, t.dims[0..t.n_dims], want.dims[0..n] });
         return error.UnsupportedModel;
     }
@@ -260,6 +262,11 @@ test "the pack's own shapes pass, with and without its MTP head and with the emb
     defer f.deinit();
     var hp = try model.Hparams.read(&f);
     try std.testing.expect(hp.mtp and hp.layers == 40);
+    try tensors(&f, hp);
+    // Some converters keep a conv's middle dimension.
+    const conv = f.tensors.getPtr("blk.0.ssm_conv1d.weight").?;
+    conv.dims = .{ 4, 1, 8192, 1 };
+    conv.n_dims = 3;
     try tensors(&f, hp);
     // Left off, the head's block is not looked at.
     try std.testing.expect(f.tensors.orderedRemove("blk.40.nextn.eh_proj.weight"));
