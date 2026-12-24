@@ -1454,7 +1454,7 @@ fn parseBody(a: std.mem.Allocator, body: []const u8) !union(enum) { ok: Value, b
     var at: Place = .{};
     const root = parseJson(a, body, &at) catch |e| again: {
         if (e == error.OutOfMemory) return error.OutOfMemory;
-        if (try mendSurrogates(a, body)) |mended| {
+        if (try chat.mendSurrogates(a, body)) |mended| {
             if (parseJson(a, mended, &at)) |v| break :again v else |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory;
         }
         return .{ .bad = try std.fmt.allocPrint(a, "request body is not valid JSON: line {d}, column {d} of its {d} bytes", .{ at.line, at.column, body.len }) };
@@ -1473,36 +1473,6 @@ fn parseJson(a: std.mem.Allocator, body: []const u8, at: *Place) !Value {
 /// Where a body stops being JSON, both from 1.
 const Place = struct { line: u64 = 1, column: u64 = 1 };
 
-/// `body` with every `\uXXXX` escape of half a surrogate pair as `\ufffd`; null when it has none. JavaScript and Python
-/// write such an escape for a text cut inside an emoji, and the JSON parser refuses it: one such tool result in a
-/// history would refuse every later turn of that chat.
-fn mendSurrogates(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
-    var out: ?[]u8 = null;
-    var i: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, body, i, '\\')) |at| {
-        const code = unitAt(body, at) orelse {
-            i = at + 2;
-            continue;
-        };
-        i = at + 6;
-        if (code < 0xD800 or code > 0xDFFF) continue;
-        if (code < 0xDC00) if (unitAt(body, i)) |low| if (low >= 0xDC00 and low <= 0xDFFF) {
-            i += 6;
-            continue;
-        };
-        if (out == null) out = try a.dupe(u8, body);
-        @memcpy(out.?[at + 2 ..][0..4], "fffd");
-    }
-    return out;
-}
-
-/// The code unit of the escape `\uXXXX` at `at`; null: something else is there.
-fn unitAt(body: []const u8, at: usize) ?u16 {
-    if (at + 6 > body.len or body[at] != '\\' or body[at + 1] != 'u') return null;
-    for (body[at + 2 ..][0..4]) |ch| if (!std.ascii.isHex(ch)) return null;
-    return std.fmt.parseInt(u16, body[at + 2 ..][0..4], 16) catch unreachable;
-}
-
 test "a text cut inside an emoji is read with U+FFFD in place of the half, whole pairs untouched" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1517,7 +1487,7 @@ test "a text cut inside an emoji is read with U+FFFD in place of the half, whole
         const root = (try parseBody(a, try std.fmt.allocPrint(a, "{{\"t\":\"{s}\"}}", .{case[0]}))).ok;
         try std.testing.expectEqualStrings(case[1], string(field(root, "t")).?);
     }
-    try std.testing.expect(try mendSurrogates(a, "{\"t\":\"\\ud83d\\ude00 \\\\ud83d\"}") == null);
+    try std.testing.expect(try chat.mendSurrogates(a, "{\"t\":\"\\ud83d\\ude00 \\\\ud83d\"}") == null);
 }
 
 test "a body that is no JSON object is refused with the place; a key that comes twice counts as its last" {

@@ -622,6 +622,36 @@ pub fn nestsDeeper(body: []const u8, limit: usize) bool {
     return false;
 }
 
+/// `body` with every `\uXXXX` escape of half a surrogate pair as `\ufffd`; null when it has none. JavaScript and Python
+/// write such an escape for a text cut inside an emoji, and the JSON parser refuses it: one such tool result in a
+/// history would refuse every later turn of that chat.
+pub fn mendSurrogates(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    var out: ?[]u8 = null;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, i, '\\')) |at| {
+        const code = unitAt(body, at) orelse {
+            i = at + 2;
+            continue;
+        };
+        i = at + 6;
+        if (code < 0xD800 or code > 0xDFFF) continue;
+        if (code < 0xDC00) if (unitAt(body, i)) |low| if (low >= 0xDC00 and low <= 0xDFFF) {
+            i += 6;
+            continue;
+        };
+        if (out == null) out = try a.dupe(u8, body);
+        @memcpy(out.?[at + 2 ..][0..4], "fffd");
+    }
+    return out;
+}
+
+/// The code unit of the escape `\uXXXX` at `at`; null: something else is there.
+fn unitAt(body: []const u8, at: usize) ?u16 {
+    if (at + 6 > body.len or body[at] != '\\' or body[at + 1] != 'u') return null;
+    for (body[at + 2 ..][0..4]) |ch| if (!std.ascii.isHex(ch)) return null;
+    return std.fmt.parseInt(u16, body[at + 2 ..][0..4], 16) catch unreachable;
+}
+
 const Pair = struct { key: []const u8, value: Value };
 
 /// A tool call's arguments as ordered (key, value) pairs: a JSON string (OpenAI), an object, or a list of objects. A key
@@ -633,7 +663,10 @@ fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
         const s = pyStrip(pyStrip(args.string, .left), .right);
         if (s.len == 0) return &.{};
         if (nestsDeeper(s, max_nesting)) return error.BadToolArguments;
-        args = std.json.parseFromSliceLeaky(Value, a, s, .{ .duplicate_field_behavior = .use_last }) catch return error.BadToolArguments;
+        args = parseArguments(a, s) catch |e| again: {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            break :again parseArguments(a, try mendSurrogates(a, s) orelse return error.BadToolArguments) catch return error.BadToolArguments;
+        };
     }
     var pairs: std.ArrayList(Pair) = .empty;
     switch (args) {
@@ -645,6 +678,10 @@ fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
         else => return error.BadToolArguments,
     }
     return pairs.items;
+}
+
+fn parseArguments(a: std.mem.Allocator, text: []const u8) !Value {
+    return std.json.parseFromSliceLeaky(Value, a, text, .{ .duplicate_field_behavior = .use_last });
 }
 
 /// A string verbatim, anything else as Python's json.dumps writes it.
@@ -963,6 +1000,20 @@ test "render: refuses an unknown role, an unknown part type and arguments that a
     try std.testing.expectError(error.UnsupportedContent, renderForTest(a, "[{\"role\": \"user\", \"content\": 5}]", "[]", .high, null));
     try std.testing.expectError(error.BadToolArguments, renderForTest(a,
         \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{"}}]}]
+    , "[]", .high, null));
+}
+
+test "render: half a surrogate pair in arguments given as text reads as U+FFFD, as in the body around them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const got = try renderForTest(a,
+        \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": \"\\ud83d\\ude00 cut \\ud83d\"}"}}]}]
+    , "[]", .high, null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\u{1F600} cut \u{FFFD}\n") != null);
+    // Not JSON for another reason as well.
+    try std.testing.expectError(error.BadToolArguments, renderForTest(a,
+        \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": \"\\ud83d\\"}}]}]
     , "[]", .high, null));
 }
 
