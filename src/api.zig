@@ -347,9 +347,11 @@ pub const Server = struct {
             return fail(conn, a, 400, "context_length_exceeded", text);
         }
         var head: std.ArrayList(u8) = .empty;
-        try head.print(a, "\"id\":\"chatcmpl-{x:0>8}\",\"created\":{d},\"model\":", .{ self.requests, os.unixTime() });
+        const created = os.unixTime();
+        const id = replyId(created, self.requests);
+        try head.print(a, "\"id\":\"chatcmpl-{x:0>8}\",\"created\":{d},\"model\":", .{ id, created });
         try http.jsonString(a, &head, self.model_name);
-        var reply = Reply{ .a = a, .conn = if (stream) conn else null, .head = head.items, .call_id = self.requests };
+        var reply = Reply{ .a = a, .conn = if (stream) conn else null, .head = head.items, .call_id = id };
         if (stream) {
             conn.sseStart();
             try reply.chunk("\"role\":\"assistant\",\"content\":\"\"", null);
@@ -1056,9 +1058,20 @@ fn rescaled(changes: []const Change, lse: f32) f64 {
     return d;
 }
 
-/// The `"usage":{...}` member of a chat reply whose prompt was `prompt` tokens. The draft counters of
-/// `/completion`'s `timings` (`draft_n`, `draft_n_accepted`, `draft_repeat_n`, `draft_repeat_n_accepted`) come
-/// too, as `usage` members, when the reply verified a draft.
+/// What the ids of a reply and of its calls are made of: no two replies share it, also not across a restart of the
+/// server, which starts `request` again. A client may keep one conversation's calls by their ids over both.
+fn replyId(created: i64, request: u64) u64 {
+    return @as(u64, @intCast(created)) << 20 | request % (1 << 20);
+}
+
+test "a reply's id is another one for the next request, and for the same request after a restart" {
+    const id = replyId(1_766_000_000, 3);
+    try std.testing.expect(id != replyId(1_766_000_000, 4));
+    try std.testing.expect(id != replyId(1_766_000_009, 3));
+}
+
+/// The `"usage":{...}` member of a chat reply whose prompt was `prompt` tokens. The draft counters of `/completion`'s `timings` (`draft_n`, `draft_n_accepted`, `draft_repeat_n`,
+/// `draft_repeat_n_accepted`) come too, as `usage` members, when the reply verified a draft.
 fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}", .{
