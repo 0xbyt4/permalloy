@@ -14,10 +14,13 @@ pub fn out(comptime fmt: []const u8, args: anytype) void {
     writeAll(1, s);
 }
 
+/// The bytes of one read or write at most: macOS refuses a call for 2 GiB or more with EINVAL.
+const max_call = 1 << 30;
+
 pub fn writeAll(fd: c_int, bytes: []const u8) void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = std.c.write(fd, bytes.ptr + done, bytes.len - done);
+        const n = std.c.write(fd, bytes.ptr + done, @min(bytes.len - done, max_call));
         if (n <= 0) return;
         done += @intCast(n);
     }
@@ -92,19 +95,31 @@ pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0);
     const fd = std.c.open(z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.FileNotFound;
+    if (fd < 0) return switch (std.c.errno(fd)) {
+        .NOENT, .NOTDIR => error.FileNotFound,
+        // By the file's permissions, or by the sandbox.
+        .ACCES, .PERM => error.AccessDenied,
+        else => error.OpenFailed,
+    };
     defer _ = std.c.close(fd);
     const size = std.c.lseek(fd, 0, std.c.SEEK.END);
     if (size < 0) return error.StatFailed;
     const buf = try gpa.alloc(u8, @intCast(size));
     errdefer gpa.free(buf);
+    if (!readAt(fd, 0, buf)) return error.ReadFailed;
+    return buf;
+}
+
+/// Fills `to` with the file's bytes from `at` on; false: they could not all be read.
+fn readAt(fd: std.c.fd_t, at: u64, to: []u8) bool {
     var done: usize = 0;
-    while (done < buf.len) {
-        const n = std.c.pread(fd, buf.ptr + done, buf.len - done, @intCast(done));
-        if (n <= 0) return error.ReadFailed;
+    while (done < to.len) {
+        const n = std.c.pread(fd, to.ptr + done, @min(to.len - done, max_call), @intCast(at + done));
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n <= 0) return false;
         done += @intCast(n);
     }
-    return buf;
+    return true;
 }
 
 /// Makes the directories above the file at `path`.
@@ -165,14 +180,7 @@ pub fn readSpan(path: [:0]const u8, offset: u64, dst: []u8, readers: usize) !voi
     defer _ = std.c.close(fd);
     const part = struct {
         fn run(f: std.c.fd_t, at: u64, to: []u8, ok: *bool) void {
-            var done: usize = 0;
-            while (done < to.len) {
-                const n = std.c.pread(f, to.ptr + done, to.len - done, @intCast(at + done));
-                if (n < 0 and std.c.errno(n) == .INTR) continue;
-                if (n <= 0) return;
-                done += @intCast(n);
-            }
-            ok.* = true;
+            ok.* = readAt(f, at, to);
         }
     }.run;
     const count = std.math.clamp(readers, 1, max_span_readers);
@@ -384,4 +392,31 @@ test "a span of a file reads whole on several threads, and one past its end does
         try std.testing.expectEqualSlices(u8, data[7..], &got);
     }
     try std.testing.expectError(error.ReadFailed, readSpan(path, 8, &got, 4));
+}
+
+test "a file that may not be read is not called missing" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/shut", .{dir.sub_path}, 0);
+    try std.testing.expectError(error.FileNotFound, readFile(std.testing.allocator, path));
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0));
+    try std.testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    try std.testing.expectError(error.AccessDenied, readFile(std.testing.allocator, path));
+}
+
+test "a read of more than the 2 GiB that macOS takes in one call" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const file = try dir.dir.createFile(io, "short", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "some", 0);
+    // The file ends long before the room does: only its few bytes touch the memory.
+    const to = try std.heap.page_allocator.alloc(u8, 3 << 30);
+    defer std.heap.page_allocator.free(to);
+    try std.testing.expect(!readAt(file.handle, 0, to));
+    try std.testing.expectEqualStrings("some", to[0..4]);
 }
