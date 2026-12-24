@@ -6,6 +6,7 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const quants = @import("quants.zig");
 const repack = @import("repack.zig");
+const shapes = @import("shapes.zig");
 const sample = @import("sample.zig");
 const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
@@ -1024,8 +1025,9 @@ pub const Hparams = struct {
     offsets: gguf.Array,
     mults: gguf.Array,
 
-    fn read(f: *const gguf.File) !Hparams {
+    pub fn read(f: *const gguf.File) !Hparams {
         const p = "qwen4exp.";
+        try shapes.metadata(f);
         const hp = Hparams{
             .layers = try int(f, p ++ "block_count") - (int(f, p ++ "nextn_predict_layers") catch 0),
             .dim = try int(f, p ++ "embedding_length"),
@@ -2277,6 +2279,7 @@ pub const Model = struct {
         hp.mtp = hp.mtp and mtp and knob("OPENMX_STREAMDUMP") == null;
         // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
         if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
+        try shapes.tensors(&file, hp);
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
