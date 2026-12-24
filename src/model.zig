@@ -684,15 +684,20 @@ const small_chunk_rows = 256;
 const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
-/// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
-/// stay under: past it the machine swaps.
-const scratch_row_bytes = 585 << 10;
+/// Bytes of scratch a chunk row takes at the longest default context (`Model.scratchBytes`, which a test holds this to),
+/// and the share of the GPU's working set the load aims to stay under: past it the machine swaps.
+const scratch_row_bytes = 682 << 10;
+/// What the fit reserves for a chunk row unless OPENMX_FIT_WHOLE is set: too little, but with the whole scratch counted a
+/// chunk gets fewer rows, and what that does to the reading of a prompt is not measured.
+const fit_row_bytes = 585 << 10;
 pub const working_set_share = 0.8;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
 /// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
 pub const fit_chunk_rows = 1024;
 const min_ctx = 4096;
+/// The longest context that can be asked for: a bound on the arithmetic, far past what the model was made for.
+pub const most_ctx = 1 << 20;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
@@ -983,6 +988,49 @@ pub const Ctl = extern struct {
     block_sin: [max_chunk_rows][rope_pairs]f32,
 };
 
+/// Refuses, before any GPU work and with a line that says why, a file this engine cannot run: another architecture,
+/// a tensor type the kernels do not decode, metadata missing or out of the kernels' range, another tokenizer, or
+/// no n-gram table. Gives the model's shape.
+pub fn check(file: *const gguf.File) !Hparams {
+    const arch = file.getString("general.architecture") orelse "";
+    if (!std.mem.eql(u8, arch, "qwen4exp")) {
+        std.debug.print("unsupported model: architecture '{s}'; this engine runs Qwen4-35B-A3B ('qwen4exp')\n", .{arch});
+        return error.UnsupportedModel;
+    }
+    if (file.firstUnsupportedTensor()) |name| {
+        std.debug.print("unsupported tensor type {d} in {s}\n", .{ @backingInt(file.tensors.get(name).?.ty), name });
+        return error.UnsupportedModel;
+    }
+    const hp = try Hparams.read(file);
+    const tok = file.getString("tokenizer.ggml.model") orelse "";
+    const pre = file.getString("tokenizer.ggml.pre") orelse "";
+    if (!std.mem.eql(u8, tok, "gpt2") or !std.mem.eql(u8, pre, "qwen4")) {
+        std.debug.print("unsupported tokenizer '{s}' (pre '{s}'); this engine reads 'gpt2' with pre 'qwen4'\n", .{ tok, pre });
+        return error.UnsupportedTokenizer;
+    }
+    for ([_][]const u8{ "token_embd.weight", "per_layer_token_embd.weight" }) |name| {
+        if (file.tensors.get(name) == null) {
+            std.debug.print("missing tensor {s}{s}\n", .{ name, if (std.mem.startsWith(u8, name, "per_layer")) ": the n-gram table; name it with --ple" else "" });
+            return error.MissingTensor;
+        }
+    }
+    const table = file.tensors.get("per_layer_token_embd.weight").?;
+    if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) {
+        std.debug.print("unsupported model: the n-gram table's rows are {d} wide, the model reads {d}\n", .{ table.dims[0], hp.ple_row });
+        return error.UnsupportedModel;
+    }
+    // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
+    const rows = table.elems() / table.dims[0];
+    for (0..hp.ple_heads) |h| {
+        const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch std.math.maxInt(i64);
+        if (@as(u64, @intCast(end)) > rows) {
+            std.debug.print("unsupported model: the n-gram table has {d} rows, the model reads up to {d}: it is another model's\n", .{ rows, end });
+            return error.UnsupportedModel;
+        }
+    }
+    return hp;
+}
+
 pub const Hparams = struct {
     layers: usize,
     dim: usize,
@@ -1028,10 +1076,12 @@ pub const Hparams = struct {
     pub fn read(f: *const gguf.File) !Hparams {
         const p = "qwen4exp.";
         try shapes.metadata(f);
+        // A pack without an MTP head does not name it.
+        const heads = std.math.cast(usize, f.getInt(p ++ "nextn_predict_layers") orelse 0) orelse 0;
         const hp = Hparams{
-            .layers = try int(f, p ++ "block_count") - (int(f, p ++ "nextn_predict_layers") catch 0),
+            .layers = try int(f, p ++ "block_count") - heads,
             .dim = try int(f, p ++ "embedding_length"),
-            .vocab = (f.getArray("tokenizer.ggml.tokens") orelse return error.MissingMetadata).len,
+            .vocab = (f.getArray("tokenizer.ggml.tokens") orelse return missing("tokenizer.ggml.tokens")).len,
             .hc = try int(f, p ++ "hyper_connection.count"),
             .low = try int(f, p ++ "hyper_connection.low_rank"),
             .nk = try int(f, p ++ "ssm.group_count"),
@@ -1043,33 +1093,38 @@ pub const Hparams = struct {
             .kv = try int(f, p ++ "attention.head_count_kv"),
             .hd = try int(f, p ++ "attention.key_length"),
             .rope = try int(f, p ++ "rope.dimension_count"),
-            .theta = f.getFloat(p ++ "rope.freq_base") orelse return error.MissingMetadata,
+            .theta = f.getFloat(p ++ "rope.freq_base") orelse return missing(p ++ "rope.freq_base"),
             .idx_heads = try int(f, p ++ "attention.indexer.head_count"),
             .idx_dim = try int(f, p ++ "attention.indexer.key_length"),
             .budget = try int(f, p ++ "attention.indexer.top_k"),
-            .compress = try compressRatio(f.getArray(p ++ "attention.compress_ratios") orelse return error.MissingMetadata),
+            .compress = try compressRatio(f.getArray(p ++ "attention.compress_ratios") orelse return missing(p ++ "attention.compress_ratios")),
             .experts = try int(f, p ++ "expert_count"),
             .picks = try int(f, p ++ "expert_used_count"),
             .ffn = try int(f, p ++ "expert_feed_forward_length"),
             .shared_ffn = try int(f, p ++ "expert_shared_feed_forward_length"),
-            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0) orelse return error.BadMetadata) orelse return error.BadMetadata,
+            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return missing(p ++ "ple.layers")).int(0) orelse return bad(p ++ "ple.layers")) orelse return bad(p ++ "ple.layers"),
             .ngram = try int(f, p ++ "ple.ngram_size"),
             .ple_heads = (try int(f, p ++ "ple.ngram_size") - 1) * try int(f, p ++ "ple.heads_per_ngram"),
             .ple_row = try int(f, p ++ "embedding_length_per_layer_input"),
             .ple_taps = try int(f, p ++ "ple.conv_kernel"),
             .eos = @intCast(try int(f, p ++ "ple.eos_token_id")),
-            .mtp = (int(f, p ++ "nextn_predict_layers") catch 0) == 1,
-            .sizes = f.getArray(p ++ "ple.head_vocab_sizes") orelse return error.MissingMetadata,
-            .offsets = f.getArray(p ++ "ple.head_offsets") orelse return error.MissingMetadata,
-            .mults = f.getArray(p ++ "ple.layer_multipliers") orelse return error.MissingMetadata,
+            .mtp = heads == 1,
+            .sizes = f.getArray(p ++ "ple.head_vocab_sizes") orelse return missing(p ++ "ple.head_vocab_sizes"),
+            .offsets = f.getArray(p ++ "ple.head_offsets") orelse return missing(p ++ "ple.head_offsets"),
+            .mults = f.getArray(p ++ "ple.layer_multipliers") orelse return missing(p ++ "ple.layer_multipliers"),
         };
         // What the kernels assume beyond their macros.
         if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 8 or hp.hd % 128 != 0 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
-            hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram) return error.UnsupportedModel;
-        // `stageNgrams` reads these as unsigned, divides by the sizes, and `loadParams` checks the rows they reach.
-        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return error.BadMetadata;
+            hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram)
+        {
+            std.debug.print("unsupported model: its attention, state or n-gram sizes are outside what the kernels run\n", .{});
+            return error.UnsupportedModel;
+        }
+        // `stageNgrams` reads these as unsigned, divides by the sizes, and `check` compares the rows they reach.
+        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return bad(p ++ "ple.layer_multipliers");
         for (0..hp.ple_heads) |h| {
-            if ((hp.sizes.int(h) orelse 0) <= 0 or (hp.offsets.int(h) orelse -1) < 0) return error.BadMetadata;
+            if ((hp.sizes.int(h) orelse 0) <= 0) return bad(p ++ "ple.head_vocab_sizes");
+            if ((hp.offsets.int(h) orelse -1) < 0) return bad(p ++ "ple.head_offsets");
         }
         return hp;
     }
@@ -1078,15 +1133,26 @@ pub const Hparams = struct {
     fn compressRatio(ratios: gguf.Array) !usize {
         var ratio: i64 = 0;
         for (0..ratios.len) |i| {
-            const r = ratios.int(i) orelse return error.UnsupportedModel;
-            if (r != 0 and ratio != 0 and r != ratio) return error.UnsupportedModel;
+            const r = ratios.int(i) orelse break;
+            if (r != 0 and ratio != 0 and r != ratio) break;
             if (r != 0) ratio = r;
-        }
-        return if (ratio > 0) @intCast(ratio) else error.UnsupportedModel;
+        } else if (ratio > 0) return @intCast(ratio);
+        std.debug.print("unsupported model: the attention layers need one compress ratio above 0\n", .{});
+        return error.UnsupportedModel;
     }
 
     fn int(f: *const gguf.File, key: []const u8) !usize {
-        return std.math.cast(usize, f.getInt(key) orelse return error.MissingMetadata) orelse error.BadMetadata;
+        return std.math.cast(usize, f.getInt(key) orelse return missing(key)) orelse bad(key);
+    }
+
+    fn bad(key: []const u8) error{BadMetadata} {
+        std.debug.print("bad model metadata: {s} has a value this engine cannot use\n", .{key});
+        return error.BadMetadata;
+    }
+
+    fn missing(key: []const u8) error{MissingMetadata} {
+        std.debug.print("missing model metadata: {s}\n", .{key});
+        return error.MissingMetadata;
     }
 
     fn isAttention(self: Hparams, layer: usize) bool {
@@ -1677,23 +1743,46 @@ const LowScreen = struct {
 
     const magic = 0x53584d4f; // "OMXS"
 
+    /// The dims of the file `bytes`, if it is whole and made for an output head of `vocab` rows of `dim` that starts with
+    /// `own`.
+    fn dimsOf(bytes: []const u8, dim: usize, vocab: usize, own: []const u8) !usize {
+        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
+        // The pack before the sizes: those of another model's file differ too.
+        if (std.mem.readInt(u32, bytes[8..12], .little) != std.hash.Crc32.hash(own)) return error.ScreenFileOfAnotherPack;
+        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        if (dims == 0 or dims % 64 != 0 or dims > dim) return error.BadScreenFile;
+        const all = sizesOf(dims, dim, vocab);
+        if (bytes.len != 16 + all[0] + all[1] + all[2]) return error.BadScreenFile;
+        return dims;
+    }
+
+    /// The bytes of `down`, `bias` and `coarse`, as they follow each other in the file.
+    fn sizesOf(dims: usize, dim: usize, vocab: usize) [3]usize {
+        return .{ dims * dim * 2, vocab * 4, kernels.Kernels.coarseBytes(dims, vocab) };
+    }
+
+    /// The file `named` (OPENMX_SCREEN_FILE) or `screen.proj`, in the kernels' folder. Without the setting, null where that
+    /// is missing, damaged or made for another pack, the last two with a line: the first stage then reads every dim.
+    fn find(md: *const Model, named: ?[]const u8) !?LowScreen {
+        return read(md, named orelse "screen.proj") catch |e| {
+            if (named != null or e == error.OutOfMemory) return e;
+            if (e != error.FileNotFound) std.debug.print("{s}/screen.proj {s}: not used, a reply is a little slower (tools/screen_file.py makes one)\n", .{ md.ker.dir, if (e == error.ScreenFileOfAnotherPack) "was made for another pack" else "is damaged or cannot be read" });
+            return null;
+        };
+    }
+
     fn read(md: *const Model, name: []const u8) !LowScreen {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const bytes = try os.readFile(md.gpa, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ md.ker.dir, name }));
         defer md.gpa.free(bytes);
         const hp = md.hp;
-        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
-        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
-        if (dims == 0 or dims % 64 != 0 or dims > hp.dim) return error.BadScreenFile;
-        const sizes = [3]usize{ dims * hp.dim * 2, hp.vocab * 4, kernels.Kernels.coarseBytes(dims, hp.vocab) };
-        if (bytes.len != 16 + sizes[0] + sizes[1] + sizes[2]) return error.BadScreenFile;
         // The output head it was made for, by the start of its weight.
         const own = try md.fileWeight("output.weight");
         const start = own.buf.bytes()[own.off..][0..@min(1 << 20, kernels.rowBytes(own.ty, own.k) * own.rows)];
-        if (std.mem.readInt(u32, bytes[8..12], .little) != std.hash.Crc32.hash(start)) return error.ScreenFileOfAnotherPack;
+        const dims = try dimsOf(bytes, hp.dim, hp.vocab, start);
         var bufs: [3]Buf = undefined;
         var at: usize = 16;
-        for (&bufs, sizes) |*b, n| {
+        for (&bufs, sizesOf(dims, hp.dim, hp.vocab)) |*b, n| {
             b.* = try md.dev.hostBuffer(n);
             @memcpy(b.bytes()[0..n], bytes[at..][0..n]);
             md.dev.publish(b.*, 0, n);
@@ -2265,34 +2354,26 @@ pub const Model = struct {
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
     /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
     pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
-        const md = try gpa.create(Model);
         var phase = os.nowNs();
         var file = try gguf.File.openWithPle(gpa, path, ple);
-        const arch = file.getString("general.architecture") orelse "";
-        if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
-        if (file.firstUnsupportedTensor()) |name| {
-            std.debug.print("unsupported tensor type: {s}\n", .{name});
-            return error.UnsupportedModel;
-        }
-        var hp = try Hparams.read(&file);
+        errdefer file.deinit();
+        var hp = try check(&file);
         // OPENMX_STREAMDUMP: the head's block would write over the streams it dumps (`Builder.head`).
         hp.mtp = hp.mtp and mtp and knob("OPENMX_STREAMDUMP") == null;
         // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
         if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         try shapes.tensors(&file, hp);
         const dev = try metal.Device.init();
-        const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
-        if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
-        // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
-        if (!table.ty.supported()) return error.UnsupportedModel;
-        for (0..hp.ple_heads) |h| {
-            const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch return error.UnsupportedModel;
-            if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
-        }
-        const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
+        const table = file.tensors.get("per_layer_token_embd.weight").?;
+        const embd = file.tensors.get("token_embd.weight").?;
+        if (ctx) |n| if (n == 0 or n > most_ctx) {
+            std.debug.print("a context of {d} tokens: --ctx takes 1 to {d}\n", .{ n, most_ctx });
+            return error.BadContext;
+        };
         const tuning = Tuning.resolve();
         loadPhase("open the file and the GPU", &phase);
 
+        const md = try gpa.create(Model);
         md.* = .{
             .gpa = gpa,
             .file = file,
@@ -2325,7 +2406,7 @@ pub const Model = struct {
             defer if (trial) |t| t.join();
             if (trial == null) md.tryUnits(tuning);
             // Whether the GPU holds the file's expert banks hangs on the trial.
-            if (md.banksOne()) if (trial) |t| {
+            if (tuning.bank_one) if (trial) |t| {
                 t.join();
                 trial = null;
             };
@@ -2444,13 +2525,20 @@ pub const Model = struct {
         // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
+        const outside = fitted.extra;
+        // What the scratch takes beside its rows, the logits of a wide round above all.
+        if (fitsWhole()) fitted.extra += try md.scratchBytes(0);
         if (ctx == null) md.fitCtx(fitted);
         md.fitChunkRows(fitted);
         md.fit = fit;
         try md.allocScratch();
         loadPhase("scratch", &phase);
         const swept = table.data.len + embd.data.len;
-        const held = dev.currentAllocatedSize() + fitted.extra + fit.conversations * State.bytes(md);
+        const held = dev.currentAllocatedSize() + outside + fit.conversations * State.bytes(md);
+        if (held > dev.recommendedMaxWorkingSetSize()) std.debug.print("memory: the model takes up to {d:.1} GB and this Mac's GPU holds {d:.1} GB: it may run very slowly; {s}\n", .{
+            @as(f64, @floatFromInt(held)) / 1e9,                                                                                                                              @as(f64, @floatFromInt(dev.recommendedMaxWorkingSetSize())) / 1e9,
+            if (ctx != null and ctx.? > min_ctx) @as([]const u8, "a smaller --ctx or fewer --slots take less") else "fewer --slots, --no-vision or a smaller pack take less",
+        });
         const sweep = fit.warm_table and tableFits(dev.recommendedMaxWorkingSetSize(), held, swept);
         std.debug.print("n-gram table: {s}\n", .{if (sweep) "read into the file cache in the background" else if (fit.warm_table) "read from disk as needed, the memory does not hold it beside the model" else "read from disk as needed (--no-warm)"});
         if (sweep) {
@@ -2515,21 +2603,44 @@ pub const Model = struct {
         return out[0..n];
     }
 
-    /// Runs each form the matrix units are to take here once against the plain kernels, and leaves the units to the end
-    /// of the process if one gives other numbers or does not run (src/units.zig). OPENMX_NO_UNITS (bench): leaves them.
+    /// Runs each form the matrix units are to take here once against the plain kernels (src/units.zig). A form that gives
+    /// other numbers or does not run turns the units off to the end of the process, but for the packed expert banks: where
+    /// all else passes without them, only they are left, and the GPU holds the file's banks (`bank_one`). OPENMX_NO_UNITS
+    /// (bench): leaves the units.
     fn tryUnits(md: *Model, tuning: Tuning) void {
         if (!md.dev.matrixUnits()) return;
         const from = os.nowNs();
-        const fault = if (knob("OPENMX_NO_UNITS") != null) "OPENMX_NO_UNITS" else md.unitsDiffer(tuning) catch |e| @errorName(e);
+        const Forms = struct {
+            md: *Model,
+            tuning: Tuning,
+            pub fn differ(f: @This(), banks: bool) !?[]const u8 {
+                return f.md.unitsDiffer(f.tuning, banks);
+            }
+        };
+        const fault: UnitsFault = if (knob("OPENMX_NO_UNITS") != null) .{ .units = "OPENMX_NO_UNITS" } else unitsFault(Forms{ .md = md, .tuning = tuning }, md.banksOne());
         if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
-        if (fault) |what| {
+        if (fault.units) |what| {
             std.debug.print("matrix units: a trial against the plain kernels failed ({s}): not used, a prompt is read slower\n", .{what});
             md.dev.leaveUnits();
+        } else if (fault.banks) |what| {
+            std.debug.print("matrix units: a trial of the packed expert banks failed ({s}): the file's banks are used in their place, a reply is slower\n", .{what});
+            md.bank_one = false;
         }
     }
 
-    /// `units.differs` for the packed forms of the weights as they will run.
-    fn unitsDiffer(md: *Model, tuning: Tuning) !?[]const u8 {
+    /// What of the matrix units' forms failed its trial: the packed expert banks alone, or something else.
+    const UnitsFault = struct { banks: ?[]const u8 = null, units: ?[]const u8 = null };
+
+    /// Tries `forms.differ`, with the banks' forms where they are to run (`banks`), and after a failure without them.
+    fn unitsFault(forms: anytype, banks: bool) UnitsFault {
+        const first = (forms.differ(banks) catch |e| @as(?[]const u8, @errorName(e))) orelse return .{};
+        if (!banks) return .{ .units = first };
+        const rest = forms.differ(false) catch |e| @as(?[]const u8, @errorName(e));
+        return if (rest) |what| .{ .units = what } else .{ .banks = first };
+    }
+
+    /// `units.differs` for the packed forms of the weights as they will run, those of the expert banks `with_banks`.
+    fn unitsDiffer(md: *Model, tuning: Tuning, with_banks: bool) !?[]const u8 {
         const gpa = md.gpa;
         const ker = &md.ker;
         const hp = md.hp;
@@ -2567,7 +2678,7 @@ pub const Model = struct {
         };
         var banks: std.ArrayList(units.Bank) = .empty;
         defer banks.deinit(gpa);
-        if (md.banksOne()) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+        if (with_banks) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!md.banksOnly(name, t) or std.mem.endsWith(u8, name, "ffn_up_exps.weight")) continue;
             var other: [64]u8 = undefined;
             const cut = std.mem.lastIndexOf(u8, name, "ffn_").?;
@@ -2849,6 +2960,15 @@ pub const Model = struct {
         return budget -| md.dev.currentAllocatedSize() -| fit.extra;
     }
 
+    /// OPENMX_FIT_WHOLE (bench): the context and the chunk are fitted to all that the scratch takes.
+    fn fitsWhole() bool {
+        return knob("OPENMX_FIT_WHOLE") != null;
+    }
+
+    fn fitRowBytes() usize {
+        return if (fitsWhole()) scratch_row_bytes else fit_row_bytes;
+    }
+
     /// Sets `ctx` to the longest that `fit.conversations` states of hold beside a chunk of `fit_chunk_rows`, in
     /// steps of 1024 tokens from `min_ctx` to `default_ctx`.
     fn fitCtx(md: *Model, fit: Fit) void {
@@ -2856,19 +2976,39 @@ pub const Model = struct {
         const fixed = State.bytes(md);
         md.ctx = 1024;
         const per_k = State.bytes(md) - fixed;
-        const each = (md.free(fit) -| fit_chunk_rows * scratch_row_bytes) / fit.conversations;
+        const each = (md.free(fit) -| fit_chunk_rows * fitRowBytes()) / fit.conversations;
         md.ctx = std.math.clamp((each -| fixed) / per_k * 1024, min_ctx, default_ctx);
     }
 
     /// Sets `chunk_rows` to what is left of the working set after the conversations' states.
     fn fitChunkRows(md: *Model, fit: Fit) void {
-        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / scratch_row_bytes;
+        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / fitRowBytes();
         md.chunk_rows = std.math.clamp(rows / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
     }
 
     fn allocScratch(md: *Model) !void {
+        md.scratch = try md.scratchOf(md.chunk_rows, md.dev);
+        if (bench) md.printScratch();
+    }
+
+    /// Bytes of the scratch for chunks of `rows` rows (`md.ctx` set).
+    fn scratchBytes(md: *const Model, rows: usize) !usize {
+        const Count = struct {
+            sum: *usize,
+            pub fn buffer(count: @This(), len: usize) !Buf {
+                count.sum.* += len;
+                return .{ .id = null };
+            }
+            pub const hostBuffer = buffer;
+        };
+        var sum: usize = 0;
+        _ = try md.scratchOf(rows, Count{ .sum = &sum });
+        return sum;
+    }
+
+    /// The scratch for chunks of `r` rows, of the buffers `d` gives.
+    fn scratchOf(md: *const Model, r: usize, d: anytype) !Scratch {
         const hp = md.hp;
-        const r = md.chunk_rows;
         const streams = hp.hc * hp.dim;
         // The largest weight a chunk forward multiplies whole: the token embedding and the output head stay out.
         var widest: usize = 0;
@@ -2876,12 +3016,11 @@ pub const Model = struct {
             if (t.n_dims == 2 and std.mem.startsWith(u8, name, "blk.")) widest = @max(widest, @as(usize, @intCast(t.elems())));
         }
         const f = struct {
-            fn f(d: metal.Device, floats: usize) !Buf {
-                return d.buffer(floats * 4);
+            fn f(from: anytype, floats: usize) !Buf {
+                return from.buffer(floats * 4);
             }
         }.f;
-        const d = md.dev;
-        md.scratch = .{
+        return .{
             .h = try f(d, r * streams),
             .hn = try f(d, r * streams),
             .x = try f(d, r * hp.dim),
@@ -2932,14 +3071,13 @@ pub const Model = struct {
             .kept_gdn = try d.buffer(hp.gdnState()),
             .kept_hist = try d.buffer(hp.histBytes()),
         };
-        if (bench) md.printScratch();
     }
 
     /// The scratch buffers whose size does not grow with `chunk_rows`.
     const scratch_fixed = [_][]const u8{ "attn_part", "logits", "stats", "wh", "runs", "gdn_work", "kept_gdn", "kept_hist" };
 
     /// Bench: the bytes the scratch took, a chunk row's and the fixed part, beside what the fit reserves a row
-    /// (`scratch_row_bytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
+    /// (`fitRowBytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
     fn printScratch(md: *const Model) void {
         comptime for (scratch_fixed) |name| {
             if (!@hasField(Scratch, name)) @compileError("not a scratch buffer: " ++ name);
@@ -2955,7 +3093,7 @@ pub const Model = struct {
         }
         const r = md.chunk_rows;
         std.debug.print("scratch: {d} chunk rows, {d} MB: {d} KB a row ({d} KB of it scores at ctx {d}), {d} MB fixed; the fit reserves {d} KB a row\n", .{
-            r, (fixed + rows) >> 20, rows / r >> 10, md.scratch.scores.len() / r >> 10, md.ctx, fixed >> 20, scratch_row_bytes >> 10,
+            r, (fixed + rows) >> 20, rows / r >> 10, md.scratch.scores.len() / r >> 10, md.ctx, fixed >> 20, fitRowBytes() >> 10,
         });
     }
 
@@ -3001,11 +3139,23 @@ pub const Model = struct {
         const list = md.mx orelse return;
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        var weights: std.ArrayList(Weight) = .empty;
+        defer weights.deinit(md.gpa);
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (t.n_dims != 2 or isParam(name, t) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
             const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
-            if (mxTakes(list, leaf, max_rows)) _ = try md.mxOf(try md.weight(name), max_rows);
+            if (mxTakes(list, leaf, max_rows)) try weights.append(md.gpa, try md.weight(name));
         }
+        // The kernels first, side by side: one after another they take most of this phase.
+        const start = metal.hostSeconds();
+        md.ker.list();
+        const listed: anyerror!void = for (weights.items) |wt| {
+            if (md.packs(wt, max_rows) and kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows) != 0) _ = md.ker.mxPack(wt.ty, wt.k, wt.rows) catch |e| break e;
+        } else {};
+        try md.ker.compileListed();
+        try listed;
+        md.mx_seconds += metal.hostSeconds() - start;
+        for (weights.items) |wt| _ = try md.mxOf(wt, max_rows);
         md.packReport(0);
     }
 
@@ -3017,15 +3167,20 @@ pub const Model = struct {
     /// Where a packed weight comes from, and the rows its layout groups.
     const PackedKey = struct { buf: usize, off: usize, group: usize };
 
+    /// Whether a forward of `m` rows runs `wt` packed.
+    fn packs(md: *const Model, wt: Weight, m: usize) bool {
+        // An OPENMX_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return false;
+        // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
+        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return false;
+        return m <= max_rows and mxTakes(list, wt.leaf, m) and md.ker.packs(wt.ty, wt.k);
+    }
+
     /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
     fn mxOf(md: *Model, wt: Weight, m: usize) !?Weight {
-        // An OPENMX_AB variant's own list holds for its programs.
-        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return null;
-        // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
-        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return null;
-        if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
+        if (!md.packs(wt, m)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
         const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) };
@@ -3208,9 +3363,7 @@ pub const Model = struct {
             try coarsened;
             try cmds.wait();
         }
-        // Without the setting: `screen.proj` beside the kernels, if it is there.
-        const named = knob("OPENMX_SCREEN_FILE");
-        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null and e == error.FileNotFound) null else return e;
+        s.low = try LowScreen.find(md, if (knob("OPENMX_SCREEN_FILE")) |n| std.mem.span(n) else null);
         md.screen = s;
         if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
@@ -3917,7 +4070,7 @@ pub const Model = struct {
             }
             const binds = [_]Bind{ fx(0, hs.scores), sl(1, .far, 0), fx(2, hs.kept), fx(3, hs.most), if (hs.list) |l| fx(4, l.ids) else undefined };
             try b.kernel("draft_screen", &.{
-                mac("BELOW", b.short),       mac("START", special_group), mac("SPECIAL", special_from),            mac("GROUP", tail),
+                mac("BELOW", b.short),      mac("START", special_group), mac("SPECIAL", special_from),                 mac("GROUP", tail),
                 mac("SEEN", md.draft_seen), mac("KEEP", md.head_keep),   mac("LISTED", @intFromBool(hs.list != null)),
             }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, binds[0..if (hs.list != null) 5 else 4]);
             const own = try md.fileWeight("output.weight");
@@ -6315,4 +6468,236 @@ test "steps are timed under the settings their block began with, and a block's f
     }
     try std.testing.expect(t.samples.items.len > 330);
     for (t.samples.items) |s| try std.testing.expectEqual(@as(f64, if (s.variant == 0) 12 else 10), s.ms);
+}
+
+/// A GGUF made in memory for `check`'s tests: Qwen4-35B-A3B's metadata with `change` applied (a key's value
+/// replaced, or the key left out when the value is null), the two embedding tables in f32, and `extra` tensors.
+const TestValue = union(enum) { int: u32, float: f32, string: []const u8, ints: []const u64 };
+const TestTensor = struct { name: []const u8, dims: []const u64, ty: quants.GgmlType = .f32 };
+
+fn testModelFile(change: []const struct { []const u8, ?TestValue }, extra: []const TestTensor) !gguf.File {
+    const gpa = std.testing.allocator;
+    const p = "qwen4exp.";
+    var ratios: [41]u64 = @splat(0);
+    for (0..10) |i| ratios[4 * i + 3] = 4;
+    ratios[40] = 4;
+    const offsets: [16]u64 = @splat(0);
+    const sizes: [16]u64 = @splat(1);
+    const base = [_]struct { []const u8, TestValue }{
+        .{ "general.architecture", .{ .string = "qwen4exp" } },
+        .{ "tokenizer.ggml.model", .{ .string = "gpt2" } },
+        .{ "tokenizer.ggml.pre", .{ .string = "qwen4" } },
+        .{ "tokenizer.ggml.tokens", .{ .ints = &.{ 1, 2, 3 } } },
+        .{ p ++ "block_count", .{ .int = 41 } },
+        .{ p ++ "nextn_predict_layers", .{ .int = 1 } },
+        .{ p ++ "embedding_length", .{ .int = 2048 } },
+        .{ p ++ "hyper_connection.count", .{ .int = 4 } },
+        .{ p ++ "hyper_connection.low_rank", .{ .int = 256 } },
+        .{ p ++ "ssm.group_count", .{ .int = 16 } },
+        .{ p ++ "ssm.time_step_rank", .{ .int = 32 } },
+        .{ p ++ "ssm.state_size", .{ .int = 128 } },
+        .{ p ++ "ssm.conv_kernel", .{ .int = 4 } },
+        .{ p ++ "full_attention_interval", .{ .int = 4 } },
+        .{ p ++ "attention.head_count", .{ .int = 16 } },
+        .{ p ++ "attention.head_count_kv", .{ .int = 2 } },
+        .{ p ++ "attention.key_length", .{ .int = 256 } },
+        .{ p ++ "rope.dimension_count", .{ .int = 64 } },
+        .{ p ++ "rope.freq_base", .{ .float = 1e7 } },
+        .{ p ++ "attention.indexer.head_count", .{ .int = 4 } },
+        .{ p ++ "attention.indexer.key_length", .{ .int = 128 } },
+        .{ p ++ "attention.indexer.top_k", .{ .int = 2048 } },
+        .{ p ++ "attention.compress_ratios", .{ .ints = &ratios } },
+        .{ p ++ "expert_count", .{ .int = 256 } },
+        .{ p ++ "expert_used_count", .{ .int = 8 } },
+        .{ p ++ "expert_feed_forward_length", .{ .int = 512 } },
+        .{ p ++ "expert_shared_feed_forward_length", .{ .int = 512 } },
+        .{ p ++ "ple.layers", .{ .ints = &.{1} } },
+        .{ p ++ "ple.ngram_size", .{ .int = 3 } },
+        .{ p ++ "ple.heads_per_ngram", .{ .int = 8 } },
+        .{ p ++ "embedding_length_per_layer_input", .{ .int = 128 } },
+        .{ p ++ "ple.conv_kernel", .{ .int = 4 } },
+        .{ p ++ "ple.eos_token_id", .{ .int = 248044 } },
+        .{ p ++ "ple.head_vocab_sizes", .{ .ints = &sizes } },
+        .{ p ++ "ple.head_offsets", .{ .ints = &offsets } },
+        .{ p ++ "ple.layer_multipliers", .{ .ints = &.{ 23703573157769, 20109073645365, 8052911324071 } } },
+    };
+    var kv: std.ArrayList(struct { []const u8, TestValue }) = .empty;
+    defer kv.deinit(gpa);
+    for (base) |e| {
+        const v = for (change) |c| {
+            if (std.mem.eql(u8, c[0], e[0])) break c[1];
+        } else e[1];
+        if (v) |x| try kv.append(gpa, .{ e[0], x });
+    }
+    const tables = [_]TestTensor{ .{ .name = "token_embd.weight", .dims = &.{32} }, .{ .name = "per_layer_token_embd.weight", .dims = &.{128} } };
+    var tensors: std.ArrayList(TestTensor) = .empty;
+    defer tensors.deinit(gpa);
+    for (tables) |t| if (for (change) |c| {
+        if (std.mem.eql(u8, c[0], t.name)) break false;
+    } else true) try tensors.append(gpa, t);
+    try tensors.appendSlice(gpa, extra);
+
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    const W = struct {
+        fn int(list: *std.ArrayList(u8), comptime T: type, v: T) !void {
+            var x: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &x, v, .little);
+            try list.appendSlice(std.testing.allocator, &x);
+        }
+        fn str(list: *std.ArrayList(u8), s: []const u8) !void {
+            try int(list, u64, s.len);
+            try list.appendSlice(std.testing.allocator, s);
+        }
+    };
+    try b.appendSlice(gpa, "GGUF");
+    try W.int(&b, u32, 3);
+    try W.int(&b, u64, tensors.items.len);
+    try W.int(&b, u64, kv.items.len);
+    // GGUF value types: 4 u32, 6 f32, 8 string, 9 array, 10 u64.
+    for (kv.items) |e| {
+        try W.str(&b, e[0]);
+        switch (e[1]) {
+            .int => |v| {
+                try W.int(&b, u32, 4);
+                try W.int(&b, u32, v);
+            },
+            .float => |v| {
+                try W.int(&b, u32, 6);
+                try W.int(&b, u32, @bitCast(v));
+            },
+            .string => |v| {
+                try W.int(&b, u32, 8);
+                try W.str(&b, v);
+            },
+            .ints => |v| {
+                try W.int(&b, u32, 9);
+                try W.int(&b, u32, 10);
+                try W.int(&b, u64, v.len);
+                for (v) |x| try W.int(&b, u64, x);
+            },
+        }
+    }
+    var at: u64 = 0;
+    for (tensors.items) |t| {
+        try W.str(&b, t.name);
+        try W.int(&b, u32, @intCast(t.dims.len));
+        for (t.dims) |d| try W.int(&b, u64, d);
+        try W.int(&b, u32, @backingInt(t.ty));
+        try W.int(&b, u64, at);
+        if (t.ty == .f32) at += 4 * t.dims[0];
+    }
+    while (b.items.len % 32 != 0) try b.append(gpa, 0);
+    try b.appendNTimes(gpa, 0, @intCast(at));
+
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer f.deinit();
+    // The file reads its bytes in place: keep them in its arena.
+    try f.parse(try f.arena.allocator().dupe(u8, b.items), 0);
+    return f;
+}
+
+fn expectCheck(want: anyerror!void, change: []const struct { []const u8, ?TestValue }, extra: []const TestTensor) !void {
+    var f = try testModelFile(change, extra);
+    defer f.deinit();
+    if (want) |_| {
+        _ = try check(&f);
+    } else |e| try std.testing.expectError(e, check(&f));
+}
+
+test "a file this engine cannot run is refused before any GPU work, and one it can run passes" {
+    try expectCheck({}, &.{}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "general.architecture", .{ .string = "qwen3moe" } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "general.architecture", null }}, &.{});
+    // A type the kernels do not decode (39: MXFP4 in ggml).
+    try expectCheck(error.UnsupportedModel, &.{}, &.{.{ .name = "blk.0.ffn_down_exps.weight", .dims = &.{ 512, 2048 }, .ty = @fromBackingInt(@intCast(39)) }});
+    try expectCheck(error.MissingMetadata, &.{.{ "qwen4exp.expert_count", null }}, &.{});
+    try expectCheck(error.MissingMetadata, &.{.{ "qwen4exp.ple.head_offsets", null }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.attention.key_length", .{ .int = 200 } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.attention.compress_ratios", .{ .ints = &.{ 0, 4, 8 } } }}, &.{});
+    try expectCheck(error.UnsupportedTokenizer, &.{.{ "tokenizer.ggml.model", .{ .string = "llama" } }}, &.{});
+    try expectCheck(error.UnsupportedTokenizer, &.{.{ "tokenizer.ggml.pre", .{ .string = "qwen2" } }}, &.{});
+    try expectCheck(error.MissingTensor, &.{.{ "per_layer_token_embd.weight", null }}, &.{});
+    // The test's table has one row.
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(2))) } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_offsets", .{ .ints = &(@as([16]u64, @splat(std.math.maxInt(i64)))) } }}, &.{});
+    try expectCheck(error.BadMetadata, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(0))) } }}, &.{});
+    // A pack without an MTP head is one this engine runs.
+    try expectCheck({}, &.{.{ "qwen4exp.nextn_predict_layers", null }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.embedding_length_per_layer_input", .{ .int = 256 } }}, &.{});
+}
+
+test "a fault in the packed banks' trial leaves the banks, any other fault the matrix units" {
+    const Fake = struct {
+        banks: anyerror!?[]const u8 = null,
+        rest: anyerror!?[]const u8 = null,
+        runs: *usize,
+        pub fn differ(f: @This(), banks: bool) !?[]const u8 {
+            f.runs.* += 1;
+            if (try f.rest) |what| return what;
+            return if (banks) f.banks else null;
+        }
+    };
+    var runs: usize = 0;
+    const none = Model.unitsFault(Fake{ .runs = &runs }, true);
+    try std.testing.expect(none.banks == null and none.units == null and runs == 1);
+    const bank = Model.unitsFault(Fake{ .banks = "a packed down bank", .runs = &runs }, true);
+    try std.testing.expectEqualStrings("a packed down bank", bank.banks.?);
+    try std.testing.expect(bank.units == null);
+    // A bank's kernel that does not compile or run is a fault of the banks too.
+    const broken = Model.unitsFault(Fake{ .banks = error.KernelCompileFailed, .runs = &runs }, true);
+    try std.testing.expectEqualStrings("KernelCompileFailed", broken.banks.?);
+    try std.testing.expect(broken.units == null);
+    for ([_]bool{ true, false }) |banks| {
+        const units_off = Model.unitsFault(Fake{ .banks = "a packed down bank", .rest = "q8_0", .runs = &runs }, banks);
+        try std.testing.expectEqualStrings("q8_0", units_off.units.?);
+    }
+    // Banks that do not run packed are not tried.
+    const unpacked = Model.unitsFault(Fake{ .banks = "a packed down bank", .runs = &runs }, false);
+    try std.testing.expect(unpacked.banks == null and unpacked.units == null);
+}
+
+test "a projection for the output head's first stage is taken whole and for its own pack, else refused" {
+    const gpa = std.testing.allocator;
+    const dim = 128;
+    const vocab = 96;
+    const own = "the start of the output head";
+    const sizes = LowScreen.sizesOf(64, dim, vocab);
+    const bytes = try gpa.alloc(u8, 16 + sizes[0] + sizes[1] + sizes[2]);
+    defer gpa.free(bytes);
+    @memset(bytes, 0);
+    std.mem.writeInt(u32, bytes[0..4], LowScreen.magic, .little);
+    std.mem.writeInt(u32, bytes[4..8], 64, .little);
+    std.mem.writeInt(u32, bytes[8..12], std.hash.Crc32.hash(own), .little);
+    try std.testing.expectEqual(@as(usize, 64), try LowScreen.dimsOf(bytes, dim, vocab, own));
+    try std.testing.expectError(error.ScreenFileOfAnotherPack, LowScreen.dimsOf(bytes, dim, vocab, "another head"));
+    for ([_]usize{ 0, 15, 16, bytes.len - 1 }) |n| try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes[0..n], dim, vocab, own));
+    for ([_]u32{ 0, 63, 192, std.math.maxInt(u32) }) |dims| {
+        std.mem.writeInt(u32, bytes[4..8], dims, .little);
+        try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
+    }
+    bytes[0] = 0;
+    try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
+}
+
+test "the whole memory fit reserves a chunk row what the scratch takes for it, and it is off unless asked for" {
+    var f = try testModelFile(&.{}, &.{});
+    defer f.deinit();
+    var md: Model = undefined;
+    md.hp = try check(&f);
+    md.hp.vocab = 248320;
+    md.file = f;
+    md.ctx = default_ctx;
+    md.table = f.tensors.get("per_layer_token_embd.weight").?;
+    md.table.ty = .q8_0;
+    md.embd = f.tensors.get("token_embd.weight").?;
+    md.embd.ty = .q8_0;
+    md.logit_rows = 256;
+    const fixed = try md.scratchBytes(0);
+    // The logits alone: 256 rows of a float an id.
+    try std.testing.expect(fixed > 256 * 248320 * 4);
+    const row = try md.scratchBytes(1) - fixed;
+    try std.testing.expectEqual(fixed + 8192 * row, try md.scratchBytes(8192));
+    try std.testing.expect(row <= scratch_row_bytes and row > scratch_row_bytes * 95 / 100);
+    try std.testing.expectEqual(@as(usize, 585 << 10), Model.fitRowBytes());
 }

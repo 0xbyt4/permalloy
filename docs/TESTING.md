@@ -45,7 +45,7 @@ What the files test:
 | `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
 | `http.zig` | The Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
 | `kernels.zig` | Which form of a kernel is taken, and the check of the kernel sources. |
-| `model.zig` | Profiles and knobs, a trained head's file, weight files, and the order of the steps of a forward. |
+| `model.zig` | Profiles and knobs, the check that refuses a model file the engine cannot run, a trained head's file, weight files, and the order of the steps of a forward. |
 | `os.zig` | Files read by rows and by spans. |
 | `quants.zig` | Any bytes decode as any type, within their bounds. |
 | `repack.zig` | The requantization of weights at load. |

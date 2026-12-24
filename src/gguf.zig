@@ -191,18 +191,30 @@ pub const File = struct {
     /// single-file GGUF); otherwise a missing final shard falls back to a shared `ngram/Qwen4-35B-A3B-ngram-*.gguf`
     /// beside the model or one directory up (as GSQ-RCO repos ship it).
     pub fn openWithPle(allocator: std.mem.Allocator, path: []const u8, ple: ?[]const u8) !File {
+        return openSet(allocator, path, ple, true);
+    }
+
+    /// `open` for a search among many files: without a line about one that does not open.
+    pub fn probe(allocator: std.mem.Allocator, path: []const u8) !File {
+        return openSet(allocator, path, null, false);
+    }
+
+    fn openSet(allocator: std.mem.Allocator, path: []const u8, ple: ?[]const u8, say: bool) !File {
         var f = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
         errdefer f.deinit();
         const a = f.arena.allocator();
-        const first = try mapFile(a, path);
+        const first = mapFile(a, path) catch |e| return cannotOpen(say, e, path, "");
         // Before the parse can fail, so that `deinit` unmaps it.
         f.maps = try a.dupe(Map, &.{first.map});
-        try f.parse(first.map, 0);
-        const count = std.math.cast(u32, f.getInt("split.count") orelse 1) orelse return error.BadSplit;
+        f.parse(first.map, 0) catch |e| return cannotRead(say, e, path);
+        const count = std.math.cast(u32, f.getInt("split.count") orelse 1) orelse return cannotRead(say, error.BadSplit, path);
         // The count is the file's word: it must be the name's too before anything is made of it.
         var suffix_buf: [32]u8 = undefined;
         const suffix = std.fmt.bufPrint(&suffix_buf, "-00001-of-{d:0>5}.gguf", .{count}) catch return error.BadSplit;
-        if (count > 1 and !std.mem.endsWith(u8, path, suffix)) return error.BadSplit;
+        if (count > 1 and !std.mem.endsWith(u8, path, suffix)) {
+            if (say) std.debug.print("{s} belongs to a pack of {d} files: name the first of them, under its own name, which ends in {s}\n", .{ path, count, suffix });
+            return error.BadSplit;
+        }
         const extra: usize = if (count <= 1 and ple != null) 1 else 0;
         const total = @max(count, 1) + extra;
         const maps = try a.alloc(Map, total);
@@ -213,12 +225,12 @@ pub const File = struct {
         f.paths = paths[0..1];
         if (count <= 1) {
             if (ple) |ple_path| {
-                const m = try mapFile(a, ple_path);
+                const m = mapFile(a, ple_path) catch |e| return cannotOpen(say, e, ple_path, "");
                 maps[1] = m.map;
                 paths[1] = m.path;
                 f.maps = maps[0..2];
                 f.paths = paths[0..2];
-                try f.mergeShard(allocator, m.map, 1);
+                f.mergeShard(allocator, m.map, 1) catch |e| return cannotRead(say, e, ple_path);
             }
             return f;
         }
@@ -226,20 +238,22 @@ pub const File = struct {
         for (1..count) |i| {
             const last = i + 1 == count;
             const m = if (last and ple != null)
-                try mapFile(a, ple.?)
+                mapFile(a, ple.?) catch |e| return cannotOpen(say, e, ple.?, "")
             else blk: {
                 const shard_path = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ stem, i + 1, count });
                 break :blk mapFile(a, shard_path) catch |e| {
-                    if (e != error.FileNotFound or !last) return e;
-                    const shared = try findPle(a, path) orelse return e;
-                    break :blk try mapFile(a, shared);
+                    // A sandbox may answer for a file that is not there as for one it does not let be read.
+                    if ((e != error.FileNotFound and e != error.AccessDenied) or !last) return cannotOpen(say, e, shard_path, "");
+                    const shared = try findPle(a, path) orelse
+                        return cannotOpen(say, e, shard_path, ", and no n-gram table (ngram/*.gguf) beside it or one directory up; name the table with --ple");
+                    break :blk mapFile(a, shared) catch |e2| return cannotOpen(say, e2, shared, "");
                 };
             };
             maps[i] = m.map;
             paths[i] = m.path;
             f.maps = maps[0 .. i + 1];
             f.paths = paths[0 .. i + 1];
-            try f.mergeShard(allocator, m.map, @intCast(i));
+            f.mergeShard(allocator, m.map, @intCast(i)) catch |e| return cannotRead(say, e, m.path);
         }
         return f;
     }
@@ -279,6 +293,24 @@ pub const File = struct {
 
     fn isTable(name: []const u8) bool {
         return std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null;
+    }
+
+    /// Says which file did not open, and returns its error.
+    fn cannotOpen(say: bool, e: anytype, path: []const u8, why: []const u8) @TypeOf(e) {
+        if (say) std.debug.print("cannot open {s} ({s}){s}\n", .{ path, @errorName(e), why });
+        return e;
+    }
+
+    /// Says which file is not what its place asks for, and returns the error.
+    fn cannotRead(say: bool, e: anytype, path: []const u8) @TypeOf(e) {
+        if (say) std.debug.print("cannot read {s} ({s}): {s}\n", .{ path, @errorName(e), switch (@as(anyerror, e)) {
+            error.BadMagic => "not a GGUF file",
+            error.UnsupportedVersion => "GGUF of a version this engine does not read",
+            error.DuplicateKey => "a tensor or a setting is there twice; is it a part of another model?",
+            error.OutOfMemory => "no memory left",
+            else => "the file is damaged or did not arrive whole; download it again",
+        } });
+        return e;
     }
 
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {
@@ -437,6 +469,33 @@ fn testParse(bytes: []const u8) Error!File {
     errdefer f.arena.deinit();
     try f.parse(bytes, 0);
     return f;
+}
+
+test "a pack's parts open as one; a missing, cut or wrongly named part ends the open with its error" {
+    const gpa = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const one = try testFile(&.{.{ "split.count", 2 }}, &.{.{ .name = "a", .dims = &.{4} }}, null, 16);
+    defer gpa.free(one);
+    const two = try testFile(&.{.{ "split.count", 2 }}, &.{.{ .name = "b", .dims = &.{4} }}, null, 16);
+    defer gpa.free(two);
+    var buf: [2][128]u8 = undefined;
+    const first = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/m-00001-of-00002.gguf", .{dir.sub_path});
+    const second = try std.fmt.bufPrint(&buf[1], ".zig-cache/tmp/{s}/m-00002-of-00002.gguf", .{dir.sub_path});
+    try dir.dir.writeFile(io, .{ .sub_path = "m-00001-of-00002.gguf", .data = one });
+    try std.testing.expectError(error.FileNotFound, File.open(gpa, first));
+    try dir.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = two[0 .. two.len - 16] });
+    try std.testing.expectError(error.Truncated, File.open(gpa, first));
+    try std.testing.expectError(error.Truncated, File.probe(gpa, first));
+    try dir.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = one });
+    try std.testing.expectError(error.DuplicateKey, File.open(gpa, first));
+    try dir.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = two });
+    try std.testing.expectError(error.BadSplit, File.open(gpa, second));
+    var f = try File.open(gpa, first);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 2), f.tensors.count());
+    try std.testing.expectEqual(@as(u32, 1), f.tensors.get("b").?.shard);
 }
 
 test "a well-formed tensor directory gives each tensor its bytes" {

@@ -45,6 +45,7 @@ Caching, no matrix units).
   (then `gdn_step`) and `draft_pick` (then the CPU draws the drafts).
 - On a GPU with matrix units, the engine runs one small product of each form that uses them and compares it with the
   plain kernel (src/units.zig). If one differs, it prints one line and does not use the matrix units in that process.
+  If only a packed expert bank differs, it leaves the packed banks alone and reads the file's.
 
 ### Kernel choice by GPU generation
 
@@ -75,11 +76,11 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 
 | Assumption | Source | 16 to 32 GB | Status |
 |---|---|---|---|
-| The load aims to stay under 80% of Metal's `recommendedMaxWorkingSetSize`. | src/model.zig:168, src/model.zig:1245-1249 | The budget scales with the working set | verified on M5 Pro only |
-| The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig:170-174, src/model.zig:1251-1260 | Shorter default context | verified on M5 Pro only |
-| Chunk (prompt) rows a forward are fitted to what is left of the budget. | src/model.zig:1262-1266 | Fewer rows a chunk, slower prompt reading | verified on M5 Pro only |
-| State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig:183, src/model.zig:203, src/model.zig:210, src/model.zig:1058 | Depends on the working set Metal reports | verified on M5 Pro only |
-| The loader does not refuse a model that is larger than the budget. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/models.zig:39, src/models.zig:130, src/models.zig:223-234 | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
+| The load aims to stay under 80% of Metal's `recommendedMaxWorkingSetSize`. | src/model.zig `working_set_share`, `Model.free` | The budget scales with the working set | verified on M5 Pro only |
+| The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig `Model.fitCtx` | Shorter default context | verified on M5 Pro only |
+| Chunk (prompt) rows a forward are fitted to what is left of the budget at 585 KB a row. The scratch takes 682 KB a row, and 180 to 370 MB that do not grow with the rows: up to about 1.1 GB more than the fit counts. `OPENMX_FIT_WHOLE` (bench) counts all of it. | src/model.zig `Model.fitChunkRows`, `fit_row_bytes` | Fewer rows a chunk, slower prompt reading | verified on M5 Pro only |
+| State copies kept for draft checks: 6 when the working set is 20 GiB or more, else 4. | src/model.zig `slots_memory` | Depends on the working set Metal reports | verified on M5 Pro only |
+| The loader does not refuse a model that is larger than the budget. Where the weights, the buffers and the full conversations come to more than the whole working set, a line at the load says so. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/model.zig `Model.load`, src/models.zig `show` | A pack marked "does not fit" still loads; how it runs then is not measured | verified on M5 Pro only |
 
 The measured memory footprint is 24.4 GB with the 15.5 GB weight file (M5 Pro, 48 GB, macOS 27). The record
 does not give the context size, slot count or profile; this number will be measured again (see the README). The working

@@ -80,9 +80,6 @@ const commands = [_]struct { name: []const u8, least: usize, most: usize, takes:
     .{ .name = "tower", .least = 3, .most = 4, .takes = "MMPROJ.gguf IMAGE OUT [WIDTH]" },
 };
 
-/// The longest `--ctx` taken: a bound on the arithmetic, far past what the model was made for.
-const most_ctx = 1 << 20;
-
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator(); // everything lives as long as the process
     var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
@@ -148,7 +145,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, arg, "--port")) {
                 port = whole(arg, value, 1, std.math.maxInt(u16));
             } else if (std.mem.eql(u8, arg, "--ctx")) {
-                ctx = whole(arg, value, 1, most_ctx);
+                ctx = whole(arg, value, 1, model.most_ctx);
             } else if (std.mem.eql(u8, arg, "--mmproj")) {
                 mmproj = value;
             } else if (std.mem.eql(u8, arg, "--ple")) {
