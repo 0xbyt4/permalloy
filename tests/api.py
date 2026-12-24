@@ -1,8 +1,10 @@
 """Mega test 3: the chat endpoint end to end, against a running openmx server.
 
     python3 -I tests/api.py <port> <context tokens the server was started with> <the server's log>
+    python3 -I tests/api.py <port> --undrafted <the first run's log>
 
-A second openmx server started with --no-mtp listens on the next port.
+The first run keeps some of its replies beside the log. The second, against a server started with --no-mtp, asks for them
+again: the drafts must not have changed them. One server at a time, as two models need twice the memory.
 """
 
 import base64
@@ -14,7 +16,8 @@ import sys
 import time
 import zlib
 
-port, ctx, log = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+port, log = int(sys.argv[1]), sys.argv[3]
+kept = log + ".replies.json"
 failures = 0
 
 
@@ -24,17 +27,32 @@ def check(name, ok, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {name}{': ' + str(detail) if detail and not ok else ''}", flush=True)
 
 
-def request(method, path, body=None, to=port):
-    conn = http.client.HTTPConnection("127.0.0.1", to, timeout=600)
+def request(method, path, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
     conn.request(method, path, body if isinstance(body, (bytes, type(None))) else json.dumps(body), {"Content-Type": "application/json"})
     r = conn.getresponse()
     return r.status, json.loads(r.read())
 
 
-def chat(to=port, **body):
-    status, r = request("POST", "/v1/chat/completions", body, to)
+def chat(**body):
+    status, r = request("POST", "/v1/chat/completions", body)
     assert status == 200, (status, r)
     return r
+
+
+if sys.argv[2] == "--undrafted":
+    for name, body, message, tokens in json.load(open(kept)):
+        r = chat(**body)
+        now = r["choices"][0]["message"], r["usage"]["completion_tokens"]
+        check(f"drafts change no reply ({name})", now == (message, tokens), (now, message, tokens))
+    print(f"{failures} failed")
+    sys.exit(failures > 0)
+ctx = int(sys.argv[2])
+replies = []  # what the server without drafts is asked again: a name, the request, its message and its token count
+
+
+def keep(name, body, r):
+    replies.append((name, body, r["choices"][0]["message"], r["usage"]["completion_tokens"]))
 
 
 def stream(**body):
@@ -208,9 +226,8 @@ check("a resumed reply equals the fresh one", "alpha" in fresh[0] and "beta" in 
 # Most drafts come where the text is predictable.
 for name, text, bar in [("counting", "Count from 1 to 150, separated by commas.", 0.8), ("code", "Write a Python function that checks whether a string is a palindrome, with a docstring and three tests.", 0.5)]:
     ask = dict(messages=[user(text)], temperature=0, max_tokens=300, reasoning_effort="off")
-    drafted, plain = chat(**ask), chat(port + 1, **ask)
+    keep(name, ask, chat(**ask))
     came, made = map(int, re.findall(r"(\d+) of (\d+) drafts came", open(log).read())[-1])
-    check(f"drafts change no reply ({name})", drafted["choices"][0]["message"] == plain["choices"][0]["message"] and drafted["usage"] == plain["usage"], (drafted, plain))
     check(f"drafts come ({name})", made > 50 and came >= bar * made, f"{came} of {made}")
 
 # Images: a picture's rows stand where its token stood, and what it shows is part of what the cache matches.
@@ -221,11 +238,15 @@ def quadrants(colors, w=448, h=320):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
-def look(picture, to=port, mime="image/png"):
+def picture_ask(picture, mime="image/png"):
     url = picture if isinstance(picture, str) else f"data:{mime};base64," + base64.b64encode(picture).decode()
     text = "Name the colours of the four quadrants: top-left, top-right, bottom-left, bottom-right. Four words."
     content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": text}]
-    return request("POST", "/v1/chat/completions", dict(messages=[{"role": "user", "content": content}], temperature=0, max_tokens=40, reasoning_effort="off"), to)
+    return dict(messages=[{"role": "user", "content": content}], temperature=0, max_tokens=40, reasoning_effort="off")
+
+
+def look(picture, **kind):
+    return request("POST", "/v1/chat/completions", picture_ask(picture, **kind))
 
 
 def colours(r):
@@ -243,8 +264,7 @@ else:
     check("the same image comes from the cache", again["usage"]["prompt_tokens_details"]["cached_tokens"] == seen - 1 and colours(again) == colours(r), again)
     _, other = look(quadrants([BLUE, YELLOW, GREEN, RED]))
     check("another image in its place does not", other["usage"]["prompt_tokens_details"]["cached_tokens"] < 8 and colours(other) == ["blue", "yellow", "green", "red"], other)
-    _, plain = look(quadrants([BLUE, YELLOW, GREEN, RED]), port + 1)
-    check("drafts change no reply (image)", other["choices"][0]["message"] == plain["choices"][0]["message"], (other, plain))
+    keep("image", picture_ask(quadrants([BLUE, YELLOW, GREEN, RED])), other)
 for name, picture in (("a picture that does not decode", b"not a picture"), ("an image to fetch", "https://example.com/picture.png")):
     status, r = look(picture)
     check(f"{name} is a 400", status == 400 and r["error"]["type"] == "invalid_request_error", r)
@@ -255,4 +275,5 @@ check("over-context prompt is a 400", status == 400 and r["error"]["code"] == "c
 r = chat(messages=[user("word " * (ctx - 30))], temperature=0, max_tokens=1000, reasoning_effort="off")
 check("a reply stops at the context's end", r["choices"][0]["finish_reason"] == "length" and r["usage"]["total_tokens"] == ctx, r["usage"])
 
+json.dump(replies, open(kept, "w"))
 sys.exit(failures != 0)
