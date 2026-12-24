@@ -160,11 +160,11 @@ A `POST` without `Content-Type: application/json` gives `415` (see [Connection r
 | `messages` | Required. A list. See [Messages](#messages). |
 | `stream` | `true`: server-sent events. Default `false`. |
 | `stream_options.include_usage` | `true`: one extra chunk with `usage` before `[DONE]`. |
-| `max_completion_tokens`, `max_tokens` | Limit on generated tokens. `max_completion_tokens` wins when both are set. The limit counts reasoning tokens, content tokens and tool call tokens. No limit by default, except the context. |
+| `max_completion_tokens`, `max_tokens` | Limit on generated tokens. `max_completion_tokens` wins when both are set. The limit counts reasoning tokens, content tokens and tool call tokens. No limit by default or below `0` (`-1`), except the context. `0` runs the prompt and writes nothing. |
 | `temperature` | Default: the model file's `general.sampling.temp`, else `1.0`. `0` or less: always the likeliest token. |
 | `top_k` | Default: the model file's `general.sampling.top_k`, else `0`. `0`: no top-k cut. |
 | `top_p` | Default: the model file's `general.sampling.top_p`, else `1.0`. |
-| `seed` | Seed of the random generator. The server uses the absolute value. Default: taken from the clock. |
+| `seed` | Seed of the random generator, a whole number up to 2^64 - 1. The server uses the absolute value. Default, and for `-1` as in llama-server: taken from the clock. |
 | `stop` | A string or a list of strings. See [Stop sequences](#stop-sequences). |
 | `tools` | A list of function tools. See [Tool calls](#tool-calls). |
 | `tool_choice` | Only `"none"` has an effect: the server then leaves the tools out of the prompt. |

@@ -309,7 +309,7 @@ pub const Server = struct {
         const stream = boolean(field(root, "stream")) orelse false;
         const include_usage = boolean(field(field(root, "stream_options") orelse .null, "include_usage")) orelse false;
         const effort = effortOf(root);
-        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| whole(n, std.math.maxInt(usize)) else std.math.maxInt(usize);
+        const limit = limitOf(number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens")));
         const top_logprobs: ?usize = if (boolean(field(root, "logprobs")) orelse false)
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
@@ -367,7 +367,7 @@ pub const Server = struct {
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = if (chain != null) @floatCast(number(field(root, "min_p")) orelse 0) else 0,
             .order = if (chain) |named| named.order else &sample.default_order,
-            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
+            .rng = .init(seedOf(root) orelse os.nowNs() % (1 << 52)),
         }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
@@ -433,8 +433,7 @@ pub const Server = struct {
             .too_long => |least| return fail(conn, a, 400, "exceed_context_size_error", try std.fmt.allocPrint(a, "request (at least {d} tokens with its pictures) exceeds the available context size ({d} tokens), try increasing it", .{ least, self.md.ctx })),
         };
         const stream = boolean(field(root, "stream")) orelse false;
-        const n_predict = number(field(root, "n_predict")) orelse -1;
-        const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else whole(n_predict, std.math.maxInt(usize));
+        const limit = limitOf(number(field(root, "n_predict")));
 
         // The sampler chain. Without `samplers`, llama-server's default one less what openmx has not.
         const chain = switch (try chainOf(a, root)) {
@@ -506,7 +505,7 @@ pub const Server = struct {
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
             .order = chain.order,
-            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
+            .rng = .init(seedOf(root) orelse os.nowNs() % (1 << 52)),
         }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
@@ -1497,6 +1496,22 @@ test "/completion takes no pictures without `multimodal_data`, null or an empty 
 
 test "/completion takes one picture a `<|image_pad|>` of the prompt, in order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+/// The most tokens a reply may have. None asked for, or below 0 as llama-server's clients say it: no limit.
+fn limitOf(asked: ?f64) usize {
+    const n = asked orelse return std.math.maxInt(usize);
+    return if (n < 0) std.math.maxInt(usize) else whole(n, std.math.maxInt(usize));
+}
+
+/// The request's seed, its absolute value; null for none, or for -1, which asks llama-server for a random one.
+fn seedOf(root: Value) ?u64 {
+    return switch (field(root, "seed") orelse return null) {
+        .integer => |i| if (i == -1) null else @abs(i),
+        // Past 2^63: as it stands where it fits, a double would round it.
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch whole(@abs(number(field(root, "seed")).?), std.math.maxInt(u64)),
+        else => |v| if (number(v).? == -1) null else whole(@abs(number(v).?), std.math.maxInt(u64)),
+    };
+}
+
     defer arena.deinit();
     const a = arena.allocator();
     const got = try testPictures(a, "{\"multimodal_data\":[\"data:image/png;base64,AA==\",\"data:image/png;base64,AQ==\"]}", true, &.{ 1, 7, 2, 7 });
@@ -1509,6 +1524,8 @@ test "/completion refuses pictures that are not a list, without a tower, or not 
     defer arena.deinit();
     const a = arena.allocator();
     const one = "{\"multimodal_data\":[\"data:image/png;base64,AA==\"]}";
+        // An integer past 64 bits.
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
     try std.testing.expectEqualStrings("`multimodal_data` must be a list of base64 `data:` URLs", (try testPictures(a, "{\"multimodal_data\":\"data:image/png;base64,AA==\"}", true, &.{7})).bad);
     try std.testing.expectEqualStrings(no_tower, (try testPictures(a, one, false, &.{7})).bad);
     try std.testing.expectEqualStrings(
@@ -1904,6 +1921,29 @@ test "samplers: none is null, penalties count only first, an unknown stage is re
             return chainOf(al, try std.json.parseFromSliceLeaky(Value, al, body, .{}));
         }
     }.f;
+test "a limit below 0 is none, and a seed of -1 is no seed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = std.math.maxInt(usize);
+    for ([_]struct { ?f64, usize }{ .{ null, most }, .{ -1, most }, .{ -2, most }, .{ 0, 0 }, .{ 7, 7 }, .{ 1e30, most } }) |c|
+        try std.testing.expectEqual(c[1], limitOf(c[0]));
+    const cases = [_]struct { []const u8, ?u64 }{
+        .{ "{}", null },
+        .{ "{\"seed\":-1}", null },
+        .{ "{\"seed\":-1.0}", null },
+        .{ "{\"seed\":7}", 7 },
+        .{ "{\"seed\":7.0}", 7 },
+        .{ "{\"seed\":-7}", 7 },
+        // Neighbours past 2^53 stay apart, up to the last 64-bit one.
+        .{ "{\"seed\":9007199254740993}", 9007199254740993 },
+        .{ "{\"seed\":18446744073709551615}", most },
+        .{ "{\"seed\":18446744073709551614}", most - 1 },
+        .{ "{\"seed\":99999999999999999999}", most },
+    };
+    for (cases) |c| try std.testing.expectEqual(c[1], seedOf((try parseBody(a, c[0])).ok));
+}
+
     try std.testing.expect((try parse(a, "{}")).ok == null);
     const app = (try parse(a, "{\"samplers\":[\"top_p\",\"top_k\",\"temperature\"]}")).ok.?;
     try std.testing.expectEqualSlices(sample.Stage, &.{ .top_p, .top_k, .temperature }, app.order);
