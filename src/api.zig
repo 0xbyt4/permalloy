@@ -770,12 +770,14 @@ pub const Run = struct {
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
         const changes = try r.adjusting.run(r.a, md.logitsRow(r.slot.logitRow()), r.slot.st.ids.items, r.penalty, r.bias, r.dry);
+        for (changes) |c| if (c.new > c.old) md.raised(r.slot.logitRow(), c.id);
         r.lse = md.top(r.slot.logitRow(), &r.cands);
-        // `top` takes the row's mass from the GPU's chunk sums: less what the changes took off.
-        // What little a ban of nearly all of it leaves is lost in the rounding of the sum: added up anew.
+        // `top` takes the row's mass from the GPU's chunk sums: with what the changes took off or put on.
+        // What little a ban of nearly all of it leaves is lost in the rounding of the sum, as is all of it under a
+        // logit raised far above it: added up anew.
         if (changes.len > 0) {
             const left = 1 + rescaled(changes, r.lse);
-            r.lse = if (left < 0.01) md.mass(r.slot.logitRow()) else r.lse + @as(f32, @floatCast(@log(left)));
+            r.lse = if (left > 0.01 and left < 100) r.lse + @as(f32, @floatCast(@log(left))) else md.mass(r.slot.logitRow());
         }
         const t2 = os.nowNs();
         if (tm.on and r.slot.chunked) {
