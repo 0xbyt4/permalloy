@@ -40,6 +40,11 @@ pub const GgmlType = enum(u32) {
         return std.enums.tagName(GgmlType, self) != null;
     }
 
+    /// Whether a GGUF tensor of this type number is one we decode: ggml may give the engine's own numbers to types of its.
+    pub fn inFile(self: GgmlType) bool {
+        return self.supported() and self != .i4 and self != .i4s;
+    }
+
     /// Weights per block. Unsupported types return 0.
     pub fn blockElems(self: GgmlType) usize {
         return switch (self) {
@@ -431,4 +436,18 @@ fn iq1M(b: []const u8, y: []f32) void {
             iq1Group(y[32 * ib + 8 * l ..], idx, dl, qh & 8 != 0);
         }
     }
+}
+
+test "any bytes decode as any type, and a length that is not whole blocks is an error" {
+    var prng = std.Random.DefaultPrng.init(0x1b10c);
+    const rng = prng.random();
+    for (std.enums.values(GgmlType)) |ty| for (0..2000) |round| {
+        var src: [256]u8 = undefined;
+        rng.bytes(&src);
+        // The ends of every index into a grid.
+        if (round < 2) @memset(&src, if (round == 0) 0 else 0xff);
+        var y: [256]f32 = undefined;
+        try dequantize(ty, src[0..ty.blockBytes()], y[0..ty.blockElems()]);
+        try std.testing.expectError(error.BadLength, dequantize(ty, src[0 .. ty.blockBytes() - 1], y[0..ty.blockElems()]));
+    };
 }

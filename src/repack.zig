@@ -284,3 +284,22 @@ test "bf16 keeps the values it can hold and rounds the others to the nearest" {
     // The last two lie halfway between 1 and 1.0078125 and between that and 1.015625: to the even one.
     try std.testing.expectEqualSlices(f32, &.{ 1.0, -0.0116577148, 3.140625, 1.0, 1.015625 }, &y);
 }
+
+test "weights that are not finite, or too large or small for a half, make whole blocks" {
+    var prng = std.Random.DefaultPrng.init(0xbad);
+    const rng = prng.random();
+    const odd = [_]f32{ 0, -0.0, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), std.math.floatMax(f32), -std.math.floatMax(f32), std.math.floatTrueMin(f32), 1e-9, 1e9, 1 };
+    for (std.enums.values(GgmlType)) |ty| if (makes(ty)) for (0..500) |round| {
+        var x: [256]f32 = undefined;
+        for (&x) |*v| v.* = switch (round % 3) {
+            0 => @bitCast(rng.int(u32)),
+            1 => odd[rng.uintLessThan(usize, odd.len)],
+            else => if (rng.uintLessThan(u8, 64) == 0) odd[rng.uintLessThan(usize, odd.len)] else rng.floatNorm(f32),
+        };
+        var out: [1024]u8 = undefined;
+        const n = x.len / ty.blockElems() * ty.blockBytes();
+        quantize(ty, &x, out[0..n]);
+        var y: [256]f32 = undefined;
+        try quants.dequantize(ty, out[0..n], &y);
+    };
+}
