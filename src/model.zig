@@ -1,7 +1,7 @@
 //! The Qwen4 trunk. Weights stay where the GGUF has them (the mapped shards wrapped as Metal buffers, tensors bound
 //! by offset, blocks decoded inside the kernels) and in llama.cpp's layout: fused projections, tiled GatedDeltaNet
-//! value heads, folded norms. A forward is data: per row count, a flat list of dispatches built once, encoded into
-//! one command buffer per step. Math: transformers' modeling_qwen4_exp.py; tests/ref.py is the same in numpy.
+//! value heads, folded norms. A forward is data: per row count, a flat list of dispatches built once, encoded anew
+//! for each forward into a few command buffers (`Model.run`). Math: transformers' modeling_qwen4_exp.py.
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const quants = @import("quants.zig");
@@ -748,6 +748,12 @@ const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
 /// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less). OPENMX_EARLY (bench) sets it.
 const default_early_steps = 32;
+/// OPENMX_MIDDLE: the steps after those that go to the GPU as a third command buffer, 0: none. Without it the GPU runs out
+/// of work: the steps ahead of the n-gram rows' take it some 0.3 ms, and the rest is one buffer that takes as long to encode.
+/// The runs with OPENMX_TIMING on an M5 Pro show it idle there for 0.07 to 0.19 ms a forward (`between`). Not measured yet.
+const default_middle_steps = 0;
+/// OPENMX_ASIDE: the order of a decode forward's last steps. Not measured yet.
+const aside_default = false;
 /// The last steps of a forward whose end is polled (`Model.wakes`), in a command buffer of their own: about a
 /// millisecond.
 const polled_steps = 48;
@@ -1507,14 +1513,16 @@ const Step = struct {
 fn bindKey(bind: Bind) usize {
     return switch (bind.src) {
         .fixed => |b| b.key(),
-        .slot => |s| @backingInt(s) + 1,
+        .slot => |s| @as(usize, @backingInt(s)) + 1,
     };
 }
 
-/// Whether two steps touch a buffer one of them writes: they then keep their order.
+/// Whether step `b` touches a buffer that step `a` before it writes, or writes one it touches: they then keep their
+/// order. Two writes are no reason where `b` writes apart.
 fn conflict(a: *const Step, b: *const Step) bool {
     for (a.binds) |x| for (b.binds) |y| {
-        if (bindKey(x) == bindKey(y) and (a.writes(x) or b.writes(y))) return true;
+        const writes = [2]bool{ a.writes(x), b.writes(y) };
+        if (bindKey(x) == bindKey(y) and (writes[0] or writes[1]) and !(b.apart and writes[0] and writes[1])) return true;
     };
     return false;
 }
@@ -1526,6 +1534,26 @@ fn hoist(steps: []Step, from: usize) void {
         var at = i;
         while (at > 0 and !conflict(&steps[at - 1], &steps[i])) at -= 1;
         std.mem.rotate(Step, steps[at .. i + 1], i - at);
+    }
+}
+
+/// Puts each step into the first group it can stand in, behind the groups of all the steps before it that it conflicts
+/// with: `markWaits` then finds as few waits as the longest chain of conflicts has. In a group the steps keep their order.
+fn inGroups(gpa: std.mem.Allocator, steps: []Step) !void {
+    const group = try gpa.alloc(usize, steps.len);
+    defer gpa.free(group);
+    for (steps, group, 0..) |*step, *g, i| {
+        g.* = 0;
+        for (steps[0..i], group[0..i]) |*before, at| {
+            if (conflict(before, step)) g.* = @max(g.*, at + 1);
+        }
+    }
+    for (1..steps.len) |i| {
+        var at = i;
+        while (at > 0 and group[at - 1] > group[at]) : (at -= 1) {
+            std.mem.swap(usize, &group[at - 1], &group[at]);
+            std.mem.swap(Step, &steps[at - 1], &steps[at]);
+        }
     }
 }
 
@@ -2015,6 +2043,16 @@ const Awake = struct {
     turn: u1 = 0,
     /// The last command buffer behind each mark, until its status is read.
     last: [2]?metal.Commands = @splat(null),
+    /// How many in a row have failed.
+    failed: u8 = 0,
+    /// A reset of the GPU, which another program may cause, fails what runs behind both marks and no more.
+    const most_failed = 8;
+
+    /// One is over, well or not: whether to go on with them.
+    fn ended(a: *Awake, well: bool) bool {
+        a.failed = if (well) 0 else a.failed + 1;
+        return a.failed < most_failed;
+    }
 };
 
 /// A run of drafts the GPU makes without the host between its passes (`Model.draftChain`), a place for each pass.
@@ -2092,6 +2130,16 @@ const Scratch = struct {
     /// A state's `gdn` and `hist` as a chunk forward passed them at its `keep` row.
     kept_gdn: Buf,
     kept_hist: Buf,
+
+    /// The same buffers but for those of a hyper-connection's read, which are of `max_rows` rows: for a block that runs
+    /// beside another (`Model.aside`).
+    fn beside(s: Scratch, dev: metal.Device, hp: Hparams) !Scratch {
+        var own = s;
+        own.x = try dev.buffer(max_rows * hp.dim * 4);
+        own.hn = try dev.buffer(max_rows * hp.hc * hp.dim * 4);
+        own.low = try dev.buffer(max_rows * (hp.low + hp.hc) * 4);
+        return own;
+    }
 };
 
 pub const Model = struct {
@@ -2159,6 +2207,8 @@ pub const Model = struct {
     read_rows: usize = 0,
     embd: gguf.Tensor,
     scratch: Scratch,
+    /// What the MTP head's rows of a decode forward work in when they run beside the output's readout (OPENMX_ASIDE).
+    aside: ?Scratch = null,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
     ctl: Buf,
     head_ctl: Buf,
@@ -2995,6 +3045,7 @@ pub const Model = struct {
 
     fn allocScratch(md: *Model) !void {
         md.scratch = try md.scratchOf(md.chunk_rows, md.dev);
+        if (md.hp.mtp) md.aside = try md.scratch.beside(md.dev, md.hp);
         if (bench) md.printScratch();
     }
 
@@ -3435,6 +3486,12 @@ pub const Model = struct {
         picks: usize,
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
+        /// What a hyper-connection's read and the attention work in, if not the model's scratch (`Model.aside`).
+        own: ?*const Scratch = null,
+
+        fn buffers(b: *const Builder) *const Scratch {
+            return b.own orelse &b.md.scratch;
+        }
 
         /// Every step comes through here: an error if its kernel declares a buffer that `binds` leaves out.
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
@@ -3501,6 +3558,7 @@ pub const Model = struct {
                         };
                         if (other) |u| binds[3] = .{ .index = 3, .src = .{ .fixed = u.buf }, .off = u.off };
                         try b.add(wt.leaf, launch, binds[0..if (other != null) 4 else 3]);
+                        b.last().apart = b.own != null and at != 0;
                     }
                     return;
                 };
@@ -3665,7 +3723,7 @@ pub const Model = struct {
         fn hcRead(b: *Builder, norm: []const u8, down: []const u8, up: []const u8, add_y: bool) !void {
             const md = b.md;
             const hp = md.hp;
-            const s = &md.scratch;
+            const s = b.buffers();
             try b.streams(add_y, try b.param(3, norm));
             const dn = try b.w(down);
             try b.linear(dn, s.hn, s.low, .{ .act = .hc });
@@ -3691,7 +3749,7 @@ pub const Model = struct {
         /// kernels/hc.metal: h += y by the injection weights, and / or hn = h normed.
         fn streams(b: *Builder, add_y: bool, norm: ?Bind) !void {
             const hp = b.md.hp;
-            const s = &b.md.scratch;
+            const s = b.buffers();
             const moe_y = b.moe_y;
             std.debug.assert(add_y or !moe_y);
             b.moe_y = false;
@@ -3777,7 +3835,7 @@ pub const Model = struct {
         fn attention(b: *Builder, index: usize, keys: bool) !void {
             const md = b.md;
             const hp = md.hp;
-            const s = &md.scratch;
+            const s = b.buffers();
             // This layer's part of a token's (or block's) row in the histories, in bytes.
             const cache = index * hp.kv * hp.hd * 2;
             const idx = index * hp.idx_dim * 2;
@@ -4045,12 +4103,6 @@ pub const Model = struct {
             b.h = null;
         }
 
-        /// The MTP head (its block is the prefix, its control block the builder's). A row is the token at a
-        /// position with the streams the token before it left: h = nextn.eh_proj [embedding | streams], both
-        /// normed (kernels/mtp_in.metal), then the block. Behind a forward of the trunk (not `drafting`) the rows
-        /// are that forward's tokens and only the block's history takes them: the streams of the token before a
-        /// forward's first are in the state, where the last token's then go. A draft is one row and runs the
-        /// whole block to logits, off the streams at `before`.
         /// `readout` over the shortlist in two stages (`HeadScreen`), `out` the output head.
         fn screenShort(b: *Builder, out: Weight) !void {
             const md = b.md;
@@ -4088,6 +4140,13 @@ pub const Model = struct {
                 .{ .index = 6, .src = .{ .fixed = hs.kept }, .off = 4 },
             });
         }
+
+        /// The MTP head (its block is the prefix, its control block the builder's). A row is the token at a
+        /// position with the streams the token before it left: h = nextn.eh_proj [embedding | streams], both
+        /// normed (kernels/mtp_in.metal), then the block. Behind a forward of the trunk (not `drafting`) the rows
+        /// are that forward's tokens and only the block's history takes them: the streams of the token before a
+        /// forward's first are in the state, where the last token's then go. A draft is one row and runs the
+        /// whole block to logits, off the streams at `before`.
         fn head(b: *Builder, drafting: bool, before: Bind) !void {
             const md = b.md;
             const hp = md.hp;
@@ -4768,6 +4827,7 @@ pub const Model = struct {
             }
         }
         b.prefix = "";
+        const readout_from = b.steps.items.len;
         if (which == .wide) {
             // The rows to read out, last of the forward, where the MTP head's block leaves them be.
             try b.streams(true, null);
@@ -4797,8 +4857,12 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             const head_from = b.steps.items.len;
+            // OPENMX_ASIDE: beside the whole readout, none of which then waits for a step of the head's.
+            const aside = !which.chunked() and md.aside != null and (if (knob("OPENMX_ASIDE")) |v| v[0] != '0' else aside_default);
+            if (aside) b.own = &md.aside.?;
             try b.head(false, sl(2, .hist, last));
-            hoist(b.steps.items, head_from);
+            b.own = null;
+            if (aside) try inGroups(md.gpa, b.steps.items[readout_from..]) else hoist(b.steps.items, head_from);
         }
         if (which == .wide) {
             const from = b.steps.items.len;
@@ -5299,19 +5363,18 @@ pub const Model = struct {
     }
 
     /// Whether the GPU is to be kept busy behind the next command buffer. Not where the work of two before, behind the
-    /// same mark, still runs: the command buffer would wait for it. If that work failed, never again.
+    /// same mark, still runs: the command buffer would wait for it. If that work keeps failing (`Awake.ended`), never again.
     fn awakeNow(md: *Model) bool {
         const a = if (md.awake) |*a| a else return false;
         if (turnedOff("OPENMX_AWAKE")) return false;
         const last = a.last[a.turn] orelse return true;
         if (!last.over()) return false;
         a.last[a.turn] = null;
-        last.close() catch {
-            std.debug.print("the work that keeps the GPU awake failed: off\n", .{});
-            md.awake = null;
-            return false;
-        };
-        return true;
+        const well = if (last.close()) |_| true else |_| false;
+        if (a.ended(well)) return true;
+        std.debug.print("the work that keeps the GPU awake failed {d} times in a row: off\n", .{Awake.most_failed});
+        md.awake = null;
+        return false;
     }
 
     /// Every command buffer so far is over and went well, or the error: the end of a reply. Then what was picked from
@@ -5376,6 +5439,9 @@ pub const Model = struct {
         const bans = !whole_head and md.screen.?.banned.as(u32)[0] != 0;
         const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
+        var first_at: usize = 0;
+        var middle: ?metal.Commands = null;
+        const middle_steps: usize = if (knob("OPENMX_MIDDLE")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_middle_steps else default_middle_steps;
         // Where the end is polled, all but the last steps: this thread sleeps until those begin.
         var most: ?metal.Commands = null;
         const polled = n <= slots and !which.chunked() and md.profile == null and md.wakes();
@@ -5398,6 +5464,15 @@ pub const Model = struct {
                 cmds.commit();
                 try md.behind.add(cmds, false, gpu_limit);
                 first = cmds;
+                first_at = i;
+                cmds = md.dev.concurrent();
+                bound = .{};
+            }
+            if (middle_steps != 0 and polled and first != null and i == first_at + middle_steps and i + polled_steps < steps.len) {
+                md.waitNgrams(which);
+                cmds.commit();
+                try md.behind.add(cmds, false, gpu_limit);
+                middle = cmds;
                 cmds = md.dev.concurrent();
                 bound = .{};
             }
@@ -5506,7 +5581,7 @@ pub const Model = struct {
         const t_end = os.nowNs();
         md.last_run = @as(f64, @floatFromInt(t_end - t0)) / 1e6;
         // In the order of their commits; the times are read behind the status, which a poll does not wait for.
-        const parts = [_]?metal.Commands{ first, most, trunk, cmds };
+        const parts = [_]?metal.Commands{ first, middle, most, trunk, cmds };
         var stamps: [parts.len]?metal.Times = @splat(null);
         md.last_gpu = null;
         if (clock.on or md.trial != null or md.head_trial != null) {
@@ -5533,7 +5608,7 @@ pub const Model = struct {
             clock.encode_ns[k] += t_commit - t0;
             clock.wait_ns[k] += t_end - t_commit;
             clock.run_ns[k] += t_end - t0;
-            clock.cmdbufs[k] += 1 + @as(u64, @intFromBool(most != null)) + @as(u64, @intFromBool(first != null)) + @as(u64, @intFromBool(trunk != null));
+            for (parts) |part| clock.cmdbufs[k] += @intFromBool(part != null);
             clock.dispatches[k] += dispatched;
             clock.barriers[k] += barriers;
             clock.gpu_ns[k] += @intFromFloat(gpu * 1e9);
@@ -5544,9 +5619,9 @@ pub const Model = struct {
                 w.out += out;
                 w.run_ns += t_end - t0;
                 w.gpu_ns += @intFromFloat(gpu * 1e9);
-                if (trunk != null) w.readout_ns += @intFromFloat(stamps[3].?.gpu() * 1e9);
+                if (trunk != null) w.readout_ns += @intFromFloat(stamps[4].?.gpu() * 1e9);
             }
-            const last = stamps[3].?;
+            const last = stamps[4].?;
             const head = stamps[0] orelse last;
             const ns = struct {
                 fn of(sec: f64) u64 {
@@ -5557,10 +5632,10 @@ pub const Model = struct {
             clock.driver_ns[k] += ns(head.gpu_start - head.kernel_start);
             if (first != null) {
                 var end = head.gpu_end;
-                if (stamps[1]) |t| {
+                for (stamps[1..3]) |stamp| if (stamp) |t| {
                     clock.between_ns[k] += ns(t.gpu_start - end);
                     end = t.gpu_end;
-                }
+                };
                 clock.between_ns[k] += ns(last.gpu_start - end);
             }
             clock.wake_ns[k] += ns(woke - last.gpu_end);
@@ -6312,6 +6387,17 @@ test "a trained head's file stands beside the pack, under the pack's name" {
     try std.testing.expectEqualStrings(Model.whyNoHead(error.FileNotFound), Model.whyNoHead(error.AccessDenied));
 }
 
+test "every slot of the state has a key of its own for the waits, none of them 0" {
+    for (std.enums.values(Slot), 1..) |slot, key| try std.testing.expectEqual(key, bindKey(.{ .index = 0, .src = .{ .slot = slot } }));
+}
+
+test "the work that keeps the GPU awake goes on after a reset of the GPU, and ends when it fails every time" {
+    var a = Awake{ .pipeline = .{ .id = null }, .marks = undefined, .to = undefined };
+    for ([_]bool{ false, false, true }) |well| try std.testing.expect(a.ended(well));
+    for (1..Awake.most_failed) |_| try std.testing.expect(a.ended(false));
+    try std.testing.expect(!a.ended(false));
+}
+
 test "steps that write other parts of one buffer run side by side, and what reads it waits for them all" {
     const buf = struct {
         fn at(comptime n: usize) Buf {
@@ -6330,6 +6416,28 @@ test "steps that write other parts of one buffer run side by side, and what read
     };
     markWaits(&steps);
     for (steps, [_]bool{ false, false, true, false, true, false }) |s, waits| try std.testing.expectEqual(waits, s.wait);
+}
+
+test "steps in groups: as many waits as the longest chain of them has, and every step behind those it conflicts with" {
+    // Each step reads one buffer and writes another, as two chains that share none but their first, and one write apart.
+    const chain = [_][3]u8{ .{ 1, 2, 0 }, .{ 2, 3, 0 }, .{ 3, 4, 0 }, .{ 4, 5, 0 }, .{ 1, 6, 0 }, .{ 6, 7, 0 }, .{ 6, 7, 1 }, .{ 7, 8, 0 } };
+    var binds: [chain.len][2]Bind = undefined;
+    var steps: [chain.len]Step = undefined;
+    for (chain, &binds, &steps) |c, *b, *step| {
+        for (b, c[0..2], 0..) |*bind, n, index| bind.* = .{ .index = @intCast(index), .src = .{ .fixed = .{ .id = @ptrFromInt(@as(usize, n) * 4096) } } };
+        step.* = .{ .name = "", .launch = .{ .pipeline = .{ .id = null, .writes = 2 }, .groups = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, .binds = b, .apart = c[2] != 0 };
+    }
+    try inGroups(std.testing.allocator, &steps);
+    markWaits(&steps);
+    var waits: usize = 0;
+    var group: [chain.len]usize = undefined;
+    for (steps) |step| {
+        waits += @intFromBool(step.wait);
+        for (&binds, &group) |*b, *g| {
+            if (b == step.binds.ptr[0..2]) g.* = waits;
+        }
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 0, 1, 1, 2 }, &group);
 }
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {

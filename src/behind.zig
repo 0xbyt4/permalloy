@@ -7,7 +7,7 @@ const std = @import("std");
 pub fn Behind(comptime Cmds: type, comptime seconds: fn () f64) type {
     return struct {
         const Self = @This();
-        /// More than the buffers of a step: its forward's four, and one for each draft.
+        /// More than the buffers of a step: its forward's five, and one for each draft.
         const room = 32;
         const Kept = struct { cmds: Cmds, fault: bool };
 
