@@ -290,6 +290,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     };
     if (model.knob("OPENMX_REPLIES") != null) server.replies = .{ .gpa = std.heap.c_allocator };
     model.Model.loadPhase("tokenizer", &phase);
+    md.turn_ends = server.eos;
     server.cache.count = opts.slots;
     try server.cache.warm(opts.slots);
     model.Model.loadPhase("first forwards of the conversations", &phase);

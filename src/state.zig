@@ -11,9 +11,10 @@
 //! block of tokens earlier, and not within its first block), or else the one a token before the end, the chunk
 //! then taking the last token too.
 const std = @import("std");
-const model = @import("model.zig");
+pub const model = @import("model.zig");
+const copying = @import("copy.zig");
 const os = @import("os.zig");
-const sample = @import("sample.zig");
+pub const sample = @import("sample.zig");
 
 const gpa = std.heap.page_allocator;
 
@@ -28,9 +29,7 @@ const copy_match = 3;
 const copy_window = model.default_copy_window;
 /// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
 const copy_far = 32;
-const copy_buckets = 4;
-/// OPENMX_COPY_RESUME: tokens after the last repeat found that the copy may still go on from its source (`Slot.resumeCopy`).
-const resume_span = 8;
+const copy_buckets = copying.buckets;
 /// A decode forward's time by its rows (1 to `model.slots`), against one row's, as measured on an M5 Pro at 7K tokens:
 /// 11.3, 15.4, 19.3 and 23.8 ms, then 0.38 more a row. Only for row counts not timed yet: the slot times what it runs.
 const row_ratio = [model.slots]f32{ 1, 1.363, 1.708, 2.106, 2.49, 2.87, 3.25, 3.63 };
@@ -50,10 +49,22 @@ const wide_split = 48;
 /// each round that is not wide (`Slot.relaxWide`).
 const wide_relax = 1.0 / 64.0;
 /// How often a copied draft comes until any is verified, by the repeat's bucket, and how many drafts that counts for.
-const wide_comes_prior = [copy_buckets]f32{ 0.3, 0.5, 0.75, 0.9 };
+const wide_comes_prior = copying.prior;
 const wide_prior_rows = 2;
+/// The same for a narrow round's drafts, by their place too: behind a change that is not over (`copying.Track`), the
+/// first of them says most.
+const copy_comes_prior = blk: {
+    var out: [copy_buckets][model.slots - 1]f32 = undefined;
+    for (&out, copying.prior, 0..) |*o, p, b| {
+        o.* = @splat(if (b < copying.guessed) p else 0.9);
+        o[0] = p;
+    }
+    break :blk out;
+};
 /// What a verified draft's count keeps with each one after it.
-const wide_forget = 1 - 1.0 / 2000.0;
+const wide_forget: f32 = 1 - 1.0 / 2000.0;
+/// The same where a copy is followed through its changes, the buckets there telling far breaks from near ones.
+const follow_forget: f32 = 1 - 1.0 / 500.0;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -119,7 +130,7 @@ pub const Slot = struct {
     /// How often a draft has come when those before it did, by its place in a run: a moving average, of the MTP
     /// head's drafts and of those copied from the text. `copying`: the drafts of the last forward were copied.
     comes: [model.slots - 1]f32 = @splat(comes_prior),
-    copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
+    copy_comes: [copy_buckets][model.slots - 1]f32 = copy_comes_prior,
     copying: bool = false,
     bucket: usize = 0,
     /// The text's own next tokens behind the last forward's token where its drafts were the head's (`shadow_n` of
@@ -133,9 +144,11 @@ pub const Slot = struct {
     /// forwards whose drafts were the text's since the head last drafted in their place.
     head_comes: [copy_buckets][model.slots - 1]f32 = @splat(@splat(0.9)),
     copy_runs: usize = 0,
-    /// OPENMX_COPY_RESUME: the last repeat's place in the text less its source's (0: none), and until when it holds.
-    resume_shift: usize = 0,
-    resume_until: usize = 0,
+    /// OPENMX_COPY_RESUME (`Model.copy_resume`): the copy followed through its changes; and whether the last round's
+    /// drafts are told apart by their own place in the repeat, `copy_since` tokens long since its last change (`draftBucket`).
+    track: copying.Track = .{},
+    staged: bool = false,
+    copy_since: usize = 0,
     /// Moving averages of the slot's decode forwards' times by rows (0: not timed yet) and of a pass of the MTP head,
     /// in ms; the draft count is the one that makes the most tokens a millisecond by them (`fastest`).
     forward_ms: [model.slots]f32 = @splat(0),
@@ -160,6 +173,8 @@ pub const Slot = struct {
     /// all, the last forward's logits (its last row's) the first new token's.
     pub fn prefill(self: *Slot, md: *model.Model, prompt: []const u32, interval: usize) !bool {
         const at = self.st.ids.items.len;
+        // The tokens the slot holds may be another conversation's by now.
+        self.track = .{};
         if (at == prompt.len) {
             self.reply_mark = at;
             return false;
@@ -169,7 +184,6 @@ pub const Slot = struct {
         self.row = 0;
         self.first_row = 0;
         self.chunked = false;
-        self.resume_until = 0;
         if (prompt.len - at <= md.read_rows) {
             try self.prefillRows(md, prompt, interval);
             return true;
@@ -300,9 +314,11 @@ pub const Slot = struct {
         var copy: [model.max_wide - 1]u32 = undefined;
         const most_copied = if (md.wide != 0) md.wide - 1 else model.slots - 1;
         var match = copied(st.ids.items, token, copy[0..most_copied], md.copy_window);
-        if (md.copy_resume) self.resumeCopy(st.ids.items, token, copy[0..most_copied], &match);
+        self.staged = md.copy_resume != 0;
+        if (self.staged) match = self.track.next(st.ids.items, token, copy[0..most_copied], match, &md.turn_ends, md.copy_resume);
         const found = match.n;
         self.bucket = match.bucket;
+        self.copy_since = match.since;
         const room = @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots, st.end(md) - st.ids.items.len);
         if (again != 0) return self.runAgain(md, token, again, copy[0..found], match.run, room);
         if (self.wideOut(md, found, 0)) |out| return self.wideRound(md, token, 0, copy[0 .. out - 1], match.run);
@@ -463,20 +479,36 @@ pub const Slot = struct {
             const out = @min(most, self.force_wide);
             return if (again + out > model.max_rows) out else null;
         }
-        const a = self.wide_comes[self.bucket];
+        const narrow = self.narrowRate(md, found);
+        // The tokens run again fit no narrow forward: a chunk forward runs them with `token` whatever is drafted, and a
+        // draft costs its row alone. It pays where it brings more tokens than narrow rounds do in the row's time.
+        const bound = self.staged and again + 1 > @min(if (md.max_rows != 0) md.max_rows else md.slots, md.slots) and again + 1 > model.max_rows;
         var best: ?usize = null;
-        var best_rate = self.narrowRate(md, found);
+        var best_rate = if (bound) -std.math.inf(f32) else narrow;
         var tokens: f32 = 0;
         var chance: f32 = 1;
         var reruns: f32 = 0;
+        // Where a copy is followed (`staged`): the chance that the round breaks with more drafts to run again than a
+        // narrow forward holds, and that a narrow round's worth of drafts all come.
+        var again_wide: f32 = 0;
+        var holds: f32 = 1;
         for (1..most + 1) |out| {
             // The round's drafts before one that falls run again with the next round: `out` - 1 of them stand ahead of this
             // row, and it falls with chance (1 - a).
-            if (out > 1) reruns += chance / a * (1 - a) * @as(f32, @floatFromInt(out - 2));
+            if (out > 1) {
+                const a = self.wide_comes[self.draftBucket(out - 2)];
+                reruns += chance * (1 - a) * @as(f32, @floatFromInt(out - 2));
+                if (out - 2 >= md.slots) again_wide += chance * (1 - a);
+                chance *= a;
+            }
             tokens += chance;
-            chance *= a;
+            if (out <= md.slots) holds = chance;
             if (again + out <= model.max_rows) continue;
-            const rate = tokens / (self.wideMs(again + out, out) + reruns * wide_row_ms);
+            var ms = self.wideMs(again + out, out) + reruns * wide_row_ms;
+            // A narrow round first says whether the copy goes on: a wide one waits for it if it would more likely be lost.
+            if (self.staged and !bound and (1 - holds) * ms > self.forwardMs(md.slots)) break;
+            if (self.staged) ms += again_wide * wide_prior_ms;
+            const rate = if (bound) tokens - narrow * ms else tokens / ms;
             if (rate > best_rate) {
                 best_rate = rate;
                 best = out;
@@ -506,6 +538,12 @@ pub const Slot = struct {
 
     fn widePrior(rows: f32, out: f32) f32 {
         return wide_prior_ms + wide_row_ms * rows + wide_out_ms * out;
+    }
+
+    /// The bucket draft `i` of the last round's copy counts in: the round's; or, where a copy is followed through its
+    /// changes, that of the repeat as long as it is there.
+    fn draftBucket(self: *const Slot, i: usize) usize {
+        return if (self.staged) copying.stage(self.bucket, self.copy_since, i) else self.bucket;
     }
 
     /// Tokens a millisecond of the narrow rounds, as the slot's own plans make them: the head's drafts or the copy's.
@@ -635,9 +673,10 @@ pub const Slot = struct {
     /// A copied draft, verified. The chance is 1 less the breaks a token: how far apart the breaks lie is what a round's
     /// width hangs on, and an average over the last few dozen drafts forgets that before the next break.
     fn copyCame(self: *Slot, came: bool) void {
-        const b = self.bucket;
-        self.wide_seen[b] = self.wide_seen[b] * wide_forget + 1;
-        self.wide_broke[b] = self.wide_broke[b] * wide_forget + @as(f32, @floatFromInt(@intFromBool(!came)));
+        const b = self.draftBucket(self.row);
+        const keep = if (self.staged) follow_forget else wide_forget;
+        self.wide_seen[b] = self.wide_seen[b] * keep + 1;
+        self.wide_broke[b] = self.wide_broke[b] * keep + @as(f32, @floatFromInt(@intFromBool(!came)));
         const broke = self.wide_broke[b] + wide_prior_rows * (1 - wide_comes_prior[b]);
         self.wide_comes[b] = 1 - broke / (self.wide_seen[b] + wide_prior_rows);
     }
@@ -981,44 +1020,12 @@ pub const Slot = struct {
         avg.* = if (avg.* == 0) value else avg.* + (value - avg.*) / 8;
     }
 
+    const Match = copying.Match;
+
     /// The tokens that followed the longest earlier run of the text's last tokens (those of `ids` and `token`), the
     /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is (`run`, in tokens,
     /// at most `copy_far`), also as the bucket its chance of coming is kept in: a repeat of a few tokens is a phrase
     /// that happens, one of many is a quote.
-    const Match = struct { n: usize, bucket: usize, run: usize = 0, from: usize = 0 };
-
-    /// OPENMX_COPY_RESUME (bench): where the text no longer repeats (`match` has no drafts) a few tokens after it did,
-    /// the copy goes on from the source as the last repeat lined it up: past a token the text changed (the same
-    /// shift), or one it put in or left out (a shift one more or one less, when `token` is the source's token
-    /// there). A repeat found keeps the shift for `resume_span` tokens. The drafts are verified as any copy's.
-    fn resumeCopy(self: *Slot, ids: []const u32, token: u32, out: []u32, match: *Match) void {
-        const at = ids.len;
-        if (match.n != 0) {
-            self.resume_shift = at + 1 - match.from;
-            self.resume_until = at + resume_span;
-            return;
-        }
-        if (self.resume_shift == 0 or at >= self.resume_until) return;
-        const shifts = [_]usize{ self.resume_shift, self.resume_shift + 1, self.resume_shift -| 1 };
-        // A shift whose source has `token` just before: the text lines up again there. Else the same shift.
-        var shift = self.resume_shift;
-        for (shifts) |sh| {
-            if (sh < 2 or sh > at) continue;
-            if (ids[at + 1 - sh - 1] == token) {
-                shift = sh;
-                break;
-            }
-        }
-        if (shift < 2 or shift > at) return;
-        const from = at + 1 - shift;
-        var n: usize = 0;
-        while (n < @min(at - from, out.len) and !model.isImage(ids[from + n])) n += 1;
-        if (n == 0) return;
-        @memcpy(out[0..n], ids[from..][0..n]);
-        self.resume_shift = shift;
-        match.* = .{ .n = n, .bucket = 0, .from = from };
-    }
-
     fn copied(ids: []const u32, token: u32, out: []u32, window: usize) Match {
         var best: usize = 0;
         var from: usize = 0;
@@ -1041,7 +1048,7 @@ pub const Slot = struct {
         while (n < @min(ids.len - from, out.len) and !model.isImage(ids[from + n])) n += 1;
         if (n == 0) return .{ .n = 0, .bucket = 0 };
         @memcpy(out[0..n], ids[from..][0..n]);
-        return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3, .run = best, .from = from };
+        return .{ .n = n, .bucket = copying.bucketOf(best), .run = best, .from = from };
     }
 
     /// Keeps `state`, the recurrent state after `pos` tokens (null: the slot's own).
@@ -1447,7 +1454,8 @@ const RH = struct {
         least: f32 = 0,
         rows_adapt: model.RowsAdapt = .off,
         copy_max: usize = 0,
-        copy_resume: bool = false,
+        copy_resume: u8 = 0,
+        turn_ends: [2]u32 = @splat(std.math.maxInt(u32)),
         chunk_rows: usize = 1024,
         copy_rows: bool = false,
         copy_window: usize = copy_window,
@@ -1601,8 +1609,9 @@ const RH = struct {
             .copy => copyTarget(fm.rows[slot.logitRow()][1], ids.len),
         };
         // A new forward's drafts, and how long a repeat of the text each goes on with (`Sampler` holds some to less of
-        // q by it): the text's own next tokens lengthen the run behind the token, any other draft ends it.
-        if (s.temperature == 0 and row == 0 and slot.drafted != 0) {
+        // q by it): the text's own next tokens lengthen the run behind the token, any other draft ends it. A copy followed
+        // past a change (OPENMX_COPY_RESUME) goes on where this search finds none.
+        if (s.temperature == 0 and row == 0 and slot.drafted != 0 and fm.copy_resume == 0) {
             var next_ones: [model.max_wide - 1]u32 = undefined;
             const m = Slot.copied(ids[0 .. ids.len - 1], ids[ids.len - 1], &next_ones, fm.copy_window);
             var long = m.run;
@@ -2045,16 +2054,19 @@ const WT = struct {
 test "wide copy rounds keep the sequences' distribution: breaks, the drafts that came run again, replies that end inside a round" {
     const saved_clock = model.clock;
     defer model.clock = saved_clock;
-    const Case = struct { name: []const u8, wide: usize, force: usize, slots: usize, temperature: f32, top_k: usize, top_p: f32 };
+    const Case = struct { name: []const u8, wide: usize, force: usize, slots: usize, temperature: f32, top_k: usize, top_p: f32, follow: u8 = 0 };
     const cases = [_]Case{
         .{ .name = "wide 16 slots 4 T1.0", .wide = 16, .force = 16, .slots = 4, .temperature = 1.0, .top_k = 0, .top_p = 1 },
         .{ .name = "wide 12 slots 6 T0.8 top_p0.9", .wide = 12, .force = 12, .slots = 6, .temperature = 0.8, .top_k = 0, .top_p = 0.9 },
         .{ .name = "wide 24 by the slot's own weighing, slots 6 T1.0 top_k3", .wide = 24, .force = 0, .slots = 6, .temperature = 1.0, .top_k = 3, .top_p = 1 },
+        .{ .name = "wide 16 slots 4 T1.0, the copy followed through its changes", .wide = 16, .force = 16, .slots = 4, .temperature = 1.0, .top_k = 0, .top_p = 1, .follow = 1 },
+        .{ .name = "wide 24 by the slot's own weighing, slots 6 T1.0, the changes made drafted", .wide = 24, .force = 0, .slots = 6, .temperature = 1.0, .top_k = 0, .top_p = 1, .follow = 2 },
     };
     const trials = 300_000;
     for (cases, 0..) |c, ci| {
         model.clock = .{ .on = true };
         var fm = WT.fake(c.wide, c.slots);
+        fm.copy_resume = c.follow;
         var sl = WT.slot();
         sl.force_wide = c.force;
         var s = sample.Sampler{ .temperature = c.temperature, .top_k = c.top_k, .top_p = c.top_p, .rng = .init(500 + ci) };
@@ -2068,6 +2080,7 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
             try WT.start(&sl, &fm);
             var last: ?u32 = null;
             var idx: usize = 0;
+            sl.track = .{};
             for (0..WT.L) |_| {
                 const t = try RH.step(&sl, &fm, &s, last);
                 idx = idx * RH.V + t;
@@ -2121,7 +2134,8 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
         // replies ended inside a round, and the row family running the drafts that came.
         if (c.force == 0) continue;
         try std.testing.expect(fm.wide_forwards > trials / 2 and w.breaks > trials / 10 and w.again > trials / 10 and ended_inside > trials / 10);
-        try std.testing.expect(model.clock.wide_settles > trials / 50);
+        // A copy that goes on through its changes seldom leaves them to the row family.
+        if (c.follow == 0) try std.testing.expect(model.clock.wide_settles > trials / 50);
     }
 }
 
@@ -2210,10 +2224,11 @@ test "wide copy rounds at temperature 0 give the greedy tokens, with a break at 
     model.clock = .{ .on = true };
     var want: [8000]u32 = undefined;
     WT.greedy(&want);
-    var forwards: [3]usize = undefined;
-    for ([_]usize{ 0, 16, 16 }, [_]usize{ 0, 0, 7 }, &forwards) |wide, flip, *count| {
+    var forwards: [5]usize = undefined;
+    for ([_]usize{ 0, 16, 16, 16, 16 }, [_]usize{ 0, 0, 7, 7, 7 }, [_]u8{ 0, 0, 0, 1, 2 }, &forwards) |wide, flip, follow, *count| {
         model.clock = .{ .on = true };
         var fm = WT.fake(wide, 6);
+        fm.copy_resume = follow;
         var sl = WT.slot();
         sl.force_wide = wide;
         var breaks: [model.max_wide]bool = @splat(false);
@@ -2224,8 +2239,9 @@ test "wide copy rounds at temperature 0 give the greedy tokens, with a break at 
         });
         if (wide == 0) continue;
         // Turned off behind drafts that came: a chunk forward of them and the token alone, or the row family's.
+        // (Not alone where the copy is followed through its changes: its drafts ride along.)
         if (flip != 0) {
-            try std.testing.expect(model.clock.wide_exits > 0 and model.clock.wide_settles > 0);
+            try std.testing.expect(model.clock.wide_settles > 0 and (follow != 0 or model.clock.wide_exits > 0));
             continue;
         }
         // A break at every draft row of a 24-row round.
@@ -2357,6 +2373,29 @@ test "one stalled forward does not end the wide rounds, and slow times are not k
     sl.wide_comes[3] = 0.5;
     try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
     try std.testing.expectEqual([2]f32{ 300, 450 }, sl.wide_ms);
+}
+
+test "a copy followed through its changes: drafts ride on a forward that must run, and a doubtful copy is tried narrow first" {
+    var fm = WT.fake(128, 8);
+    var sl = WT.slot();
+    sl.staged = true;
+    sl.forward_ms = .{ 11.4, 12.9, 14.2, 15.7, 16.5, 17.9, 19.2, 19.9 };
+    sl.wide_comes = @splat(0.999);
+    // Drafts of a wide round to run again, 40 of them: the forward is a chunk's whatever is drafted behind them.
+    sl.bucket = 8;
+    sl.wide_comes[8] = 0.3;
+    try std.testing.expect(sl.wideOut(&fm, 127, 40).? > 8);
+    // Drafts that hardly ever come take no row there.
+    sl.wide_comes[8] = 0.001;
+    try std.testing.expectEqual(@as(?usize, 1), sl.wideOut(&fm, 127, 40));
+    // From the slot's own state: a copy that has gone on for long goes wide, one just as likely to end at once does not.
+    sl.bucket = 7;
+    sl.copy_since = 400;
+    try std.testing.expect(sl.wideOut(&fm, 127, 0).? > 64);
+    sl.bucket = 8;
+    sl.copy_since = 0;
+    sl.wide_comes[8] = 0.5;
+    try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
 }
 
 /// A model with only what `Cache.forget` reaches: buffers and a tiny recurrent state (40 bytes of GDN state,
@@ -2710,51 +2749,6 @@ test "a copied draft stops at a picture: its ids are no token a reply can have" 
     // Text all the way: the seven tokens behind the match, or as many as fit.
     const text = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 20, 10, 11 };
     try std.testing.expectEqual(@min(out.len, 7), Slot.copied(&text, 12, &out, copy_window).n);
-}
-
-test "a copy goes on past a token the text changed, put in or left out (OPENMX_COPY_RESUME)" {
-    // A source of 40 tokens with no repeats, then its copy up to place 20, then an edit; the tokens after it.
-    var src: [40]u32 = undefined;
-    for (&src, 0..) |*t, i| t.* = @intCast(100 + i);
-    const Case = struct { name: []const u8, edit: []const u32, next: u32 };
-    const cases = [_]Case{
-        // Changed: place 20 says 7 in place of 120; the next token is the source's 121.
-        .{ .name = "changed", .edit = &.{7}, .next = 121 },
-        // Put in: 7 before 120; the next token is 120 itself.
-        .{ .name = "put in", .edit = &.{ 7, 120 }, .next = 121 },
-        // Left out: 120 is skipped; 121 comes next.
-        .{ .name = "left out", .edit = &.{121}, .next = 122 },
-    };
-    for (cases) |c| {
-        var ids: std.ArrayList(u32) = .empty;
-        defer ids.deinit(std.testing.allocator);
-        try ids.appendSlice(std.testing.allocator, &src);
-        try ids.appendSlice(std.testing.allocator, src[0..20]);
-        var slot: Slot = .{ .st = undefined };
-        var out: [5]u32 = undefined;
-        // Before the edit: the repeat is found, its shift kept.
-        const last = ids.pop().?;
-        var m = Slot.copied(ids.items, last, &out, copy_window);
-        slot.resumeCopy(ids.items, last, &out, &m);
-        try std.testing.expectEqual(@as(u32, 120), out[0]);
-        try ids.append(std.testing.allocator, last);
-        // The edit's tokens, each as the token a step takes.
-        for (c.edit) |t| {
-            m = Slot.copied(ids.items, t, &out, copy_window);
-            if (m.n == 0) slot.resumeCopy(ids.items, t, &out, &m);
-            try ids.append(std.testing.allocator, t);
-        }
-        // After the last of them, the copy's first draft is the source's next token.
-        std.debug.print("copy resume, {s}: {d} drafts, first {d}\n", .{ c.name, m.n, out[0] });
-        try std.testing.expect(m.n > 0);
-        try std.testing.expectEqual(c.next, out[0]);
-    }
-    // Without a repeat found before, nothing to go on from.
-    var slot: Slot = .{ .st = undefined };
-    var out: [5]u32 = undefined;
-    var m = Slot.Match{ .n = 0, .bucket = 0 };
-    slot.resumeCopy(&src, 7, &out, &m);
-    try std.testing.expectEqual(@as(usize, 0), m.n);
 }
 
 test "a copied draft takes the longest earlier run, the latest of equal ones, and none shorter than copy_match" {

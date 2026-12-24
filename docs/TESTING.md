@@ -42,6 +42,7 @@ What the files test:
 | `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
 | `behind.zig` | Command buffers that fail or never end. |
 | `chat.zig` | The chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, arguments that nest too deep, and control-token text in every data field. |
+| `copy.zig` | A copy followed through its changes. |
 | `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
 | `http.zig` | The Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
 | `kernels.zig` | Which form of a kernel is taken, and the check of the kernel sources. |
@@ -135,6 +136,14 @@ It needs `tiktoken`. You need it only when the tokenizer or the chat template ch
 
 The servers that these scripts start listen on 127.0.0.1 only.
 They write their logs to `/tmp/openmx-*.log`.
+
+## Copied drafts
+
+`tests/copy_sim.zig` runs the slot's own loop over texts that give a file back changed (`tests/copy_texts.py`), with no
+model and no GPU, and counts rounds, rows and time by kind of edit; the comment at its top has the commands. The forwards
+cost what they took on an M5 Pro. Use it to compare rules, not as a speed of the engine.
+`tests/copy_speed.py` asks a running server for the same kind of replies and prints tokens a second and wrong lines.
+`python3 -I -B tests/test_copy_texts.py` tests both scripts without a model.
 
 ## Quality cost of the fast profile
 
