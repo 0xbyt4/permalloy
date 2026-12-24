@@ -45,6 +45,9 @@ The examples use port 8080, the default. Change it with `--port N`.
 - The bodies of all requests in progress may be 1 GiB together (by their `Content-Length`). A request past
   that limit gets `503` with the message `server busy: too many requests at once`.
 - The server serves 64 connections at once. Connection 65 gets the same `503` and the server closes it.
+- A refused request may still be on its way when the reply goes out. The server then reads and drops the rest, so
+  that the client gets the reply and not a broken connection. It closes when the client closes, pauses for 2
+  seconds, or has sent for 60 seconds.
 - One receive waits 10 seconds at most, and the whole request (head and body) must arrive in 60 seconds.
   When a receive waits too long, the server closes the connection without a reply. When the 60 seconds
   pass, the server returns `408`.
