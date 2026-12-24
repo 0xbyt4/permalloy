@@ -376,9 +376,11 @@ pub const Server = struct {
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
         if (ids.items.len >= self.md.ctx) return chatTooLong(conn, a, ids.items.len, self.md.ctx);
         var head: std.ArrayList(u8) = .empty;
-        try head.print(a, "\"id\":\"chatcmpl-{x:0>8}\",\"created\":{d},\"model\":", .{ self.requests, os.unixTime() });
+        const created = os.unixTime();
+        const id = replyId(created, self.requests);
+        try head.print(a, "\"id\":\"chatcmpl-{x:0>8}\",\"created\":{d},\"model\":", .{ id, created });
         try http.jsonString(a, &head, self.model_name);
-        var reply = Reply{ .a = a, .conn = if (stream) conn else null, .head = head.items, .call_id = self.requests };
+        var reply = Reply{ .a = a, .conn = if (stream) conn else null, .head = head.items, .call_id = id };
         if (stream) {
             conn.sseStart();
             try reply.chunk("\"role\":\"assistant\",\"content\":\"\"", null);
@@ -418,11 +420,11 @@ pub const Server = struct {
         try run.close();
         conn.flush();
         conn.discard();
-        try parser.finish();
+        try parser.finish(run.ended);
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
         run.log(finish);
 
-        const usage = try usageOf(a, ids.items.len, &run);
+        const usage = try usageOf(a, ids.items.len, &run, parser.thought);
         var timings: std.ArrayList(u8) = .empty;
         try timingsOf(a, &timings, &run, os.msSince(run.clock));
         try reply.end(&parser, finish, usage, timings.items, include_usage);
@@ -1100,13 +1102,25 @@ fn rescaled(changes: []const Change, lse: f32) f64 {
     return d;
 }
 
-/// The `"usage":{...}` member of a chat reply whose prompt was `prompt` tokens. The draft counters of
-/// `/completion`'s `timings` (`draft_n`, `draft_n_accepted`, `draft_repeat_n`, `draft_repeat_n_accepted`) come
-/// too, as `usage` members, when the reply verified a draft.
-fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run) ![]u8 {
+/// What the ids of a reply and of its calls are made of: no two replies share it, also not across a restart of the
+/// server, which starts `request` again. A client may keep one conversation's calls by their ids over both.
+fn replyId(created: i64, request: u64) u64 {
+    return @as(u64, @intCast(created)) << 20 | request % (1 << 20);
+}
+
+test "a reply's id is another one for the next request, and for the same request after a restart" {
+    const id = replyId(1_766_000_000, 3);
+    try std.testing.expect(id != replyId(1_766_000_000, 4));
+    try std.testing.expect(id != replyId(1_766_000_009, 3));
+}
+
+/// The `"usage":{...}` member of a chat reply whose prompt was `prompt` tokens and whose thought took `thought` of the
+/// reply's. The draft counters of `/completion`'s `timings` (`draft_n`, `draft_n_accepted`, `draft_repeat_n`,
+/// `draft_repeat_n_accepted`) come too, as `usage` members, when the reply verified a draft.
+fn usageOf(a: std.mem.Allocator, prompt: usize, run: *const Run, thought: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}", .{
-        prompt, run.made, prompt + run.made, run.cached,
+    try out.print(a, "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{
+        prompt, run.made, prompt + run.made, run.cached, thought,
     });
     if (run.verified > 0) try out.print(a, ",\"draft_n\":{d},\"draft_n_accepted\":{d},\"draft_repeat_n\":{d},\"draft_repeat_n_accepted\":{d}", .{ run.verified, run.accepted, run.repeats, run.repeats_came });
     try out.append(a, '}');
@@ -1953,17 +1967,18 @@ test "chat usage carries the draft counters only when the reply verified a draft
     run.accepted = 0;
     run.repeats = 0;
     run.repeats_came = 0;
-    const plain = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run)}), .{});
+    const plain = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run, 4)}), .{});
     const u = field(plain, "usage").?;
     try std.testing.expectEqual(@as(f64, 10), number(field(u, "prompt_tokens")).?);
     try std.testing.expectEqual(@as(f64, 17), number(field(u, "total_tokens")).?);
     try std.testing.expectEqual(@as(f64, 3), number(field(field(u, "prompt_tokens_details").?, "cached_tokens")).?);
+    try std.testing.expectEqual(@as(f64, 4), number(field(field(u, "completion_tokens_details").?, "reasoning_tokens")).?);
     try std.testing.expect(field(u, "draft_n") == null);
     run.verified = 5;
     run.accepted = 4;
     run.repeats = 2;
     run.repeats_came = 1;
-    const drafted = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run)}), .{});
+    const drafted = try std.json.parseFromSliceLeaky(Value, a, try std.fmt.allocPrint(a, "{{{s}}}", .{try usageOf(a, 10, &run, 4)}), .{});
     const d = field(drafted, "usage").?;
     try std.testing.expectEqual(@as(f64, 5), number(field(d, "draft_n")).?);
     try std.testing.expectEqual(@as(f64, 4), number(field(d, "draft_n_accepted")).?);

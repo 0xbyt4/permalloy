@@ -258,7 +258,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ```json
 {
-  "id": "chatcmpl-00000001",
+  "id": "chatcmpl-6943058000001",
   "created": 1766000000,
   "model": "<model name>",
   "object": "chat.completion",
@@ -275,7 +275,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
     "prompt_tokens": 31,
     "completion_tokens": 120,
     "total_tokens": 151,
-    "prompt_tokens_details": {"cached_tokens": 0}
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 104}
   },
   "timings": {"cache_n": 0, "prompt_n": 31, "prompt_ms": 20.000, "prompt_per_second": 1550.000,
               "predicted_n": 121, "predicted_ms": 1100.000, "predicted_per_second": 110.000}
@@ -284,10 +285,12 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 (The numbers in this example are made up to show the shape.)
 
-- `id` is `chatcmpl-` and a request counter in hexadecimal. The counter starts again at each server start.
+- `id` is `chatcmpl-` and a hexadecimal number made of the time and a request counter. It does not repeat, also
+  not after a restart of the server.
 - `reasoning_content` is there only when the thought is not empty.
 - `content` is `null` when the reply has tool calls and no text.
-- `completion_tokens` does not count the token that ended the reply.
+- `completion_tokens` does not count the token that ended the reply. `reasoning_tokens` is the part of it that the
+  thought took, its closing `</think>` included.
 - `cached_tokens` is the number of prompt tokens that the server did not run again (see
   [Conversation slots](#conversation-slots)).
 - `draft_n`, `draft_n_accepted`, `draft_repeat_n` and `draft_repeat_n_accepted` are not OpenAI fields. They
@@ -377,7 +380,7 @@ A reply with a call:
   "content": null,
   "reasoning_content": "...",
   "tool_calls": [{
-    "id": "call_000000020",
+    "id": "call_69430580000020",
     "type": "function",
     "function": {"name": "get_time", "arguments": "{\"zone\":\"UTC\"}"}
   }]
@@ -385,13 +388,18 @@ A reply with a call:
 "finish_reason": "tool_calls"
 ```
 
-- `id` is `call_`, the request counter as 8 hexadecimal digits, then the call's position in the reply.
+- `id` is `call_`, the hexadecimal number of the reply's `id`, then the call's position in the reply.
 - `arguments` is the text of a JSON object.
 - The model writes each parameter value as text. The server turns it into JSON with the tool's schema:
-  - A parameter of type `string` stays a string. If the type is a list that has `"string"`, it stays a string.
+  - A parameter of type `string` stays a string. If the type is a list that has `"string"`, or a choice
+    (`anyOf`, `oneOf`) with a string in it, it stays a string.
   - A parameter of type `boolean` becomes `true` or `false` when the text is `true` or `false` in any case.
   - Any other value becomes the JSON it parses as. If it does not parse, it becomes a string.
-- A call that the model does not close before the reply ends is dropped.
+  - Of a parameter that the model writes twice, the last value counts.
+- A call without its closing tag counts if its function is complete and the model ended the reply.
+- A call that the token limit or the end of the context cuts is dropped; `finish_reason` is then `length`.
+- A call that the server cannot read (no function name, or not in the model's call format) comes back as text in
+  `content`, from `<tool_call>` on. The reply is then not empty, and `finish_reason` is `stop` if it has no other call.
 - The server does not check the arguments against the schema. It does not force a call:
   `tool_choice` values `"required"` and `{"type":"function",...}` act as `"auto"`.
 
