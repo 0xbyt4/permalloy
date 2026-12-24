@@ -1015,6 +1015,8 @@ fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Pena
     // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
     var hits: [64]sample.Dry.Hit = undefined;
     for (hits[0..dry.hits(ids, &hits)]) |h| {
+        // A picture that followed the run earlier: its id indexes no logit.
+        if (model.isImage(h.id)) continue;
         const old = logits[h.id];
         logits[h.id] = old - h.by;
         try changes.append(a, .{ .old = old, .new = logits[h.id] });
@@ -1668,6 +1670,18 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
     try std.testing.expectEqual(@as(f32, -2), lp[3]);
     // No penalty and no bias: nothing to do.
     try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
+}
+
+test "the DRY rule takes nothing off for a picture that would go on with a repeat: its id is no token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pic: u32 = 1 << 31 | 12345;
+    // "1 2 3", a picture, "1 2 3" again, then "1 2 3 4" and "1 2 3": the picture and 4 both followed the run.
+    const ids = [_]u32{ 1, 2, 3, pic, pic, 1, 2, 3, 4, 1, 2, 3 };
+    var logits: [16]f32 = @splat(1);
+    const changes = (try adjustLogits(arena.allocator(), &logits, &ids, .{}, &.{}, .{ .multiplier = 1, .base = 2, .allowed = 2 })).?;
+    try std.testing.expectEqual(@as(usize, 1), changes.len);
+    try std.testing.expect(logits[4] < 1);
 }
 
 test "a request's counts come out whole and in range, however large or negative the JSON number" {
