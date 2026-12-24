@@ -125,12 +125,7 @@ pub const Sampler = struct {
             w.* = @exp((c.logit - cands[0].logit) / kept.temp);
             total += w.*;
         }
-        var left = self.rng.random().float(f32) * total;
-        for (weight[0..kept.n], 0..) |w, i| {
-            left -= w;
-            if (left < 0) return i;
-        }
-        return kept.n - 1;
+        return drawn(weight[0..kept.n], self.rng.random().float(f32) * total);
     }
 
     /// The distribution the chain leaves over `cands` (best first): `p[i]` for the first `n`, the rest 0. At
@@ -182,17 +177,22 @@ pub const Sampler = struct {
         }
     }
 
-    /// A draft drawn from `q` (as `propose` filled it). When rounding leaves the draw past every weight, the last
-    /// candidate with a weight above 0: never one q gives no chance.
+    /// A draft drawn from `q` (as `propose` filled it).
     pub fn drawFrom(self: *Sampler, q: *const Proposal) u32 {
         if (q.n == 1) return q.ids[0];
-        var left = self.rng.random().float(f32);
-        var last: u32 = q.ids[0];
-        for (q.p[0..q.n], q.ids[0..q.n]) |w, id| {
+        return q.ids[drawn(q.p[0..q.n], self.rng.random().float(f32))];
+    }
+
+    /// The place in `weights` where a draw of `u` in [0, their sum) falls. Where rounding leaves it past them all, the
+    /// last one above 0: never one without a chance.
+    fn drawn(weights: []const f32, u: f32) usize {
+        var left = u;
+        var last: usize = 0;
+        for (weights, 0..) |w, i| {
             if (w <= 0) continue;
-            last = id;
+            last = i;
             left -= w;
-            if (left < 0) return id;
+            if (left < 0) return i;
         }
         return last;
     }
@@ -300,15 +300,7 @@ pub const Sampler = struct {
             total += r.*;
         }
         if (total <= 0) return at orelse 0;
-        var left = self.rng.random().float(f32) * total;
-        var last: usize = 0;
-        for (rest[0..n], 0..) |r, i| {
-            if (r <= 0) continue;
-            last = i;
-            left -= r;
-            if (left < 0) return i;
-        }
-        return last;
+        return drawn(rest[0..n], self.rng.random().float(f32) * total);
     }
 
     /// The candidates the stages keep (the first `n`) and the temperature they are drawn at.
@@ -1006,6 +998,17 @@ test "leaving a drawn draft out by its chance biases the tokens" {
         // At most 4 cells: chi-square's 0.999 point at 3 degrees of freedom is 16.3.
         if (drop) try std.testing.expect(chi > 16.3) else try std.testing.expect(chi < 16.3);
     }
+}
+
+test "a draw that rounding leaves past the weights falls on the last with a chance" {
+    // At a low temperature the far candidates' weights are 0: `pick`'s draw must not end on them.
+    const cands = testCands(8, 10);
+    const s = Sampler{ .temperature = 0.1, .top_k = 0, .top_p = 1, .rng = .init(1) };
+    var p: [max_cands]f32 = undefined;
+    const n = s.dist(&cands, null, &p);
+    try std.testing.expectEqual(@as(usize, 8), n);
+    try std.testing.expectEqual(@as(f32, 0), p[7]);
+    try std.testing.expect(p[Sampler.drawn(p[0..n], 1)] > 0);
 }
 
 test "a draw never gives a candidate q gives no chance, and a draft q gave none leaves the row to p" {
