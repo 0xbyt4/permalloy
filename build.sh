@@ -8,7 +8,8 @@
 #   ./build.sh check      all of build, bench, test and kernels, then the Python tests; one summary line
 #   ./build.sh clean      remove out/ and .zig-cache/
 #
-# Set ZIG=/path/to/zig to choose a Zig that is not first on PATH. See docs/BUILD.md.
+# Set ZIG=/path/to/zig to choose a Zig that is not first on PATH, and ZIG_MODE=ReleaseSafe for a product or bench build
+# that checks its bounds and integers as it runs. See docs/BUILD.md.
 set -eu
 cd "$(dirname "$0")"
 
@@ -18,10 +19,18 @@ OUT=out
 FW="-lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 
 usage() {
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 TARGET="${1:-build}"
+ZIG_MODE="${ZIG_MODE:-ReleaseFast}"
+case "$ZIG_MODE" in
+ReleaseFast | ReleaseSafe) ;;
+*)
+    echo "ZIG_MODE is ReleaseFast or ReleaseSafe, not $ZIG_MODE" >&2
+    exit 2
+    ;;
+esac
 case "$TARGET" in
 build | bench | test | kernels | check | clean) ;;
 -h | --help | help)
@@ -104,14 +113,14 @@ case "$TARGET" in
 build)
     link_kernels
     # shellcheck disable=SC2086
-    "$ZIG" build-exe src/main.zig -O ReleaseFast $FW --name "$NAME" -femit-bin="$OUT/$NAME"
-    echo "built $OUT/$NAME"
+    "$ZIG" build-exe src/main.zig -O "$ZIG_MODE" $FW --name "$NAME" -femit-bin="$OUT/$NAME"
+    echo "built $OUT/$NAME ($ZIG_MODE)"
     ;;
 bench)
     link_kernels
     # shellcheck disable=SC2086
-    "$ZIG" build-exe src/bench.zig -O ReleaseFast $FW --name "$NAME-bench" -femit-bin="$OUT/$NAME-bench"
-    echo "built $OUT/$NAME-bench"
+    "$ZIG" build-exe src/bench.zig -O "$ZIG_MODE" $FW --name "$NAME-bench" -femit-bin="$OUT/$NAME-bench"
+    echo "built $OUT/$NAME-bench ($ZIG_MODE)"
     ;;
 test)
     # A test binary runs the tests of the files its root uses: api.zig also runs sample.zig's and vision.zig's.
@@ -127,6 +136,6 @@ test)
     ;;
 kernels)
     # shellcheck disable=SC2086
-    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O ReleaseFast $FW
+    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O "$ZIG_MODE" $FW
     ;;
 esac

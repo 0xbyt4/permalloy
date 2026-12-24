@@ -422,6 +422,35 @@ fn reasoningText(a: std.mem.Allocator, v: ?Value) Error![]const u8 {
     }
 }
 
+/// The deepest that arrays and objects may nest in what a request gives as JSON: its body, and the text of a tool call's
+/// `arguments`, which is JSON inside a string of the body. `pyDumps` writes both back by recursion, and some 30,000 levels
+/// overflow a server thread's stack.
+pub const max_nesting = 512;
+
+/// Whether the arrays and objects of the JSON text `body` nest deeper than `limit`, brackets inside strings not counted.
+/// Run on the raw bytes, before the JSON is parsed or walked.
+pub fn nestsDeeper(body: []const u8, limit: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (body) |ch| {
+        if (in_string) {
+            if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') in_string = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > limit) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
 const Pair = struct { key: []const u8, value: Value };
 
 /// A tool call's arguments as ordered (key, value) pairs: a JSON string (OpenAI), an object, or a list of objects.
@@ -431,6 +460,7 @@ fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
     if (args == .string) {
         const s = pyStrip(pyStrip(args.string, .left), .right);
         if (s.len == 0) return &.{};
+        if (nestsDeeper(s, max_nesting)) return error.BadToolArguments;
         args = std.json.parseFromSliceLeaky(Value, a, s, .{}) catch return error.BadToolArguments;
     }
     var pairs: std.ArrayList(Pair) = .empty;
@@ -762,4 +792,24 @@ test "render: refuses an unknown role, an unknown part type and arguments that a
     try std.testing.expectError(error.BadToolArguments, renderForTest(a,
         \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{"}}]}]
     , "[]", .high, null));
+}
+
+test "render: arguments given as text nest as deep as a body may, and deeper ones are refused, not walked into the stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The object around the arrays is a level too. 200,000 levels are past any thread's stack.
+    for ([_]usize{ max_nesting - 1, max_nesting, 200_000 }) |levels| {
+        const nest = try a.alloc(u8, 2 * levels);
+        @memset(nest[0..levels], '[');
+        @memset(nest[levels..], ']');
+        const messages = try std.mem.concat(a, u8, &.{
+            \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": 
+            ,
+            nest,
+            \\}"}}]}]
+        });
+        const got = renderForTest(a, messages, "[]", .high, null);
+        if (levels < max_nesting) try std.testing.expect(std.mem.indexOf(u8, try got, nest) != null) else try std.testing.expectError(error.BadToolArguments, got);
+    }
 }

@@ -41,7 +41,8 @@ The examples use port 8080, the default. Change it with `--port N`.
 - The request head may be 64 KiB at most. Past that limit the server returns `431`.
 - The request body may be 512 MiB at most. A larger `Content-Length` gives `413`.
 - The arrays and objects of a request body may nest 512 levels deep at most. A deeper body gives `400`
-  with the message `request body nests deeper than 512 levels`.
+  with the message `request body nests deeper than 512 levels`. The same limit holds for tool call `arguments`
+  given as a string of JSON (`BadToolArguments`).
 - The bodies of all requests in progress may be 1 GiB together (by their `Content-Length`). A request past
   that limit gets `503` with the message `server busy: too many requests at once`.
 - The server serves 64 connections at once. Connection 65 gets the same `503` and the server closes it.
@@ -108,7 +109,7 @@ Malformed message content on `/v1/chat/completions` gives `400` with one of thes
 |---|---|
 | `BadMessage` | A message has no `role`, or a role that is not `system`, `developer`, `user`, `assistant` or `tool`. |
 | `UnsupportedContent` | A content part has no `type`, or a `type` other than `text`, `image_url` or `image`; or `content` is not a string, a list or null. |
-| `BadToolArguments` | An assistant tool call has `arguments` that are not a JSON object, a JSON string of one, or a list of objects. |
+| `BadToolArguments` | An assistant tool call has `arguments` that are not a JSON object, a JSON string of one, or a list of objects, or that nest deeper than 512 levels. |
 
 ## GET /health
 

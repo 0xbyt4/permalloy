@@ -31,7 +31,7 @@ The script builds three test binaries:
 
 | Root | Tests that run |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `chat.zig`: the chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, and control-token text in every data field. `gguf.zig`: the model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. `http.zig`: the Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `tokenizer.zig`: the pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. `vision.zig`: picture size limits. |
+| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `chat.zig`: the chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, and control-token text in every data field, and arguments that nest too deep. `gguf.zig`: the model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. `http.zig`: the Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `tokenizer.zig`: the pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. `vision.zig`: picture size limits. |
 | `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 | `src/product_tests.zig` | The tests of `api.zig`, `state.zig`, `sample.zig`, `model.zig`, `vision.zig`, `units.zig` and `repack.zig` (and the files they reach), built as the product build: its runner, `tests/product_runner.zig`, is the binary's root and sets `bench_build = false`. In every other test binary the root is Zig's own runner, so `model.bench` is true there. |
@@ -44,6 +44,11 @@ draft counts against a constant. It runs in the bench build's binary and in the 
 builds decode alike for the same profile.
 
 So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
+
+### `tests/test_sandbox.py`
+
+`python3 -I -B tests/test_sandbox.py` runs small system programs under `sandbox/server.sb` and checks that they can
+read the model and kernels folders only, write nothing, start no other program and connect nowhere. No model, no GPU.
 
 ### `./build.sh kernels`
 

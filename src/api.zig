@@ -241,7 +241,7 @@ pub const Server = struct {
             body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"openmx\"}}]}}", .{os.unixTime()}) catch return;
             return conn.respond(200, "application/json", body.items);
         }
-        if (nestsDeeper(req.body, max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{max_nesting}));
+        if (chat.nestsDeeper(req.body, chat.max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{chat.max_nesting}));
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.chatCompletions(conn, a, req.body) catch |e| self.failed(conn, a, e);
@@ -1252,34 +1252,6 @@ fn slotOf(root: Value) ?usize {
     return if (n >= 0 and n < state.max_slots) @intFromFloat(n) else null;
 }
 
-/// The deepest a request body's arrays and objects may nest. The chat template writes tool schemas and arguments
-/// back as JSON by recursion (`chat.pyDumps`), and some 30,000 levels overflow a server thread's stack.
-const max_nesting = 512;
-
-/// Whether `body`'s arrays and objects nest deeper than `limit`, brackets inside strings not counted. Run on the raw
-/// bytes, before the JSON is parsed or walked.
-fn nestsDeeper(body: []const u8, limit: usize) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var escaped = false;
-    for (body) |ch| {
-        if (in_string) {
-            if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') in_string = false;
-            continue;
-        }
-        switch (ch) {
-            '"' => in_string = true,
-            '[', '{' => {
-                depth += 1;
-                if (depth > limit) return true;
-            },
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
-    }
-    return false;
-}
-
 pub fn field(v: Value, key: []const u8) ?Value {
     const x = if (v == .object) v.object.get(key) orelse return null else return null;
     return if (x == .null) null else x;
@@ -1885,11 +1857,11 @@ fn testNest(comptime n: usize) *const [2 * n]u8 {
 }
 
 test "nesting is counted over arrays and objects, not over brackets inside strings" {
-    try std.testing.expect(!nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 4));
-    try std.testing.expect(nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 3));
-    try std.testing.expect(!nestsDeeper("[\"[[[[\\\"[[[[\"]", 1));
-    try std.testing.expect(nestsDeeper("[\"\\\\\",[[]]]", 2));
-    try std.testing.expect(!nestsDeeper("]]]][[", 2));
+    try std.testing.expect(!chat.nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 4));
+    try std.testing.expect(chat.nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 3));
+    try std.testing.expect(!chat.nestsDeeper("[\"[[[[\\\"[[[[\"]", 1));
+    try std.testing.expect(chat.nestsDeeper("[\"\\\\\",[[]]]", 2));
+    try std.testing.expect(!chat.nestsDeeper("]]]][[", 2));
 }
 
 test "a body at the nesting limit is written back as JSON on a server thread's stack" {
@@ -1898,7 +1870,7 @@ test "a body at the nesting limit is written back as JSON on a server thread's s
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            const body = testNest(max_nesting);
+            const body = testNest(chat.max_nesting);
             const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return;
             var out: std.ArrayList(u8) = .empty;
             chat.pyDumps(a, &out, v) catch return;
