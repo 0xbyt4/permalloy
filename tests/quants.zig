@@ -2200,6 +2200,176 @@ test "mx_matvec off a packed weight equals a CPU dot product and gives a row the
     }
 }
 
+test "mx_wide off a packed weight equals a CPU dot product of the same halfs: every packed type, ragged rows and outputs, each activation, two rows a token; a row's bits do not hang on the rows beside it" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(141);
+    const rng = prng.random();
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    defer ctl.deinit();
+    const most = 134;
+    const room = std.mem.alignForward(usize, most, 16);
+    const Way = struct { act: kernels.Act = .none, half: bool = false, per: usize = 1 };
+    const ways = [_]Way{ .{}, .{ .half = true }, .{ .act = .hc }, .{ .act = .swiglu }, .{ .per = 2 } };
+    inline for (packed_types) |ty| {
+        // A split K with a ragged end, a split K, and a weight of enough groups to go unsplit in tiles of 64 rows.
+        for ([_][2]usize{ .{ 8192, 260 }, .{ 2048, 512 }, .{ 256, 8192 } }) |shape| {
+            const k = shape[0];
+            const n = if (ty == .bf16) std.mem.alignBackward(usize, shape[1], 32) else shape[1];
+            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            const ref = try gpa.alloc(f32, k * n);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            const pw = try mxPacked(g, ty, k, n, w);
+            defer if (pw.key() != w.key()) pw.deinit();
+            const x = try g.dev.buffer(room * k * 2);
+            defer x.deinit();
+            const xv = x.as(f16)[0 .. room * k];
+            for (xv, 0..) |*v, i| v.* = if (i < most * k) @floatCast(rng.floatNorm(f32) * 0.1) else std.math.nan(f16);
+            const gate = try g.dev.buffer(most * n * 4);
+            defer gate.deinit();
+            for (gate.as(f32)[0 .. most * n]) |*v| v.* = (rng.float(f32) - 0.5) * 4;
+            const sums = try g.dev.buffer(room * k / 32 * 4);
+            defer sums.deinit();
+            const out = try g.dev.buffer(most * n * 4);
+            defer out.deinit();
+            // The products once: every row by some outputs, the last ones too.
+            const step = @max(1, n / 97);
+            const cols = (n + step - 1) / step + 1;
+            const want = try gpa.alloc([2]f64, most * cols);
+            defer gpa.free(want);
+            for (0..most) |m| for (0..cols) |ci| {
+                const c = @min(ci * step, n - 1);
+                var sum: f64 = 0;
+                var scale: f64 = 0;
+                for (xv[m * k ..][0..k], ref[c * k ..][0..k]) |a, b| {
+                    sum += @as(f64, a) * b;
+                    scale += @abs(@as(f64, a) * b);
+                }
+                want[m * cols + ci] = .{ sum, scale };
+            };
+            const first = try gpa.alloc(f32, most * n);
+            defer gpa.free(first);
+            for (ways) |way| for ([_]usize{ most, 2, 10, 64, 70 }) |rows| {
+                if (way.act == .hc and k != 8192) continue;
+                ctl.as(openmx.model.Ctl)[0].n = @intCast(rows / way.per);
+                @memset(out.bytes()[0 .. most * n * 4], 0xff);
+                @memset(sums.bytes(), 0xff);
+                var ls = try g.ks.mxWideSums(k, way.per);
+                ls.groups[1] = rows;
+                try g.run(ls, &.{ x, sums, ctl }, &.{ 0, 0, 0 });
+                var l = try g.ks.mxWide(ty, k, n, way.act, 4, 256, way.half, way.per);
+                const tile = kernels.Kernels.wideShape(ty, k, n).tile;
+                l.groups[0] = (rows + tile - 1) / tile;
+                try g.run(l, &.{ x, pw, out, gate, ctl, sums }, &.{ 0, 0, 0, 0, 0, 0 });
+                if (!way.half) {
+                    const got = out.as(f32)[0 .. rows * n];
+                    if (rows == most) @memcpy(first, got) else try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first[0 .. rows * n]), std.mem.sliceAsBytes(got));
+                    // Nothing behind the last row.
+                    if (rows < most) try std.testing.expectEqual(@as(u32, 0xffffffff), out.as(u32)[rows * n]);
+                }
+                for (0..rows) |m| for (0..cols) |ci| {
+                    const c = @min(ci * step, n - 1);
+                    var value = want[m * cols + ci][0];
+                    var tol = 1e-5 * want[m * cols + ci][1] + 1e-30;
+                    switch (way.act) {
+                        .hc => {
+                            value = if (c < 256) silu(value / 4) else 2 / (1 + @exp(-value / 4));
+                            tol += 1e-6 * @abs(value) + 1e-6;
+                        },
+                        .swiglu => {
+                            const s: f64 = silu(@as(f64, gate.as(f32)[m * n + c]));
+                            value *= s;
+                            tol = tol * @abs(s) + 1e-6 * @abs(value);
+                        },
+                        else => {},
+                    }
+                    const got: f64 = if (way.half) out.as(f16)[m * n + c] else out.as(f32)[m * n + c];
+                    if (way.half) tol += @abs(value) * 1e-3 + 0x1p-25;
+                    if (!(@abs(value - got) <= tol)) {
+                        std.debug.print("mx_wide {s} k={d} n={d} rows={d} {}: row {d} out {d}: gpu {d} cpu {d} tol {d}\n", .{ @tagName(ty), k, n, rows, way, m, c, got, value, tol });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            };
+        }
+    }
+}
+
+test "mx_wide_hc equals the CPU's mean over the streams of sigmoid(a . up) times the normed stream: every packed type, ragged rows, floats and halfs" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(142);
+    const rng = prng.random();
+    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    defer ctl.deinit();
+    const low = 256;
+    const hc = 4;
+    const dim = 512;
+    const most = 70;
+    const room = std.mem.alignForward(usize, most, 16);
+    inline for (packed_types) |ty| {
+        const w = try g.dev.buffer(kernels.rowBytes(ty, low) * hc * dim);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, low * hc * dim);
+        defer gpa.free(ref);
+        try makeWeight(ty, rng, low, hc * dim, w.bytes(), ref);
+        const pw = try mxPacked(g, ty, low, hc * dim, w);
+        defer if (pw.key() != w.key()) pw.deinit();
+        const a = try g.dev.buffer(room * low * 2);
+        defer a.deinit();
+        for (a.as(f16)[0 .. room * low]) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 0.2);
+        const hn = try g.dev.buffer(most * hc * dim * 2);
+        defer hn.deinit();
+        for (hn.as(f16)[0 .. most * hc * dim]) |*v| v.* = @floatCast(rng.float(f32) - 0.5);
+        const sums = try g.dev.buffer(room * low / 32 * 4);
+        defer sums.deinit();
+        const out = try g.dev.buffer(most * dim * 4);
+        defer out.deinit();
+        const half = try g.dev.buffer(most * dim * 2);
+        defer half.deinit();
+        for ([_]usize{ 1, 9, 32, most }) |rows| {
+            ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
+            @memset(out.bytes(), 0xff);
+            var ls = try g.ks.mxWideSums(low, 1);
+            ls.groups[1] = rows;
+            try g.run(ls, &.{ a, sums, ctl }, &.{ 0, 0, 0 });
+            var l = try g.ks.mxWideHc(ty, low, dim, hc);
+            l.groups[0] = (rows + kernels.Kernels.WIDE_HC_ROWS - 1) / kernels.Kernels.WIDE_HC_ROWS;
+            try g.run(l, &.{ a, pw, hn, out, half, ctl, sums }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+            for (0..rows) |m| for (0..dim) |i| {
+                var want: f64 = 0;
+                var tol: f64 = 1e-7;
+                for (0..hc) |s| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (a.as(f16)[m * low ..][0..low], ref[(s * dim + i) * low ..][0..low]) |x, v| {
+                        sum += @as(f64, x) * v;
+                        scale += @abs(@as(f64, x) * v);
+                    }
+                    const h: f64 = hn.as(f16)[(m * hc + s) * dim + i];
+                    want += h / (1 + @exp(-sum)) / hc;
+                    tol += @abs(h) * (1e-5 * scale + 1e-6) / hc;
+                }
+                const got: f64 = out.as(f32)[m * dim + i];
+                if (!(@abs(want - got) <= tol)) {
+                    std.debug.print("mx_wide_hc {s} rows={d}: row {d} dim {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), rows, m, i, got, want });
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectApproxEqAbs(want, @as(f64, half.as(f16)[m * dim + i]), tol + @abs(want) * 1e-3 + 0x1p-25);
+            };
+            if (rows < most) try std.testing.expectEqual(@as(u32, 0xffffffff), out.as(u32)[rows * dim]);
+        }
+    }
+}
+
 test "mx_matvec's own outputs equal the CPU's: GatedDeltaNet's conv with its state, fewer tokens than rows, and the hyper-connection's low rank and injection" {
     const pool = metal.Pool.open();
     defer pool.close();
