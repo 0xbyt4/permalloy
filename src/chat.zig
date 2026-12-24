@@ -338,6 +338,49 @@ fn utf8Ready(s: []const u8) usize {
     return s.len;
 }
 
+test "a reply cut anywhere streams whole characters, and its pieces make the reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const http = @import("http.zig");
+    // Every byte is a token here, so a character of several bytes always comes in parts.
+    const tok = try Tokenizer.forTests(a, &.{}, &test_controls);
+    // Letters of 1 to 4 bytes, spaces of 1 and 3 bytes, a stop word and its first character, and bytes that are no UTF-8.
+    const parts = [_][]const u8{ "a", "\u{E9}", "\u{20AC}", "\u{1F389}", " ", "\n", "\u{3000}", "\u{E9}!", "\xff", "\xe2\x82", "\xf0\x9f", "\x80" };
+    var rng = std.Random.DefaultPrng.init(5);
+    for (0..4000) |round| {
+        var text: std.ArrayList(u8) = .empty;
+        // Half of the rounds are valid UTF-8 throughout.
+        const kinds: usize = if (round % 2 == 0) 8 else parts.len;
+        for (0..rng.random().uintLessThan(usize, 12)) |_| try text.appendSlice(a, parts[rng.random().uintLessThan(usize, kinds)]);
+        for ([_]bool{ true, false }) |thinking| {
+            const stop = "\u{E9}!";
+            var p = try Parser.init(a, &tok, &.{}, &.{stop}, thinking);
+            const out = if (thinking) &p.reasoning else &p.content;
+            var streamed: std.ArrayList(u8) = .empty;
+            var sent: usize = 0;
+            for (0..text.items.len + 1) |i| {
+                if (i == text.items.len) try p.finish() else try p.feed(text.items[i]);
+                const piece = out.items[sent..];
+                if (kinds == 8) try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
+                var quoted: std.ArrayList(u8) = .empty;
+                try http.jsonString(a, &quoted, piece);
+                try streamed.appendSlice(a, quoted.items[1 .. quoted.items.len - 1]);
+                sent = out.items.len;
+                if (p.stopped) break;
+            }
+            // The reply: up to the stop word, which ends an answer only, or without a last character that never came whole.
+            const cut = if (thinking) null else std.mem.indexOf(u8, text.items, stop);
+            try std.testing.expectEqual(cut != null, p.stopped);
+            const want = pyStrip(pyStrip(text.items[0 .. cut orelse utf8Ready(text.items)], .left), .right);
+            try std.testing.expectEqualStrings(want, out.items);
+            var quoted: std.ArrayList(u8) = .empty;
+            try http.jsonString(a, &quoted, want);
+            try std.testing.expectEqualStrings(quoted.items[1 .. quoted.items.len - 1], streamed.items);
+        }
+    }
+}
+
 const Role = enum { system, user, assistant, tool };
 
 fn roleOf(m: Value) ?Role {
