@@ -104,9 +104,9 @@ pub const Conn = struct {
             if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = if (content_type == null) value else return error.UnsupportedMediaType;
         }
         if (content_length > max_body) return error.BodyTooLarge;
-        // Judged now, while the header slices point into `buf`; refused once the body is in, for a client that reads no
-        // reply before it has sent everything.
-        const admitted = admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
+        // Before the body gets memory or budget: a web page must not take either from the user's own requests.
+        self.unread = buf.items.len < head_end + content_length;
+        try admit(method, host, origin, content_type, self.localPort() orelse return error.BadRequest);
         if (!reserveBody(content_length)) {
             // `settle` drops the body, if the client sends it.
             return error.Busy;
@@ -122,7 +122,6 @@ pub const Conn = struct {
             try self.recvInto(gpa, &buf, @min(recv_step, head_end + content_length - buf.items.len));
         }
         self.unread = false;
-        try admitted;
         return .{ .method = buf.items[0..method_len], .path = buf.items[target_at..][0..target_len], .body = buf.items[head_end..][0..content_length] };
     }
 
@@ -454,7 +453,7 @@ test "a POST must carry application/json; other methods need no type" {
     try admit("GET", "127.0.0.1:8080", null, null, 8080);
 }
 
-test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a real socket, after its body" {
+test "read refuses a rebound Host, a foreign Origin and a POST without JSON on a real socket" {
     const gpa = std.testing.allocator;
     const server = try listen(0);
     defer _ = c.close(server);
@@ -693,6 +692,22 @@ test "a head past 64 KiB is refused" {
     try std.testing.expectEqual(@as(isize, start.len), c.send(p.client, start, start.len, 0));
     try std.testing.expectEqual(@as(isize, long.len), c.send(p.client, &long, long.len, 0));
     try std.testing.expectError(error.HeaderTooLarge, p.conn.read(arena.allocator()));
+}
+
+test "a request from a web page takes no body budget and no memory for its body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try testPair();
+    defer _ = c.close(p.conn.fd);
+    defer _ = c.close(p.client);
+    const before = bodies_in_flight.load(.monotonic);
+    var head: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&head, "POST /completion HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://evil.example\r\nContent-Length: {d}\r\n\r\n", .{ p.port, max_body });
+    _ = c.send(p.client, text.ptr, text.len, 0);
+    // None of the body has come, and the answer stands already.
+    try std.testing.expectError(error.ForbiddenOrigin, p.conn.read(arena.allocator()));
+    try std.testing.expectEqual(before, bodies_in_flight.load(.monotonic));
+    try std.testing.expect(p.conn.unread);
 }
 
 test "a declared body past the limit is refused" {
