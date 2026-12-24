@@ -9,7 +9,8 @@ works as openmx's: a prompt's tokens that equal the start of an
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
 the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
-there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply.
+there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply;
+with `slots` it keeps only the last that many requests' tokens for its cache.
 
 It also offers llama-server's `/tokenize`, `/detokenize` and `/completion`, as openmx does. Its tokenizer gives each word an id,
 and with `parse_special` it splits control tokens (`<|...|>`, `<think>`, `<tool_call>` and their ends) off as
@@ -226,6 +227,9 @@ class Handler(BaseHTTPRequestHandler):
         # last token already).
         with self.server.lock:
             self.server.kept.append(ids + message_tokens(reply)[1:])
+            # With `slots`, it keeps the last few only: a request evicts the oldest.
+            if cfg.get("slots"):
+                del self.server.kept[: -cfg["slots"]]
         made += thought
         finish = "length" if made == limit else ("tool_calls" if tools else "stop")
         last = {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
@@ -265,6 +269,7 @@ def serve(
     timings=False,
     no_tokenize=False,
     clock=time,
+    slots=None,
 ):
     """Start the server on a thread. Return it; `server.server_address[1]` is the port. `clock`: what stands for the
     time module's perf_counter and sleep; with one of a test's own, each event is preceded by its time."""
@@ -279,6 +284,7 @@ def serve(
         "drafts": drafts,
         "reasoning_tokens": reasoning_tokens,
         "timings": timings,
+        "slots": slots,
         "no_tokenize": no_tokenize,
     }
     server.clock = clock

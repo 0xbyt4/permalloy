@@ -521,11 +521,18 @@ length; the server keeps what it holds". The slot keeps the part of the prompt t
 For each request the server picks a slot:
 
 1. If the request has `id_slot` (0 to the slot count minus 1), it uses that slot.
-2. Else, if a slot shares more than half of the prompt as a prefix, it uses the slot with the longest shared prefix.
-3. Else it uses the slot that was used least recently.
+2. Else it uses the slot that saves the most reading, if at least half of what that slot holds is a prefix of the
+   prompt. The next turn of a conversation always goes back to its slot, however much it adds.
+3. Else it uses the slot that costs the least to lose: the tokens it holds, divided by the number of requests since its
+   last use. So a short side request does not push out a long conversation.
 
-The server runs only the part of the prompt after the shared prefix. `usage.prompt_tokens_details.cached_tokens`
-shows the shared part. An `id_slot` outside the range is ignored.
+In cases 1 and 3, if another slot has a saved state for a longer prefix of the prompt, the server copies that prefix
+to the chosen slot. The other slot stays as it is.
+
+The server runs only the part of the prompt after the prefix that it could take over. It has a saved state at some
+places of a conversation only, so this can be less than the shared prefix: about every 8,192 tokens, near the end of the
+first prompt, near the end of the last prompt, and in the last reply. `usage.prompt_tokens_details.cached_tokens` shows
+the part that did not run. An `id_slot` outside the range is ignored.
 
 These change the prompt near its beginning, so the server reads nearly all of it again:
 
@@ -535,8 +542,7 @@ These change the prompt near its beginning, so the server reads nearly all of it
 
 A reply sent back without its `reasoning_content` is read again from its start, once.
 
-Use `id_slot` for a side request that shares most of its prompt with a running conversation. Without it,
-the side request can take the conversation's slot and cut it back.
+Use `id_slot` to decide yourself which conversation a request may replace.
 
 ### Context length
 
