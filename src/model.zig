@@ -2608,7 +2608,7 @@ pub const Model = struct {
         // What the scratch takes beside its rows, the logits of a wide round above all.
         if (fitsWhole()) fitted.extra += try md.scratchBytes(0);
         if (ctx == null) md.fitCtx(fitted);
-        md.fitChunkRows(fitted);
+        try md.fitChunkRows(fitted);
         md.fit = fit;
         try md.allocScratch();
         loadPhase("scratch", &phase);
@@ -3065,8 +3065,10 @@ pub const Model = struct {
     }
 
     /// Sets `chunk_rows` to what is left of the working set after the conversations' states.
-    fn fitChunkRows(md: *Model, fit: Fit) void {
-        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / fitRowBytes();
+    fn fitChunkRows(md: *Model, fit: Fit) !void {
+        // A context past `default_ctx` has more scores a row than `scratch_row_bytes` counts.
+        const row = if (fitsWhole()) try md.scratchBytes(1) - try md.scratchBytes(0) else fitRowBytes();
+        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / row;
         md.chunk_rows = std.math.clamp(rows / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
     }
 
@@ -3224,15 +3226,9 @@ pub const Model = struct {
     /// context is fitted to the memory left.
     fn packWeights(md: *Model) !void {
         const list = md.mx orelse return;
-        var head: [16]u8 = undefined;
-        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
         var weights: std.ArrayList(Weight) = .empty;
         defer weights.deinit(md.gpa);
-        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
-            if (t.n_dims != 2 or isParam(name, t) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
-            const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
-            if (mxTakes(list, leaf, max_rows)) try weights.append(md.gpa, try md.weight(name));
-        }
+        try md.mxWeights(list, &weights);
         // The kernels first, side by side: one after another they take most of this phase.
         const start = metal.hostSeconds();
         md.ker.list();
@@ -3244,6 +3240,20 @@ pub const Model = struct {
         md.mx_seconds += metal.hostSeconds() - start;
         for (weights.items) |wt| _ = try md.mxOf(wt, max_rows);
         md.packReport(0);
+    }
+
+    /// The weights `list` names (`mxTakes`), of those the GPU holds: a token embedding of its own and the n-gram table are
+    /// read row by row from the mapping (`wrapShards`), whatever the list says.
+    fn mxWeights(md: *const Model, list: []const u8, out: *std.ArrayList(Weight)) !void {
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        const tied = !md.file.tensors.contains("output.weight");
+        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+            if (t.n_dims != 2 or isParam(name, t) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+            if (std.mem.eql(u8, name, "per_layer_token_embd.weight") or (!tied and std.mem.eql(u8, name, "token_embd.weight"))) continue;
+            const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
+            if (mxTakes(list, leaf, max_rows)) try out.append(md.gpa, try md.weight(name));
+        }
     }
 
     fn packReport(md: *const Model, before: usize) void {
@@ -7003,4 +7013,60 @@ test "the whole memory fit reserves a chunk row what the scratch takes for it, a
     try std.testing.expectEqual(fixed + 8192 * row, try md.scratchBytes(8192));
     try std.testing.expect(row <= scratch_row_bytes and row > scratch_row_bytes * 95 / 100);
     try std.testing.expectEqual(@as(usize, 585 << 10), Model.fitRowBytes());
+}
+
+test "the whole memory fit counts a longer context's scores: the scratch stays inside what is left" {
+    if (!bench) return;
+    var f = try testModelFile(&.{}, &.{});
+    defer f.deinit();
+    var md: Model = undefined;
+    md.dev = .{};
+    md.hp = try check(&f);
+    md.hp.vocab = 248320;
+    md.file = f;
+    md.ctx = 8 * default_ctx;
+    md.table = f.tensors.get("per_layer_token_embd.weight").?;
+    md.embd = f.tensors.get("token_embd.weight").?;
+    md.logit_rows = 256;
+    md.slots = slots;
+    md.gdn_lazy = true;
+    md.gpu_chain = false;
+    md.draft_seen = 0;
+    const set = [_]Trial.Setting{.{ .name = "OPENMX_FIT_WHOLE", .value = "1" }};
+    Trial.active = &set;
+    defer Trial.active = null;
+    // 4 GB for the rows, beside a conversation and what the scratch takes whatever its rows.
+    const left = 4 << 30;
+    const kept = State.bytes(&md) + try md.scratchBytes(0);
+    try md.fitChunkRows(.{ .extra = md.free(.{}) - kept - left + try md.scratchBytes(0) });
+    try std.testing.expect(md.chunk_rows > min_chunk_rows and md.chunk_rows < max_chunk_rows);
+    try std.testing.expect(try md.scratchBytes(md.chunk_rows) - try md.scratchBytes(0) <= left);
+}
+
+test "OPENMX_MX=all packs the weights the GPU holds, not the tables read from the mapping" {
+    const names = [_][]const u8{ "output.weight", "blk.0.attn_q.weight", "blk.40.attn_q.weight" };
+    var f = try testModelFile(&.{ .{ "token_embd.weight", null }, .{ "per_layer_token_embd.weight", null } }, &.{
+        .{ .name = "token_embd.weight", .dims = &.{ 32, 1 } },
+        .{ .name = "per_layer_token_embd.weight", .dims = &.{ 128, 1 } },
+        .{ .name = names[0], .dims = &.{ 32, 1 } },
+        .{ .name = names[1], .dims = &.{ 32, 1 } },
+        .{ .name = names[2], .dims = &.{ 32, 1 } },
+    });
+    defer f.deinit();
+    var md: Model = undefined;
+    md.gpa = std.testing.allocator;
+    md.hp = try check(&f);
+    md.file = f;
+    md.banked = .empty;
+    md.repacked = .empty;
+    var windows: [names.len]Window = undefined;
+    for (&windows, names) |*w, name| {
+        const t = f.tensors.get(name).?;
+        w.* = .{ .shard = t.shard, .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len), .buf = .{ .id = null } };
+    }
+    md.windows = &windows;
+    var out: std.ArrayList(Weight) = .empty;
+    defer out.deinit(md.gpa);
+    try md.mxWeights("all", &out);
+    try std.testing.expectEqual(names.len, out.items.len);
 }
