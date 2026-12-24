@@ -27,7 +27,7 @@ Unit tests in the source files. No model. No kernel runs on the GPU, but some te
 the Metal device to make small buffers (see below).
 
 A Zig test binary runs the tests of every file that its root file uses.
-The script builds three test binaries:
+The script builds four test binaries:
 
 | Root | Tests that run |
 |---|---|
@@ -44,6 +44,20 @@ draft counts against a constant. It runs in the bench build's binary and in the 
 builds decode alike for the same profile.
 
 So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
+
+A root also runs the tests of the files that its files use. So the `src/api.zig` binary runs the tests of every source
+file but `units.zig`, and the `src/state.zig` binary those of all but `api.zig`, `chat.zig`, `http.zig`, `tokenizer.zig`,
+`vision.zig` and `units.zig`. The output has a line for each test (`23/155 model.test.<name>...OK`).
+
+Do not look for one test with `--test-filter`: with Zig 0.17.1 a filter drops the tests of the files that the root uses.
+The binary then prints `All 0 tests passed` and exits with status 0. Run the whole binary, or make the test's own file the
+root.
+
+### `tests/test_docs.py`
+
+`python3 -I -B tests/test_docs.py` holds the documents to the code: every option and every `OPENMX_*` variable is described
+and exists, the `fast` profile's values are the ones in the code, links and file names lead somewhere, tables have the
+columns of their head. No model, no GPU, under a second.
 
 ### `./build.sh kernels`
 
