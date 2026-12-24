@@ -36,15 +36,6 @@ The script builds four test binaries:
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 | `src/product_tests.zig` | The tests of `api.zig`, `state.zig`, `sample.zig`, `model.zig`, `vision.zig`, `units.zig` and `repack.zig` (and the files they reach), built as the product build: its runner, `tests/product_runner.zig`, is the binary's root and sets `bench_build = false`. In every other test binary the root is Zig's own runner, so `model.bench` is true there. |
 
-The tests in `state.zig` run the real slot loop over a fake model, so they run no kernel. The tests of
-`forget` (`forgetModel` in `state.zig`) open the Metal device and make small buffers for the recurrent state.
-`state.zig`'s test "the product and the bench build decode the same tokens in the same forwards" runs a fake
-model's decode under both profiles, greedy and drawn, and checks a digest of the tokens and the forward and
-draft counts against a constant. It runs in the bench build's binary and in the product build's, so the two
-builds decode alike for the same profile.
-
-So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
-
 A root also runs the tests of the files that its files use. So the `src/api.zig` binary runs the tests of every source
 file but `units.zig`, and the `src/state.zig` binary those of all but `api.zig`, `chat.zig`, `http.zig`, `tokenizer.zig`,
 `vision.zig` and `units.zig`. The output has a line for each test (`23/155 model.test.<name>...OK`).
@@ -53,11 +44,14 @@ Do not look for one test with `--test-filter`: with Zig 0.17.1 a filter drops th
 The binary then prints `All 0 tests passed` and exits with status 0. Run the whole binary, or make the test's own file the
 root.
 
-### `tests/test_docs.py`
+The tests in `state.zig` run the real slot loop over a fake model, so they run no kernel. The tests of
+`forget` (`forgetModel` in `state.zig`) open the Metal device and make small buffers for the recurrent state.
+`state.zig`'s test "the product and the bench build decode the same tokens in the same forwards" runs a fake
+model's decode under both profiles, greedy and drawn, and checks a digest of the tokens and the forward and
+draft counts against a constant. It runs in the bench build's binary and in the product build's, so the two
+builds decode alike for the same profile.
 
-`python3 -I -B tests/test_docs.py` holds the documents to the code: every option and every `OPENMX_*` variable is described
-and exists, the `fast` profile's values are the ones in the code, links and file names lead somewhere, tables have the
-columns of their head. No model, no GPU, under a second.
+So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
 
 ### `./build.sh kernels`
 
@@ -78,6 +72,12 @@ OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
 The test binaries read the `OPENMX_*` environment variables, as the bench build does.
 For example, `OPENMX_LENIENT` changes the draft acceptance rule.
 Run the tests with no `OPENMX_*` variable set.
+
+### `tests/test_docs.py`
+
+`python3 -I -B tests/test_docs.py` holds the documents to the code: every option and every `OPENMX_*` variable is described
+and exists, the `fast` profile's values are the ones in the code, links and file names lead somewhere, tables have the
+columns of their head. No model, no GPU, under a second.
 
 ## Tests that need the model
 

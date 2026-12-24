@@ -68,7 +68,7 @@ class Docs(unittest.TestCase):
         self.assertEqual(used - NOT_SETTINGS, {row[0].strip("`") for row in tables(section)[0][2:]})
 
     def test_every_option_is_described_and_exists(self):
-        taken = set(re.findall(r'arg, "(--[\w-]+)"', read("src/main.zig"))) - {"--help"}
+        taken = set(re.findall(r'"(--[a-z-]+)"', read("src/main.zig"))) - {"--help"}
         table = next(t for t in tables(read("README.md")) if t[0][0] == "Option")
         self.assertEqual(taken, {re.match(r"`(--[\w-]+)", row[0]).group(1) for row in table[2:]})
 
