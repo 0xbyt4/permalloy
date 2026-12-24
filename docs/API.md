@@ -53,12 +53,13 @@ The examples use port 8080, the default. Change it with `--port N`.
   pass, the server returns `408`.
 - The server sends `100 Continue` when the client sends `Expect: 100-continue`.
 - The server ignores the query string (`?...`) of the path.
-- The server runs one generation at a time. Other generation requests wait for the engine lock.
-  There is no wait timeout. The waiting requests count toward the 64 connections.
+- The server runs one generation at a time. Other generation requests, and `/slots/N/erase`, wait in
+  line and are served in the order they came. There is no wait timeout. The waiting requests count toward the 64
+  connections. A request whose client closes the connection leaves the line within a second, and does nothing.
 - When the client closes the connection, the server stops the work at the next prompt chunk or the next token.
   A connection reset counts the same. A client that only shuts its sending side after the request (a half-close)
-  also counts as gone, because the server cannot tell it from a full close. The engine lock is then free for the
-  next request. The cut reply stays in its slot as a reply that ended at that token, the same as one cut by
+  also counts as gone, because the server cannot tell it from a full close. The next request in line then
+  starts. The cut reply stays in its slot as a reply that ended at that token, the same as one cut by
   `max_tokens`, so a later request that shares its tokens can reuse them.
 - A client that stops reading for 30 seconds makes the send fail. The server then ends the reply.
 
@@ -613,7 +614,7 @@ curl -s http://127.0.0.1:8080/tokenize \
 - `parse_special` (default `true`): control token strings in `content` (for example `<|im_start|>`) become
   their ids. With `false` they stay plain text.
 - `add_special` has no effect: Qwen4 adds no BOS token.
-- This endpoint does not wait for the engine lock. It answers while a generation runs.
+- This endpoint does not wait in line for the engine. It answers while a generation runs.
 
 ## POST /detokenize
 
@@ -632,7 +633,7 @@ curl -s http://127.0.0.1:8080/detokenize \
 - `tokens` must be a list of token ids. An id outside the vocabulary gives `400`.
 - Control tokens are written out as their text, for example `<|im_end|>`.
 - Bytes that do not form valid UTF-8 become U+FFFD. Decode a whole reply at once: a character can span two ids.
-- This endpoint does not wait for the engine lock.
+- This endpoint does not wait in line for the engine.
 
 ## Using OpenAI client libraries
 

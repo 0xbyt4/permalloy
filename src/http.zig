@@ -226,6 +226,53 @@ pub const Conn = struct {
     }
 };
 
+/// The requests that wait for the engine, which runs one at a time: first come, first served. A client that hangs up
+/// leaves the line, so requests given up on do not hold their connections, and with them the server's limits, until
+/// the reply ahead of them is done.
+pub const Line = struct {
+    m: c.pthread_mutex_t = .{},
+    moved: c.pthread_cond_t = .{},
+    /// Someone has the engine.
+    taken: bool = false,
+    waiting: std.DoublyLinkedList = .{},
+
+    /// How often a waiting request looks whether its client is still there.
+    const look_ns = 500 * std.time.ns_per_ms;
+
+    /// Waits for the engine; true: it is this request's until `leave`. False: `conn`'s client hung up.
+    pub fn enter(self: *Line, conn: *Conn) bool {
+        _ = c.pthread_mutex_lock(&self.m);
+        defer _ = c.pthread_mutex_unlock(&self.m);
+        var me: std.DoublyLinkedList.Node = .{};
+        self.waiting.append(&me);
+        // Whoever goes from the front, with the engine or without it, makes another the first.
+        defer _ = c.pthread_cond_broadcast(&self.moved);
+        defer self.waiting.remove(&me);
+        while (true) {
+            if (conn.gone()) return false;
+            if (!self.taken and self.waiting.first == &me) {
+                self.taken = true;
+                return true;
+            }
+            var until: c.timespec = undefined;
+            _ = c.clock_gettime(.REALTIME, &until);
+            until.nsec += look_ns;
+            if (until.nsec >= std.time.ns_per_s) {
+                until.nsec -= std.time.ns_per_s;
+                until.sec += 1;
+            }
+            _ = c.pthread_cond_timedwait(&self.moved, &self.m, &until);
+        }
+    }
+
+    pub fn leave(self: *Line) void {
+        _ = c.pthread_mutex_lock(&self.m);
+        defer _ = c.pthread_mutex_unlock(&self.m);
+        self.taken = false;
+        _ = c.pthread_cond_broadcast(&self.moved);
+    }
+};
+
 /// Whether a request may reach the server on `port`, from its headers. The server listens on 127.0.0.1 only, but a
 /// web page in a browser on this Mac can still send requests to it: through a name of its own that resolves to
 /// 127.0.0.1 (DNS rebinding), or as a cross-site form or `fetch` with a body the server would take as JSON.
@@ -576,6 +623,60 @@ test "a refusal reaches a client that is still sending its body" {
     (try std.Thread.spawn(.{}, accept, .{ fd, &none, Refuse.handle })).detach();
     for (0..5) |_| try testRefused(&addr, max_body + 1, "413");
     while (connections.load(.monotonic) > 0) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+}
+
+test "requests take the engine in the order they came, and one whose client left lets go of its place" {
+    const Asker = struct {
+        line: *Line,
+        conn: *Conn,
+        order: *[4]u8,
+        served: *std.atomic.Value(usize),
+        name: u8,
+        got: std.atomic.Value(u8) = .init(0),
+
+        fn run(self: *@This()) void {
+            const mine = self.line.enter(self.conn);
+            self.got.store(if (mine) 'y' else 'n', .release);
+            if (!mine) return;
+            self.order[self.served.fetchAdd(1, .monotonic)] = self.name;
+            self.line.leave();
+        }
+
+        fn waiting(line: *Line) usize {
+            _ = c.pthread_mutex_lock(&line.m);
+            defer _ = c.pthread_mutex_unlock(&line.m);
+            return line.waiting.len();
+        }
+    };
+    var line: Line = .{};
+    var order: [4]u8 = @splat(' ');
+    var served: std.atomic.Value(usize) = .init(0);
+    var first = try testPair();
+    defer _ = c.close(first.client);
+    defer _ = c.close(first.conn.fd);
+    try std.testing.expect(line.enter(&first.conn));
+    var pairs: [4]@TypeOf(first) = undefined;
+    var askers: [4]Asker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&pairs, &askers, &threads, "abcd", 1..) |*p, *asker, *t, name, n| {
+        p.* = try testPair();
+        asker.* = .{ .line = &line, .conn = &p.conn, .order = &order, .served = &served, .name = name };
+        t.* = try std.Thread.spawn(.{}, Asker.run, .{asker});
+        while (Asker.waiting(&line) < n) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    }
+    // The second one's client goes: it leaves the line while the engine is still taken.
+    _ = c.close(pairs[1].client);
+    threads[1].join();
+    try std.testing.expectEqual('n', askers[1].got.load(.acquire));
+    try std.testing.expectEqual(3, Asker.waiting(&line));
+    line.leave();
+    for ([_]usize{ 0, 2, 3 }) |i| threads[i].join();
+    try std.testing.expectEqualStrings("acd ", &order);
+    try std.testing.expect(!line.taken);
+    for (pairs, 0..) |p, i| {
+        if (i != 1) _ = c.close(p.client);
+        _ = c.close(p.conn.fd);
+    }
 }
 
 test "a head past 64 KiB is refused" {
