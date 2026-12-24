@@ -331,7 +331,42 @@ fn shapeOf(file: *const gguf.File, width: usize) !Shape {
     const table = file.tensors.get("v.position_embd.weight") orelse return error.MissingTensor;
     s.side = std.math.sqrt(table.elems() / s.dim);
     if (s.side == 0 or table.elems() != s.side * s.side * s.dim) return error.UnsupportedTower;
+    // `wrap` binds the one file; the kernels take a weight's shape from here and read past one that is smaller.
+    if (file.maps.len > 1) return error.UnsupportedTower;
+    const stem = 3 * s.patch * s.patch;
+    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |name| {
+        if ((file.tensors.get(name) orelse return error.MissingTensor).elems() != stem * s.dim) return error.UnsupportedTower;
+    }
+    try vector(file, "v.patch_embd.bias", s.dim);
+    var buf: [48]u8 = undefined;
+    const hidden = try linearShape(file, "v.blk.0.ffn_up", s.dim, null);
+    for (0..s.blocks) |b| {
+        for ([_][]const u8{ "ln1.weight", "ln1.bias", "ln2.weight", "ln2.bias" }) |leaf| try vector(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), s.dim);
+        for ([_][]const u8{ "attn_qkv", "attn_out", "ffn_up", "ffn_down" }, [_][2]usize{ .{ s.dim, 3 * s.dim }, .{ s.dim, s.dim }, .{ s.dim, hidden }, .{ hidden, s.dim } }) |leaf, want| {
+            _ = try linearShape(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), want[0], want[1]);
+        }
+    }
+    for ([_][]const u8{ "v.post_ln.weight", "v.post_ln.bias" }) |name| try vector(file, name, s.dim);
+    const merged = try linearShape(file, "mm.0", 4 * s.dim, null);
+    // The merger's hidden rows, one of four patches, lie where the blocks' do.
+    if (merged > 4 * @max(hidden, s.dim)) return error.UnsupportedTower;
+    _ = try linearShape(file, "mm.2", merged, width);
     return s;
+}
+
+/// The outputs of the linear `name`: a weight of rows `k` wide, `n` of them if given, and as many biases.
+fn linearShape(file: *const gguf.File, name: []const u8, k: usize, n: ?usize) !usize {
+    var buf: [64]u8 = undefined;
+    const w = file.tensors.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse return error.MissingTensor;
+    if (w.n_dims != 2 or w.dims[0] != k or (n != null and w.dims[1] != n.?)) return error.UnsupportedTower;
+    const outs = std.math.cast(usize, w.dims[1]) orelse return error.UnsupportedTower;
+    try vector(file, try std.fmt.bufPrint(&buf, "{s}.bias", .{name}), outs);
+    return outs;
+}
+
+fn vector(file: *const gguf.File, name: []const u8, n: usize) !void {
+    const v = file.tensors.get(name) orelse return error.MissingTensor;
+    if (v.n_dims != 1 or v.dims[0] != n) return error.UnsupportedTower;
 }
 
 /// What the tower's first stage reads of an image: its patches' pixels, scaled to -1..1, and their learned positions.
@@ -1066,7 +1101,7 @@ test "a tower is taken only when it is one this code runs" {
     try f.kv.put(m, "clip.projector_type", .{ .string = "qwen3vl_merger" });
     for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| try f.kv.put(m, key, .{ .array = .{ .elem_type = .f32, .len = 3, .bytes = half } });
     const numbers = [_]struct { []const u8, u64 }{
-        .{ "clip.vision.spatial_merge_size", 2 },  .{ "clip.vision.projection_dim", 2048 },     .{ "clip.vision.block_count", 27 },
+        .{ "clip.vision.spatial_merge_size", 2 },  .{ "clip.vision.projection_dim", 2048 },     .{ "clip.vision.block_count", 2 },
         .{ "clip.vision.embedding_length", 1152 }, .{ "clip.vision.attention.head_count", 16 }, .{ "clip.vision.patch_size", 16 },
     };
     for (numbers) |n| try f.kv.put(m, n[0], .{ .uint = n[1] });
@@ -1074,7 +1109,32 @@ test "a tower is taken only when it is one this code runs" {
     const ten = gguf.Tensor{ .dims = .{ 1152, 48 * 48, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} };
     try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
     try f.tensors.put(m, table, ten);
-    try std.testing.expectEqual(Shape{ .blocks = 27, .dim = 1152, .heads = 16, .patch = 16, .side = 48 }, try shapeOf(&f, 2048));
+    const linears = [_]struct { []const u8, u64, u64 }{
+        .{ "v.blk.0.attn_qkv", 1152, 3456 }, .{ "v.blk.0.attn_out", 1152, 1152 }, .{ "v.blk.0.ffn_up", 1152, 4304 }, .{ "v.blk.0.ffn_down", 4304, 1152 },
+        .{ "v.blk.1.attn_qkv", 1152, 3456 }, .{ "v.blk.1.attn_out", 1152, 1152 }, .{ "v.blk.1.ffn_up", 1152, 4304 }, .{ "v.blk.1.ffn_down", 4304, 1152 },
+        .{ "mm.0", 4608, 4608 },             .{ "mm.2", 4608, 2048 },
+    };
+    for (linears) |l| {
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.weight", .{l[0]}), .{ .dims = .{ l[1], l[2], 1, 1 }, .n_dims = 2, .ty = .f16, .data = &.{} });
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.bias", .{l[0]}), .{ .dims = .{ l[2], 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    }
+    for ([_][]const u8{ "v.blk.0.ln1", "v.blk.0.ln2", "v.blk.1.ln1", "v.blk.1.ln2", "v.post_ln" }) |n| for ([_][]const u8{ "weight", "bias" }) |part| {
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.{s}", .{ n, part }), .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    };
+    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |n| try f.tensors.put(m, n, .{ .dims = .{ 16, 16, 3, 1152 }, .n_dims = 4, .ty = .f16, .data = &.{} });
+    try f.tensors.put(m, "v.patch_embd.bias", .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    try std.testing.expectEqual(Shape{ .blocks = 2, .dim = 1152, .heads = 16, .patch = 16, .side = 48 }, try shapeOf(&f, 2048));
+    // Each tensor is needed, and at its size.
+    for (try m.dupe([]const u8, f.tensors.keys())) |name| {
+        const was = f.tensors.get(name).?;
+        _ = f.tensors.orderedRemove(name);
+        try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
+        var less = was;
+        less.dims[was.n_dims - 1] -= 1;
+        try f.tensors.put(m, name, less);
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+        try f.tensors.put(m, name, was);
+    }
     // Another trunk's; no blocks, no heads, no patch; heads that do not divide the width; a table that is no square.
     try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 4096));
     for ([_]struct { []const u8, u64 }{ .{ "block_count", 0 }, .{ "attention.head_count", 0 }, .{ "attention.head_count", 7 }, .{ "patch_size", 0 }, .{ "embedding_length", 1151 } }) |bad| {
