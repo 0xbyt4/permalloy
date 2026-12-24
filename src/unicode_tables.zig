@@ -1,6 +1,7 @@
 //! Codepoint classes of the qwen4 pre-tokenizer: \p{L}, \p{M}, \p{N} and \s as inclusive ranges, sorted.
 //! Values from ds4.c's Qwen4 Unicode tables (MIT), taken by way of mlx-serve's copy of them; those are the Unicode
-//! classes of the Python `regex` module 2026.9.3 (Apache-2.0). See NOTICE. Do not change them.
+//! classes of the Python `regex` module 2026.9.3 (Apache-2.0), which are Unicode 17.0's. See NOTICE. Do not change
+//! them: later releases of `regex` class the characters that Unicode 18.0 added.
 
 // zig fmt: off
 
