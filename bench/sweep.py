@@ -160,7 +160,7 @@ def wait_ready(proc, port, timeout_s):
                     return True
         except OSError:
             pass
-        time.sleep(1)
+        time.sleep(0.2)
     return False
 
 

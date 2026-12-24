@@ -576,3 +576,116 @@ test "mutated and cut files parse or fail with an error, and their arrays read o
     // The mutations leave many files whole: the test reads arrays, not only refusals.
     try std.testing.expect(parsed > 1000);
 }
+
+test "a pack's n-gram table is the one named, else the one beside the model or a directory up; a table that repeats a tensor, and a choice of two, are refused" {
+    const a = std.testing.allocator;
+    const c = struct {
+        extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+        extern "c" fn rmdir(path: [*:0]const u8) c_int;
+    };
+    var template = "/tmp/openmx-pack-XXXXXX".*;
+    const root = std.mem.span(c.mkdtemp(&template) orelse return error.SkipZigTest);
+    defer _ = c.rmdir(root.ptr);
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try std.fmt.allocPrintSentinel(arena, "{s}/model", .{root}, 0);
+    try std.testing.expectEqual(0, std.c.mkdir(dir, 0o755));
+    defer _ = c.rmdir(dir);
+    const Files = struct {
+        fn put(path: [:0]const u8, kv: anytype, name: []const u8) !void {
+            const bytes = try testFile(kv, &.{.{ .name = name, .dims = &.{4} }}, null, 16);
+            defer std.testing.allocator.free(bytes);
+            const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(fd, bytes.ptr, bytes.len));
+        }
+        fn opens(path: []const u8, ple: ?[]const u8, name: []const u8) !void {
+            var f = try File.openWithPle(std.testing.allocator, path, ple);
+            defer f.deinit();
+            try std.testing.expect(f.tensors.contains("trunk") and f.tensors.contains(name));
+            try std.testing.expectEqual(2, f.maps.len);
+            try std.testing.expectEqual(1, f.tensors.get(name).?.shard);
+        }
+    };
+    const paths = [_][:0]const u8{
+        try std.fmt.allocPrintSentinel(arena, "{s}/m-00001-of-00002.gguf", .{dir}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/alone.gguf", .{dir}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/named.gguf", .{root}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/again.gguf", .{root}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/Qwen4-35B-A3B-ngram-BF16.gguf", .{root}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/Qwen4-35B-A3B-ngram-Q8_0.gguf", .{dir}, 0),
+        try std.fmt.allocPrintSentinel(arena, "{s}/m-00002-of-00002.gguf", .{dir}, 0),
+    };
+    const split, const alone, const named, const again, const up, const beside, const own = paths;
+    defer for (paths) |p| {
+        _ = std.c.unlink(p);
+    };
+    try Files.put(split, &.{.{ "split.count", 2 }}, "trunk");
+    try Files.put(alone, &.{}, "trunk");
+    try Files.put(named, &.{}, "named");
+    try Files.put(again, &.{}, "trunk");
+    // One file: a table joins it only where one is named.
+    var f = try File.openWithPle(a, alone, null);
+    try std.testing.expectEqual(1, f.maps.len);
+    f.deinit();
+    try Files.opens(alone, named, "named");
+    try std.testing.expectError(error.DuplicateKey, File.openWithPle(a, alone, again));
+    // A split pack without its last part.
+    try std.testing.expectError(error.FileNotFound, File.openWithPle(a, split, null));
+    try Files.opens(split, named, "named");
+    try Files.put(up, &.{}, "up");
+    try Files.opens(split, null, "up");
+    try Files.put(beside, &.{}, "beside");
+    try Files.opens(split, null, "beside");
+    try Files.put(own, &.{}, "own");
+    try Files.opens(split, null, "own");
+    try Files.opens(split, named, "named");
+    // Not under a name of its own, but the only one that says ngram in the folder for them; then one of two.
+    _ = std.c.unlink(own);
+    _ = std.c.unlink(beside);
+    _ = std.c.unlink(up);
+    const folder = try std.fmt.allocPrintSentinel(arena, "{s}/ngram", .{dir}, 0);
+    try std.testing.expectEqual(0, std.c.mkdir(folder, 0o755));
+    const mine = try std.fmt.allocPrintSentinel(arena, "{s}/my-ngram.gguf", .{folder}, 0);
+    const notes = try std.fmt.allocPrintSentinel(arena, "{s}/ngram.txt", .{folder}, 0);
+    const other = try std.fmt.allocPrintSentinel(arena, "{s}/other-ngram.gguf", .{folder}, 0);
+    defer {
+        _ = std.c.unlink(mine);
+        _ = std.c.unlink(other);
+        _ = std.c.unlink(notes);
+        _ = c.rmdir(folder);
+    }
+    try Files.put(mine, &.{}, "mine");
+    try Files.put(notes, &.{}, "notes");
+    try Files.opens(split, null, "mine");
+    try Files.put(other, &.{}, "other");
+    try std.testing.expectError(error.SeveralFiles, File.openWithPle(a, split, null));
+}
+
+test "the architecture is read off a file's first key, where that is what it holds" {
+    var template = "/tmp/openmx-arch-XXXXXX".*;
+    const c = struct {
+        extern "c" fn mkstemp(template: [*:0]u8) c_int;
+    };
+    const fd = c.mkstemp(&template);
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    defer _ = std.c.unlink(&template);
+    const key = "general.architecture";
+    const head = "GGUF\x03\x00\x00\x00" ++ @as([16]u8, @splat(0)) ++ "\x14" ++ @as([7]u8, @splat(0)) ++ key ++ "\x08\x00\x00\x00\x05" ++ @as([7]u8, @splat(0)) ++ "qwen4";
+    var buf: [128]u8 = undefined;
+    for ([_]struct { bytes: []const u8, want: ?[]const u8 }{
+        .{ .bytes = head, .want = "qwen4" },
+        .{ .bytes = head[0 .. head.len - 1], .want = null },
+        .{ .bytes = "GGUX" ++ head[4..], .want = null },
+        .{ .bytes = head[0..32] ++ "general.architecturx" ++ head[52..], .want = null },
+        .{ .bytes = "", .want = null },
+    }) |case| {
+        try std.testing.expectEqual(0, std.c.ftruncate(fd, 0));
+        try std.testing.expectEqual(@as(isize, @intCast(case.bytes.len)), std.c.pwrite(fd, case.bytes.ptr, case.bytes.len, 0));
+        const got = architecture(&template, &buf);
+        if (case.want) |w| try std.testing.expectEqualStrings(w, got.?) else try std.testing.expectEqual(null, got);
+    }
+}

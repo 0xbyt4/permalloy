@@ -11,47 +11,67 @@ Build commands and the Zig version are in [BUILD.md](BUILD.md).
 ## Tests without a model
 
 ```sh
-./build.sh test      # unit tests: no kernel runs
-./build.sh kernels   # kernel tests on the GPU
-./build.sh check     # both, the two builds, and the Python tests below
+./build.sh test        # unit tests: no GPU
+./build.sh kernels     # kernel tests on the GPU
+./build.sh check       # both, the two builds, and the Python tests below
+./build.sh check-cpu   # the same without the kernel tests: for a Mac whose GPU is busy
 ```
 
 `./build.sh check` runs `build`, `bench`, `test` and `kernels`, then `python3 -I -B` on every `bench/test_*.py`
 and `tests/test_*.py`. Every step runs, also after one fails. The last line names the failed steps, and the
-exit status is 1 if a step failed. It needs only `python3` beyond Zig. It takes a few minutes, most of them in
-the bench tests. It uses the GPU, so do not run it while you measure speed.
+exit status is 1 if a step failed. It needs only `python3` beyond Zig, and takes a few minutes.
+Its kernel tests use the GPU, so do not run it while you measure speed; `./build.sh check-cpu` leaves them out.
 
 ### `./build.sh test`
 
-Unit tests in the source files. No model. No kernel runs on the GPU, but some tests in `state.zig` open
-the Metal device to make small buffers (see below).
+Unit tests in the source files. No model and no GPU: buffers are plain memory in them (`src/host.zig`), and a test that
+comes to run a kernel fails.
 
-A Zig test binary runs the tests of every file that its root file uses.
-The script builds four test binaries:
+`src/tests.zig` imports every source file that has tests; the script refuses to run while one is missing there.
+It is built twice, and all tests run in both:
 
-| Root | Tests that run |
+| Root | Build |
 |---|---|
-| `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `chat.zig`: the chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, and control-token text in every data field, and arguments that nest too deep. `gguf.zig`: the model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. `http.zig`: the Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `tokenizer.zig`: the pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. `vision.zig`: picture size limits. |
-| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
-| `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
-| `src/product_tests.zig` | The tests of `api.zig`, `state.zig`, `sample.zig`, `model.zig`, `vision.zig`, `units.zig` and `repack.zig` (and the files they reach), built as the product build: its runner, `tests/product_runner.zig`, is the binary's root and sets `bench_build = false`. In every other test binary the root is Zig's own runner, so `model.bench` is true there. |
+| `tests/bench_runner.zig` | The bench build: `model.bench` is true, and the `OPENMX_*` knobs are read. |
+| `tests/product_runner.zig` | The product build, as with `src/main.zig` as the root: `model.bench` is false. |
 
-A root also runs the tests of the files that its files use. So the `src/api.zig` binary runs the tests of every source
-file but `units.zig`, and the `src/state.zig` binary those of all but `api.zig`, `chat.zig`, `http.zig`, `tokenizer.zig`,
-`vision.zig` and `units.zig`. The output has a line for each test (`23/155 model.test.<name>...OK`).
+What the files test:
 
-Do not look for one test with `--test-filter`: with Zig 0.17.1 a filter drops the tests of the files that the root uses.
-The binary then prints `All 0 tests passed` and exits with status 0. Run the whole binary, or make the test's own file the
-root.
+| File | Tests |
+|---|---|
+| `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
+| `behind.zig` | Command buffers that fail or never end. |
+| `chat.zig` | The chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, arguments that nest too deep, and control-token text in every data field. |
+| `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
+| `http.zig` | The Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
+| `kernels.zig` | Which form of a kernel is taken, and the check of the kernel sources. |
+| `model.zig` | Profiles and knobs, a trained head's file, weight files, and the order of the steps of a forward. |
+| `os.zig` | Files read by rows and by spans. |
+| `repack.zig` | The requantization of weights at load. |
+| `sample.zig` | The sampler and the draft acceptance rule. |
+| `state.zig` | Slots, marks, speculative and copied drafts, wide copy rounds. |
+| `tokenizer.zig` | The pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. |
+| `units.zig` | The comparison in the trial of the matrix units. |
+| `vision.zig` | Picture size limits. |
 
-The tests in `state.zig` run the real slot loop over a fake model, so they run no kernel. The tests of
-`forget` (`forgetModel` in `state.zig`) open the Metal device and make small buffers for the recurrent state.
+Last comes the one test of `tests/quants.zig` that needs no GPU: every quantization type of `quants.zig` against ggml's
+own output, from `tests/fixtures/*.bin`.
+
+To run some of the tests, give words of their names. This takes a Debug build, so it starts after seconds:
+
+```sh
+./build.sh test "copied draft" forget
+```
+
+A word that no test's name holds is an error. Do not use `zig test --test-filter`: it does not match the tests of the
+imported files, and says that all tests passed. The script takes the `OPENMX_*` variables of the shell away, because
+the bench build's tests would read them.
+
+The tests in `state.zig` run the real slot loop over a fake model.
 `state.zig`'s test "the product and the bench build decode the same tokens in the same forwards" runs a fake
 model's decode under both profiles, greedy and drawn, and checks a digest of the tokens and the forward and
 draft counts against a constant. It runs in the bench build's binary and in the product build's, so the two
 builds decode alike for the same profile.
-
-So the unit tests need a Mac with Metal. They do not load the GPU, but do not run them while you measure speed.
 
 ### `tests/test_sandbox.py`
 
@@ -71,12 +91,6 @@ It is skipped unless `OPENMX_TEST_GGUF` names the first file of a model:
 ```sh
 OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
 ```
-
-### Settings that change the unit tests
-
-The test binaries read the `OPENMX_*` environment variables, as the bench build does.
-For example, `OPENMX_LENIENT` changes the draft acceptance rule.
-Run the tests with no `OPENMX_*` variable set.
 
 ### `tests/test_docs.py`
 

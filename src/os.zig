@@ -314,6 +314,27 @@ test "readRows gives each picked row, and the mapping's where the file ends befo
     };
 }
 
+test "a group's wait ends after all the work started since the last one" {
+    const Work = struct {
+        done: std.atomic.Value(usize) = .init(0),
+        fn run(ctx: ?*anyopaque) callconv(.c) void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20_000_000 }, null);
+            _ = w.done.fetchAdd(1, .release);
+        }
+    };
+    var work = Work{};
+    var group = Group{};
+    group.wait();
+    var started: usize = 0;
+    for ([_]usize{ 2, 1 }) |more| {
+        for (0..more) |_| group.start(&work, Work.run);
+        group.wait();
+        started += more;
+        try std.testing.expectEqual(started, work.done.load(.acquire));
+    }
+}
+
 test "onlyFile takes the one match, none, or refuses to choose among several" {
     const a = std.testing.allocator;
     const c = struct {

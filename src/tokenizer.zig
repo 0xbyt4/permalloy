@@ -357,6 +357,27 @@ test "a vocabulary or token types of the wrong value type are refused, not read"
     }
 }
 
+test "a vocabulary's bytes are told from their printable spelling, and a control token is found behind a type that never matches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // "a", " " in GPT-2's spelling (U+0120), " a", an unused slot, a control token.
+    const words = "\x01\x00\x00\x00\x00\x00\x00\x00a" ++ "\x02\x00\x00\x00\x00\x00\x00\x00\xc4\xa0" ++ "\x03\x00\x00\x00\x00\x00\x00\x00\xc4\xa0a" ++
+        "\x03\x00\x00\x00\x00\x00\x00\x00[p]" ++ "\x03\x00\x00\x00\x00\x00\x00\x00<b>";
+    const types = "\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++ "\x05\x00\x00\x00" ++ "\x03\x00\x00\x00";
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer f.arena.deinit();
+    try f.kv.put(a, "tokenizer.ggml.model", .{ .string = "gpt2" });
+    try f.kv.put(a, "tokenizer.ggml.pre", .{ .string = "qwen4" });
+    try f.kv.put(a, "tokenizer.ggml.tokens", .{ .array = .{ .elem_type = .string, .len = 5, .bytes = words } });
+    try f.kv.put(a, "tokenizer.ggml.token_type", .{ .array = .{ .elem_type = .i32, .len = 5, .bytes = types } });
+    const t = try Tokenizer.init(a, &f);
+    try std.testing.expectEqualStrings(" a", t.tokens[2]);
+    var out: std.ArrayList(u32) = .empty;
+    try t.encode(a, "a a<b>", true, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4 }, out.items);
+}
+
 fn repeat(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
     const out = try a.alloc(u8, s.len * n);
     for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
@@ -384,6 +405,8 @@ test "the pre-tokenizer cuts text as the qwen4 split pattern does" {
         .{ "Hello world", "Hello| world" },
         // Contractions, also in capitals, and the long s that folds to s.
         .{ "it's we'LL I'VE x'\u{17F}", "it|'s| we|'LL| I|'VE| x|'\u{17F}" },
+        // Of two letters: both, or none.
+        .{ "we'rex I'llx o'rly y'l", "we|'re|x| I|'ll|x| o|'rly| y|'l" },
         // A space before a word stays with it; the last of several spaces goes with the next word.
         .{ "a   b", "a|  | b" },
         .{ "a   ", "a|   " },

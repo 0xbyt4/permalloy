@@ -682,6 +682,11 @@ test "a bent row sums to 1, gives no token over k times its chance, and lets the
     }
     try std.testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-6);
     try std.testing.expect(bent > exact + 0.05);
+    // The best such row: with one c, the tokens q asks more of are at k times c their chance, those it asks less of
+    // at c times, and the others at q's own.
+    const low = p[0] / was[0];
+    try std.testing.expect(low < 1 and low >= 0.666);
+    for (cands, was, p) |c, a, b| try std.testing.expectApproxEqAbs(std.math.clamp(q.of(c.id), low * a, low * 1.5 * a), b, 1e-5);
     // Where p and q agree nothing moves.
     var same = [_]f32{ 0, 0.7, 0.1, 0.1 };
     for (&same) |*w| w.* /= 0.9;
@@ -718,6 +723,36 @@ test "top-p before the temperature takes shares at temperature 1" {
     const cands = testCands(64, 1);
     var s = Sampler{ .temperature = 0.5, .top_k = 20, .top_p = 0.95, .rng = .init(1), .order = &.{ .top_p, .top_k, .temperature } };
     try std.testing.expectEqual(@as(usize, 3), s.cut(&cands, null).n);
+}
+
+test "top-p behind min-p takes its share of what min-p kept, not of the whole row" {
+    const cands = testCands(64, 1);
+    var s = Sampler{ .temperature = 1, .top_k = 0, .top_p = 0.9, .min_p = 0.1, .rng = .init(1), .order = &.{ .min_p, .top_p, .temperature } };
+    // Min-p leaves 1, 0.37 and 0.14: the first two hold 0.91 of that. Of a row with twice their mass no two hold 0.9.
+    try std.testing.expectEqual(@as(usize, 2), s.cut(&cands, @log(3.0)).n);
+}
+
+test "the GPU draws a draft only from a chain it holds, and the CPU any other" {
+    var s = Sampler{ .temperature = 0.6, .top_k = 20, .top_p = 0.95, .min_p = 0.05, .rng = .init(1) };
+    const pick = s.forGpu().?;
+    // Top-k, the temperature, top-p: four bits a stage, the first lowest.
+    try std.testing.expectEqual(@as(u32, 1 | 4 << 4 | 2 << 8), pick.stages);
+    try std.testing.expectEqual(@as(f32, 0.6), pick.temperature);
+    // A ban and a slight penalty leave it there.
+    s.bias = &.{.{ .id = 1, .by = -std.math.inf(f32) }};
+    s.penalty = .{ .last_n = 64, .presence = 1.5 };
+    try std.testing.expect(s.forGpu() != null);
+    s.bias = &.{.{ .id = 1, .by = -1 }};
+    try std.testing.expect(s.forGpu() == null);
+    s.bias = &.{};
+    s.penalty = .{ .last_n = 64, .repeat = 1.1 };
+    try std.testing.expect(s.forGpu() == null);
+    s.penalty = .{};
+    s.order = &.{ .top_k, .temperature, .top_p, .min_p, .top_p };
+    try std.testing.expect(s.forGpu() == null);
+    s.order = &default_order;
+    s.temperature = 0;
+    try std.testing.expect(s.forGpu() == null);
 }
 
 test "min-p keeps the tokens at least that share of the best" {
@@ -957,6 +992,19 @@ test "the DRY rule penalises the token that goes on with a long repeat of the th
     // Without `open` the rule reads the whole text: the prompt's copy counts too (60), the same run of 6.
     const all = Dry{ .multiplier = 1, .base = 2, .allowed = 4 };
     try std.testing.expectEqual(@as(usize, 2), all.hits(&ids, &out));
+    // Two earlier runs before the same token: the longer one's penalty, wherever it stands.
+    for ([_][15]u32{ .{ 1, 2, 3, 4, 5, 6, 7, 80, 3, 4, 5, 6, 7, 81, 82 }, .{ 3, 4, 5, 6, 7, 80, 1, 2, 3, 4, 5, 6, 7, 81, 82 } }) |past| {
+        try std.testing.expectEqual(@as(usize, 1), all.hits(&(past ++ [_]u32{ 1, 2, 3, 4, 5, 6 }), &out));
+        try std.testing.expectEqual(@as(f32, 4), out[0].by);
+    }
+    // Only `open` given: from the last one on.
+    const since = Dry{ .multiplier = 1, .base = 2, .allowed = 4, .open = open };
+    try std.testing.expectEqual(@as(usize, 1), since.hits(&ids, &out));
+    try std.testing.expectEqual(@as(usize, 0), since.hits(&thought, &out));
+    // Only `close` given: the whole text, until a `close` stands in it.
+    const until = Dry{ .multiplier = 1, .base = 2, .allowed = 4, .close = close };
+    try std.testing.expectEqual(@as(usize, 2), until.hits(&ids, &out));
+    try std.testing.expectEqual(@as(usize, 0), until.hits(&closed, &out));
     // Off.
     try std.testing.expectEqual(@as(usize, 0), (Dry{}).hits(&ids, &out));
     // An `allowed` as large as a usize holds is a repeat no text reaches, not an overflow.
