@@ -105,13 +105,17 @@ After the load, errors have the OpenAI shape:
   `the GPU failed in 5 requests in a row: the server ends (exit status 75)` to stderr and exits with status 75.
   A request that goes well sets the count back to 0. A supervisor can start the server again on this status.
 
-Malformed message content on `/v1/chat/completions` gives `400` with one of these `message` values:
+A field that the server uses must have the type this page gives it, on every endpoint. Another type gives `400` with the
+field's name, for example `` `max_tokens` must be a whole number, not a string ``. `null` counts as absent. A whole number may
+be written as `100` or `100.0`.
+
+A message that cannot be read gives `400` with its place in `messages`, counted from 0:
 
 | Message | Cause |
 |---|---|
-| `BadMessage` | A message has no `role`, or a role that is not `system`, `developer`, `user`, `assistant` or `tool`. |
-| `UnsupportedContent` | A content part has no `type`, or a `type` other than `text`, `image_url` or `image`; or `content` is not a string, a list or null. |
-| `BadToolArguments` | An assistant tool call has `arguments` that are not a JSON object, a JSON string of one, or a list of objects. |
+| `` `messages[2].role` must be ... `` | The message has no `role`, or another one than those named. |
+| `` `messages[2].content` must be ... `` | A content part has no `type`, or a `type` other than `text`, `image_url` or `image`, or no picture where the type says one; or `content` is not a string, a list or null. |
+| `` `messages[2].tool_calls`: a call's `arguments` must be ... `` | An assistant tool call has `arguments` that are not a JSON object, a JSON string of one, or a list of objects. |
 
 ## GET /health
 
@@ -157,7 +161,7 @@ A `POST` without `Content-Type: application/json` gives `415` (see [Connection r
 
 | Field | Effect |
 |---|---|
-| `messages` | Required. A list. See [Messages](#messages). |
+| `messages` | Required. A list of at least one message. See [Messages](#messages). |
 | `stream` | `true`: server-sent events. Default `false`. |
 | `stream_options.include_usage` | `true`: one extra chunk with `usage` before `[DONE]`. |
 | `max_completion_tokens`, `max_tokens` | Limit on generated tokens. `max_completion_tokens` wins when both are set. The limit counts reasoning tokens, content tokens and tool call tokens. No limit by default or below `0` (`-1`), except the context. `0` runs the prompt and writes nothing. |
@@ -166,7 +170,7 @@ A `POST` without `Content-Type: application/json` gives `415` (see [Connection r
 | `top_p` | Default: the model file's `general.sampling.top_p`, else `1.0`. |
 | `seed` | Seed of the random generator, a whole number up to 2^64 - 1. The server uses the absolute value. Default, and for `-1` as in llama-server: taken from the clock. |
 | `stop` | A string or a list of strings. See [Stop sequences](#stop-sequences). |
-| `tools` | A list of function tools. See [Tool calls](#tool-calls). |
+| `tools` | A list of function tools, each with a name (`400` for one without, such as another server's built-in tools). See [Tool calls](#tool-calls). |
 | `tool_choice` | Only `"none"` has an effect: the server then leaves the tools out of the prompt. |
 | `parallel_tool_calls` | `false`: the reply ends after the first complete tool call. Default `true`. |
 | `reasoning_effort` | See [Reasoning](#reasoning). |
@@ -338,7 +342,7 @@ So a chunk can hold more than one token of text, and some tokens produce no chun
 - The matched stop sequence and all text after it are not in the reply.
 - A match ends the reply with `finish_reason` `stop`.
 - There is no limit on the number of stop sequences. An empty string is ignored. A list item that is not a
-  string is ignored.
+  string gives `400`.
 
 ### Tool calls
 
@@ -512,7 +516,8 @@ the side request can take the conversation's slot and cut it back.
 The context is `--ctx N` tokens (131072 at most). Without `--ctx`, the server uses as many tokens as memory
 holds, 131072 at most. The startup line prints the value.
 
-A prompt of the context length or longer gives `400` with code `context_length_exceeded`:
+A prompt of the context length or longer gives `400` with code `context_length_exceeded`. A prompt without pictures gets
+it at once, also while another reply runs:
 
 ```json
 {"error":{"message":"the prompt is 140000 tokens, the context 131072 (--ctx)","type":"invalid_request_error","code":"context_length_exceeded"}}
@@ -545,8 +550,8 @@ curl -s http://127.0.0.1:8080/completion \
 | `min_p` | Default `0` (off). |
 | `samplers` | Order of the sampler steps: names from `top_k`, `top_p`, `min_p`, `temperature`, and `penalties` as the first name only. Default: `top_k`, `top_p`, `min_p`, `temperature`, with penalties first. |
 | `repeat_last_n` | Tokens the penalties look back over. Default 64. `-1`: the whole context. |
-| `repeat_penalty`, `frequency_penalty`, `presence_penalty` | llama.cpp's penalties. Defaults `1`, `0`, `0` (no effect). They apply only when `samplers` is absent or starts with `penalties`. |
-| `logit_bias` | A list of `[token id, bias]` pairs. Bias `false` bans the token. The object form is not accepted. |
+| `repeat_penalty`, `frequency_penalty`, `presence_penalty` | llama.cpp's penalties. Defaults `1`, `0`, `0` (no effect). `repeat_penalty` must be above `0`. They apply only when `samplers` is absent or starts with `penalties`. |
+| `logit_bias` | A list of `[token id, bias]` pairs. Bias `false` bans the token. A bias past the range of a 32-bit float gives `400` if positive and bans the token if negative. The object form is not accepted. |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length` | llama.cpp's DRY rule. Defaults `0` (off), `1.75`, `2`. |
 | `dry_open`, `dry_close` | Not llama.cpp fields. Token ids that start and end a thought. When both are set, the DRY rule reads only the thought's text. |
 | `multimodal_data` | A list of base64 `data:` URLs, one per `<\|image_pad\|>` id in `prompt`, in prompt order. |
