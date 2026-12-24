@@ -1280,6 +1280,23 @@ test "drafts never change the tokens that come" {
     try std.testing.expect(stood > 1000);
 }
 
+test "a slot's times: the first starts the average, later ones move it an eighth, and a row count never timed goes by the nearest" {
+    var sl: Slot = .{ .st = undefined };
+    try std.testing.expectEqual(@as(f32, forward_prior_ms) * row_ratio[2], sl.forwardMs(3));
+    try std.testing.expectApproxEqAbs(@as(f32, draft_ratio) * sl.forwardMs(1), sl.draftMs(), 1e-6);
+    Slot.average(&sl.draft_ms, 2);
+    try std.testing.expectEqual(@as(f32, 2), sl.draftMs());
+    Slot.average(&sl.draft_ms, 10);
+    try std.testing.expectEqual(@as(f32, 3), sl.draftMs());
+    Slot.average(&sl.draft_ms, 3 - 1.6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.8), sl.draftMs(), 1e-6);
+    sl.forward_ms[0] = 10;
+    sl.forward_ms[4] = 40;
+    try std.testing.expectEqual(@as(f32, 40), sl.forwardMs(5));
+    try std.testing.expectApproxEqAbs(@as(f32, 10) * row_ratio[1] / row_ratio[0], sl.forwardMs(2), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 40) * row_ratio[3] / row_ratio[4], sl.forwardMs(4), 1e-4);
+}
+
 test "the draft count makes the most tokens a millisecond, and none when drafts rarely come" {
     var slot: Slot = .{ .st = undefined };
     // The times measured at 7K: 11.3, 15.4, 19.3 and 23.8 ms for 1 to 4 rows; a draft 1.25 ms.
@@ -1552,6 +1569,17 @@ const RH = struct {
             .review => target(fm.rows[slot.logitRow()][0], fm.rows[slot.logitRow()][1], window(ids)),
             .copy => copyTarget(fm.rows[slot.logitRow()][1], ids.len),
         };
+        // A new forward's drafts, and how long a repeat of the text each goes on with (`Sampler` holds some to less of
+        // q by it): the text's own next tokens lengthen the run behind the token, any other draft ends it.
+        if (s.temperature == 0 and row == 0 and slot.drafted != 0) {
+            var next_ones: [model.max_wide - 1]u32 = undefined;
+            const m = Slot.copied(ids[0 .. ids.len - 1], ids[ids.len - 1], &next_ones, fm.copy_window);
+            var long = m.run;
+            for (slot.drafts[0..slot.drafted], slot.repeats[0..slot.drafted], 0..) |d, got, i| {
+                long = if (long != 0 and i < m.n and d == next_ones[i]) long + 1 else 0;
+                try std.testing.expectEqual(long, got);
+            }
+        }
         const pick = if (row < slot.drafted and fm.speculative) s.speculate(&cands, null, slot.drafts[row], &slot.proposals[row]) else s.pick(&cands, null);
         if (row < slot.drafted) {
             fm.verified += 1;
@@ -1706,6 +1734,8 @@ test "the real slot loop at temperature 0 gives the greedy tokens" {
             last = t;
         }
         if (policy == .fixed) try std.testing.expectEqual(slot.runs, slot.made);
+        // Most of this head's drafts are the target's tokens: either policy goes on making them.
+        try std.testing.expect(slot.came > 150);
         std.debug.print("review greedy {s} slots {d} copy {}: drafts made {d} came {d}\n", .{ @tagName(policy), slots, copy, slot.made, slot.came });
     };
 }
