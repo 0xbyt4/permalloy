@@ -3,9 +3,10 @@
 #
 #   ./build.sh            product build (--profile exact|fast, fast by default) -> out/openmx
 #   ./build.sh bench      bench build (reads the OPENMX_* knobs)   -> out/openmx-bench
-#   ./build.sh test       unit tests (no model; no kernel runs, but some tests open the Metal device)
+#   ./build.sh test       unit tests (no model, no GPU); with words after it, only the tests whose names hold one
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
 #   ./build.sh check      all of build, bench, test and kernels, then the Python tests; one summary line
+#   ./build.sh check-cpu  check without the kernel tests: nothing of it needs the GPU
 #   ./build.sh clean      remove out/ and .zig-cache/
 #
 # Set ZIG=/path/to/zig to choose a Zig that is not first on PATH. See docs/BUILD.md.
@@ -18,12 +19,12 @@ OUT=out
 FW="-lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 
 usage() {
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 TARGET="${1:-build}"
 case "$TARGET" in
-build | bench | test | kernels | check | clean) ;;
+build | bench | test | kernels | check | check-cpu | clean) ;;
 -h | --help | help)
     usage
     exit 0
@@ -37,10 +38,12 @@ esac
 
 # Every step runs, also after one fails; the last line names the failed steps, and the exit status is 1 if any.
 # The Python tests need only python3 (-I: no site packages or environment; -B: no __pycache__ in the tree).
-if [ "$TARGET" = check ]; then
+if [ "$TARGET" = check ] || [ "$TARGET" = check-cpu ]; then
     failed=""
     steps=0
-    for step in build bench test kernels; do
+    builds="build bench test"
+    [ "$TARGET" = check-cpu ] || builds="$builds kernels"
+    for step in $builds; do
         steps=$((steps + 1))
         echo "== ./build.sh $step"
         # The script runs from its own folder (the cd above), so $0 may no longer resolve: call it by name here.
@@ -53,10 +56,10 @@ if [ "$TARGET" = check ]; then
         python3 -I -B "$py" || failed="$failed $py"
     done
     if [ -n "$failed" ]; then
-        echo "check: FAILED:$failed ($steps steps)"
+        echo "$TARGET: FAILED:$failed ($steps steps)"
         exit 1
     fi
-    echo "check: all $steps steps passed"
+    echo "$TARGET: all $steps steps passed"
     exit 0
 fi
 
@@ -114,16 +117,33 @@ bench)
     echo "built $OUT/$NAME-bench"
     ;;
 test)
-    # A test binary runs the tests of the files its root uses: api.zig also runs sample.zig's and vision.zig's.
-    for f in src/api.zig src/state.zig src/repack.zig; do
-        echo "== $f"
-        # shellcheck disable=SC2086
-        "$ZIG" test "$f" $FW -O ReleaseSafe
+    # A source file whose tests no binary runs would pass whatever it says.
+    for f in src/*.zig; do
+        [ "$f" != src/tests.zig ] && grep -q '^test ' "$f" || continue
+        if ! grep -q "@import(\"${f#src/}\")" src/tests.zig; then
+            echo "$f has tests, and src/tests.zig does not import it" >&2
+            exit 1
+        fi
     done
-    # The same tests built as the product build: its runner is the binary's root, so `model.bench` is false.
-    echo "== src/product_tests.zig (product build)"
-    # shellcheck disable=SC2086
-    "$ZIG" test src/product_tests.zig --test-runner tests/product_runner.zig $FW -O ReleaseSafe
+    shift
+    # All tests: optimised, for the statistical ones. A few by name: a build of seconds, not of a minute.
+    MODE="-O ReleaseSafe"
+    [ $# = 0 ] || MODE="-O Debug"
+    mkdir -p "$OUT"
+    # The bench build's tests read the OPENMX_* knobs: one set in the shell would change what they see.
+    for knob in $(env | sed -n 's/^\(OPENMX_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$knob"; done
+    failed=""
+    # The bench build's tests, then the product build's: `model.bench` is true in one and false in the other.
+    for build in bench product; do
+        echo "== src/tests.zig ($build build)"
+        # shellcheck disable=SC2086
+        "$ZIG" test src/tests.zig --test-runner "tests/${build}_runner.zig" $FW $MODE --test-no-exec -femit-bin="$OUT/tests-$build"
+        "$OUT/tests-$build" "$@" || failed="$failed $build"
+    done
+    if [ -n "$failed" ]; then
+        echo "test: FAILED in the build:$failed" >&2
+        exit 1
+    fi
     ;;
 kernels)
     # shellcheck disable=SC2086

@@ -2259,7 +2259,7 @@ test "a wide round is weighed by the copy's chance and the forwards' times" {
     try std.testing.expectApproxEqAbs(@as(f32, 40), sl.wideMs(60, 50), 1e-3);
 }
 
-/// A model with only what `Cache.forget` reaches: a Metal device and a tiny recurrent state (40 bytes of GDN state,
+/// A model with only what `Cache.forget` reaches: buffers and a tiny recurrent state (40 bytes of GDN state,
 /// 16 of n-gram window).
 fn forgetModel() !model.Model {
     var hp: model.Hparams = undefined;
