@@ -345,7 +345,7 @@ pub fn listen(port: u16) !c.fd_t {
     const one: c_int = 1;
     _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
     const addr = c.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7F000001) };
-    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.AddressInUse;
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return if (c.errno(-1) == .ACCES) error.PortNotAllowed else error.AddressInUse;
     if (c.listen(fd, 64) != 0) return error.ListenFailed;
     return fd;
 }

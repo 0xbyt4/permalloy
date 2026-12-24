@@ -690,7 +690,7 @@ pub const working_set_share = 0.8;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
 /// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
-const fit_chunk_rows = 1024;
+pub const fit_chunk_rows = 1024;
 const min_ctx = 4096;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
