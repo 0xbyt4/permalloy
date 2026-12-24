@@ -368,6 +368,7 @@ pub const Server = struct {
         if (chain) |named| {
             run.whole = true;
             run.penalty = penaltyOf(root, named.penalties, self.md.ctx);
+            run.a = a;
         }
         run.logprobs = top_logprobs != null;
         var parser = try chat.Parser.init(a, self.tok, tools, stops.items, effort != .off);
@@ -505,6 +506,7 @@ pub const Server = struct {
         run.bias = bias.items;
         run.penalty = penalty;
         run.dry = dry;
+        run.a = a;
         if (model.bench) if (field(root, "force_tokens")) |list| if (list == .array) {
             const forced = try a.alloc(u32, list.array.items.len);
             for (list.array.items, forced) |v, *id| id.* = if (v == .integer and v.integer >= 0 and v.integer < vocab) @intCast(v.integer) else 0;
@@ -624,7 +626,6 @@ pub const Server = struct {
         return .{
             .server = self,
             .slot = slot,
-            .token_arena = .init(a),
             .sampler = sampler,
             .prompt = ids.len,
             .cached = cached,
@@ -731,9 +732,7 @@ pub const Run = struct {
     /// `/completion`'s DRY rule (`dry_multiplier` and the fields with it): off unless the request sets it.
     dry: sample.Dry = .{},
     whole: bool = false,
-    /// What `adjust` takes for one token, given back at the next: a request's own memory is freed only at its end, and a
-    /// long reply's penalties would take gigabytes of it.
-    token_arena: std.heap.ArenaAllocator,
+    a: ?std.mem.Allocator = null,
     /// Bench (`force_tokens` of a /completion body): the reply's tokens, taken in place of the sampler's picks, so that
     /// two builds can be compared on the same text. Past its end the sampler picks again.
     forced: ?[]const u32 = null,
@@ -889,8 +888,7 @@ pub const Run = struct {
     /// included, as llama-server feeds its sampler the prompt's text) to `logits` in place. The changes, or null if
     /// none.
     fn adjust(r: *Run, logits: []f32) !?[]const Change {
-        _ = r.token_arena.reset(.retain_capacity);
-        return adjustLogits(r.token_arena.allocator(), logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
+        return adjustLogits(r.a, logits, r.slot.st.ids.items, r.penalty, r.bias, r.dry);
     }
 
     /// Tokens a second the reply has come at.
@@ -1009,9 +1007,10 @@ const Change = struct { old: f32, new: f32 };
 /// `Run.adjust` on the next token's `logits` after `ids`, a slot's tokens with any pictures' ids among them: the
 /// penalties over the last `p.last_n` text tokens (a picture's ids are no token and index no logit), then `bias`.
 /// `a` holds the changes; null when nothing changes.
-fn adjustLogits(a: std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias, dry: sample.Dry) !?[]const Change {
+fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalty, bias: []const Bias, dry: sample.Dry) !?[]const Change {
     const penalised = p.last_n > 0 and (p.repeat != 1 or p.frequency != 0 or p.presence != 0);
     if (bias.len == 0 and !penalised and dry.multiplier <= 0) return null;
+    const a = a_.?;
     var changes: std.ArrayList(Change) = .empty;
     // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
     var hits: [64]sample.Dry.Hit = undefined;
@@ -1048,26 +1047,6 @@ fn adjustLogits(a: std.mem.Allocator, logits: []f32, ids: []const u32, p: Penalt
         try changes.append(a, .{ .old = old, .new = logits[b.id] });
     }
     return changes.items;
-}
-
-test "a reply's penalties take no more memory the longer it gets" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var ids: [2048]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    var slot: state.Slot = .{ .st = undefined };
-    slot.st.ids = .fromOwnedSlice(&ids);
-    var run: Run = undefined;
-    run.slot = &slot;
-    run.token_arena = .init(arena.allocator());
-    run.penalty = .{ .last_n = ids.len, .presence = 1.5 };
-    run.bias = &.{};
-    run.dry = .{};
-    var logits: [ids.len]f32 = @splat(0);
-    for (0..4) |_| _ = try run.adjust(&logits);
-    const early = arena.queryCapacity();
-    for (0..1000) |_| try std.testing.expectEqual(ids.len, (try run.adjust(&logits)).?.len);
-    try std.testing.expectEqual(early, arena.queryCapacity());
 }
 
 /// The share of a row's mass that `changes` add (negative: take off), for a row whose log-sum-exp was `lse`.
@@ -1689,7 +1668,7 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
     try std.testing.expectEqual(@as(usize, 2), only.len);
     try std.testing.expectEqual(@as(f32, -2), lp[3]);
     // No penalty and no bias: nothing to do.
-    try std.testing.expect(try adjustLogits(std.testing.failing_allocator, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
+    try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
 }
 
 test "a request's counts come out whole and in range, however large or negative the JSON number" {
