@@ -293,7 +293,8 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
         if (size(file.part) != file.bytes) {
             const url = try std.fmt.allocPrintSentinel(gpa, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ src.repo, src.revision, file.name }, 0);
             // curl goes on where a part ends, and shows how far it is and how long it has to go.
-            const argv = [_:null]?[*:0]const u8{ "curl", "--fail", "--location", "--continue-at", "-", "--output", file.part, url };
+            // https alone, redirects too: curl follows one to http otherwise, and no sum of the file is checked.
+            const argv = [_:null]?[*:0]const u8{ "curl", "--proto", "=https", "--fail", "--location", "--continue-at", "-", "--output", file.part, url };
             const pid = c.fork();
             if (pid == 0) {
                 _ = c.execve("/usr/bin/curl", &argv, c.environ);
