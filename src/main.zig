@@ -23,39 +23,65 @@ const models = @import("models.zig");
 const out = os.out;
 
 const usage =
-    \\usage: openmx [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-warm] [--no-copy] [--draft-rows N] [--profile exact|fast] [--accept S] [--bend K] [--weights <file.owt>] [--port N] [--slots N]
-    \\         the OpenAI chat completions API on 127.0.0.1 (this Mac only), port 8080 unless --port says otherwise
-    \\         --slots: conversations the API keeps, each with the memory its length needs: 1 to 4, 4 unless given
-    \\         --no-warm: no sweep of the n-gram table into the file cache after the load, which a machine with room for it does (or OPENMX_NO_WARM set)
-    \\         --no-copy: no drafts copied from the text; with --no-mtp no drafting at all (or OPENMX_NO_COPY set)
-    \\         --draft-rows: the rows of a decode forward, its token and its drafts: 2 (one draft a step) unless given;
-    \\                       under exact, drafts copied from the text may fill up to 6 rows; 1: no drafting, as --no-mtp
-    \\                       --no-copy; the fast profile sets its own rows, so there only 1 has an effect
-    \\         --profile: fast unless given: the fastest settings measured; three of them change the output distribution
-    \\                    a little (the output head requantized to q4_1 at load, half activations on dense tiles on M5,
-    \\                    wide copy rounds); exact: none of the fast settings, the model's own distribution
-    \\         --accept: the share of the draft head's chance that a draft is held to, above 0 and at most 1: 1, the exact
-    \\                   rule, unless given; lower: more drafts stand, so replies are faster, and the output distribution
-    \\                   changes (not shown harmless); under --profile exact only 1
-    \\         --bend: where the model is unsure, move a token's chances towards the draft's, to at most K times and at least
-    \\                 1/K of the model's own: more drafts stand, and the output distribution changes (4 is measured);
-    \\                 not at all unless given, nor under --profile exact
-    \\         --weights: weights made for this model that replace its own (docs/DENSE_WEIGHTS.md): faster, and the output
-    \\                    changes; not under --profile exact
-    \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
-    \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
-    \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
-    \\         images need the model's vision tower: --mmproj, or an mmproj*.gguf beside the model or a directory up
-    \\         --ple: optional override for a separate n-gram table (auto-resolved from ngram/Qwen4-35B-A3B-ngram-*.gguf)
-    \\       openmx models                     the packs: which this Mac has, which it can hold; download one
-    \\       openmx dump <model.gguf>          list metadata and tensors
-    \\       openmx selftest <model.gguf> <oracle.json>   tokenizer and chat rendering against the reference ids
-    \\       openmx weights <model.gguf>       serve dequantized rows on stdin/stdout (tests/vision.py)
-    \\       openmx logits <model.gguf> <ids file> [rows]   top 5 log-probabilities after every token, `rows` a forward
-    \\       openmx drafts <model.gguf> <ids file> [rows]   the MTP head's top 5 for the token after the next, after every forward
-    \\       openmx tower <mmproj.gguf> <image> <out file> [width]   the vision tower's rows of an image: u32 grid height and width, then f32 rows
+    \\usage: openmx [model.gguf | pack] [options]
+    \\       serves the OpenAI chat completions API on 127.0.0.1 (this Mac only)
+    \\
+    \\The model: the .gguf file, the first one where there are several (-00001-of-0000N), or a pack by name (UD-IQ2_XXS,
+    \\GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded once you say yes. Without one: the best pack found on this Mac,
+    \\else a choice of packs to download.
+    \\
+    \\Options:
+    \\  --port N             the port, 8080 unless given
+    \\  --ctx N              the longest conversation in tokens; unless given as many as the memory holds, up to 131072
+    \\  --slots N            conversations kept in memory at once, 1 to 4; 4 unless given
+    \\  --mmproj FILE        the vision tower, which images need; unless given an mmproj*.gguf beside the model or a folder up
+    \\  --no-vision          no vision tower: text only
+    \\  --ple FILE           the n-gram table, where it is not beside the model or in an ngram folder there
+    \\  --no-warm            do not read the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
+    \\
+    \\Speed against exactness:
+    \\  --profile fast|exact fast unless given: the fastest settings measured, some of which change the output a little;
+    \\                       exact: none of them, the model's own output
+    \\  --accept S           above 0, at most 1: the share of the draft head's chance that a draft is held to. 1, the exact
+    \\                       rule, unless given; lower is faster, and the output changes (not shown harmless)
+    \\  --bend K             above 1: where the model is unsure, move a token's chances towards the draft's by at most K times.
+    \\                       Faster, and the output changes (4 is measured); not at all unless given
+    \\  --weights FILE       weights made for this model that replace its own (docs/DENSE_WEIGHTS.md). Faster, and the output
+    \\                       changes
+    \\                       (--accept below 1, --bend and --weights are not for --profile exact)
+    \\  --no-mtp             no drafts from the model's draft head
+    \\  --no-copy            no drafts copied from the text (or OPENMX_NO_COPY set)
+    \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact, where drafts copied
+    \\                       from the text may fill up to 6 rows (the fast profile sets its own rows)
+    \\
+    \\Other commands:
+    \\  openmx models                               the packs: which this Mac has, which it can hold; download one
+    \\  openmx dump MODEL.gguf                      list metadata and tensors
+    \\  openmx selftest MODEL.gguf ORACLE.json      tokenizer and chat rendering against the reference ids
+    \\  openmx weights MODEL.gguf                   serve dequantized rows on stdin and stdout (tests/vision.py)
+    \\  openmx logits MODEL.gguf IDS [ROWS]         top 5 log-probabilities after every token, ROWS a forward
+    \\  openmx drafts MODEL.gguf IDS [ROWS]         the draft head's top 5 for the token after the next, after every forward
+    \\  openmx tower MMPROJ.gguf IMAGE OUT [WIDTH]  the vision tower's rows of an image: u32 grid height and width, then f32
+    \\
+    \\Exit status: 1 when it cannot start (the last lines say why), 2 for a command line it does not take, 75 when the GPU
+    \\failed in 5 requests in a row.
     \\
 ;
+
+/// The commands beside the server: how many arguments each takes, at least and at most, and which.
+const commands = [_]struct { name: []const u8, least: usize, most: usize, takes: []const u8 }{
+    .{ .name = "help", .least = 0, .most = 0, .takes = "no arguments" },
+    .{ .name = "models", .least = 0, .most = 0, .takes = "no arguments" },
+    .{ .name = "dump", .least = 1, .most = 1, .takes = "MODEL.gguf" },
+    .{ .name = "selftest", .least = 2, .most = 2, .takes = "MODEL.gguf ORACLE.json" },
+    .{ .name = "weights", .least = 1, .most = 1, .takes = "MODEL.gguf" },
+    .{ .name = "logits", .least = 2, .most = 3, .takes = "MODEL.gguf IDS [ROWS]" },
+    .{ .name = "drafts", .least = 2, .most = 3, .takes = "MODEL.gguf IDS [ROWS]" },
+    .{ .name = "tower", .least = 3, .most = 4, .takes = "MMPROJ.gguf IMAGE OUT [WIDTH]" },
+};
+
+/// The longest `--ctx` taken: a bound on the arithmetic, far past what the model was made for.
+const most_ctx = 1 << 20;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator(); // everything lives as long as the process
@@ -67,18 +93,19 @@ pub fn main(init: std.process.Init) !void {
     const cmd = if (args.items.len > 0) args.items[0] else "";
     // The tools below read the model as it is: no lossy shortcut.
     model.profile = .exact;
-    if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) return out("{s}", .{usage});
-    if (std.mem.eql(u8, cmd, "models") and args.items.len == 1) return models.list(gpa);
-    if (std.mem.eql(u8, cmd, "dump") and args.items.len == 2) return dump(gpa, args.items[1]);
-    if (std.mem.eql(u8, cmd, "selftest") and args.items.len == 3) return selftest(gpa, args.items[1], args.items[2]);
-    if (std.mem.eql(u8, cmd, "weights") and args.items.len == 2) return weights(gpa, args.items[1]);
-    if (std.mem.eql(u8, cmd, "tower") and args.items.len >= 4) {
-        return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) std.fmt.parseInt(usize, args.items[4], 10) catch badUsage() else 2048);
-    }
+    for (args.items) |arg| if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return os.writeAll(1, usage);
+    const rest = args.items[@min(1, args.items.len)..];
+    for (commands) |known| if (std.mem.eql(u8, cmd, known.name) and (rest.len < known.least or rest.len > known.most)) {
+        badUsage("`openmx {s}` takes {s}", .{ cmd, known.takes });
+    };
+    if (std.mem.eql(u8, cmd, "help")) return os.writeAll(1, usage);
+    if (std.mem.eql(u8, cmd, "models")) return models.list(gpa);
+    if (std.mem.eql(u8, cmd, "dump")) return dump(gpa, rest[0]);
+    if (std.mem.eql(u8, cmd, "selftest")) return selftest(gpa, rest[0], rest[1]);
+    if (std.mem.eql(u8, cmd, "weights")) return weights(gpa, rest[0]);
+    if (std.mem.eql(u8, cmd, "tower")) return tower(gpa, rest[0], rest[1], rest[2], if (rest.len > 3) whole("WIDTH", rest[3], 1, 1 << 20) else 2048);
     const drafts = std.mem.eql(u8, cmd, "drafts");
-    if ((drafts or std.mem.eql(u8, cmd, "logits")) and args.items.len >= 3) {
-        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) std.fmt.parseInt(usize, args.items[3], 10) catch badUsage() else 1, drafts);
-    }
+    if (drafts or std.mem.eql(u8, cmd, "logits")) return logits(gpa, rest[0], rest[1], if (rest.len > 2) whole("ROWS", rest[2], 1, 1 << 20) else 1, drafts);
 
     var path: ?[]const u8 = null;
     var ctx: ?usize = null;
@@ -109,34 +136,42 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--no-copy")) {
             copy_drafts = false;
         } else {
+            for ([_][]const u8{ "--port", "--ctx", "--mmproj", "--ple", "--draft-rows", "--profile", "--accept", "--bend", "--weights", "--slots" }) |known| {
+                if (std.mem.eql(u8, arg, known)) break;
+            } else {
+                if (arg.len == 0 or arg[0] != '-') badUsage("one model at a time: `{s}` is given beside `{s}`", .{ arg, path.? });
+                badUsage("there is no option `{s}`{s}", .{ arg, if (std.mem.indexOfScalar(u8, arg, '=') != null) " (a value goes after a space, not after `=`)" else "" });
+            }
             i += 1;
-            if (i == args.items.len) badUsage();
+            if (i == args.items.len) badUsage("`{s}` needs a value", .{arg});
+            const value = args.items[i];
             if (std.mem.eql(u8, arg, "--port")) {
-                port = std.fmt.parseInt(u16, args.items[i], 10) catch badUsage();
+                port = whole(arg, value, 1, std.math.maxInt(u16));
             } else if (std.mem.eql(u8, arg, "--ctx")) {
-                ctx = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
+                ctx = whole(arg, value, 1, most_ctx);
             } else if (std.mem.eql(u8, arg, "--mmproj")) {
-                mmproj = args.items[i];
+                mmproj = value;
             } else if (std.mem.eql(u8, arg, "--ple")) {
-                ple = args.items[i];
+                ple = value;
             } else if (std.mem.eql(u8, arg, "--draft-rows")) {
-                draft_rows = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
-                if (draft_rows < 1 or draft_rows > 2) badUsage();
+                draft_rows = whole(arg, value, 1, 2);
             } else if (std.mem.eql(u8, arg, "--profile")) {
-                profile = model.Profile.parse(args.items[i]) orelse badUsage();
+                profile = model.Profile.parse(value) orelse badUsage("`--profile` is `fast` or `exact`, not `{s}`", .{value});
             } else if (std.mem.eql(u8, arg, "--accept")) {
-                accept = model.parseAccept(args.items[i]) orelse badUsage();
+                accept = model.parseAccept(value) orelse badUsage("`--accept` takes a number above 0 and at most 1, not `{s}`", .{value});
             } else if (std.mem.eql(u8, arg, "--bend")) {
-                bend = model.parseBend(args.items[i]) orelse badUsage();
+                bend = model.parseBend(value) orelse badUsage("`--bend` takes a number above 1, not `{s}`", .{value});
             } else if (std.mem.eql(u8, arg, "--weights")) {
-                weights_file = args.items[i];
-            } else if (std.mem.eql(u8, arg, "--slots")) {
-                slots = std.fmt.parseInt(usize, args.items[i], 10) catch badUsage();
-                if (slots < 1 or slots > state.max_slots) badUsage();
-            } else badUsage();
+                weights_file = value;
+            } else {
+                slots = whole(arg, value, 1, state.max_slots);
+            }
         }
     }
-    if (profile == .exact and (accept != 1 or bend != 0 or weights_file != null)) badUsage();
+    if (profile == .exact) {
+        const lossy: ?[]const u8 = if (accept != 1) "--accept below 1" else if (bend != 0) "--bend" else if (weights_file != null) "--weights" else null;
+        if (lossy) |option| badUsage("{s} changes the model's output, so it needs `--profile fast`", .{option});
+    }
     model.profile = profile;
     model.accept = accept;
     model.bend_by = bend;
@@ -149,34 +184,91 @@ pub fn main(init: std.process.Init) !void {
     return serve(gpa, path, port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
 }
 
-/// A command line that cannot be read: the usage on stderr, and exit status 2, so a script sees the mistake.
-fn badUsage() noreturn {
-    std.debug.print("{s}", .{usage});
+/// A command line that cannot be read: what is wrong with it on stderr, and exit status 2, so a script sees the mistake.
+fn badUsage(comptime what: []const u8, args: anytype) noreturn {
+    std.debug.print("openmx: " ++ what ++ "\n`openmx --help` lists the options.\n", args);
     std.process.exit(2);
+}
+
+/// The whole number `text` that `option` was given, from `least` to `most`.
+fn whole(option: []const u8, text: []const u8, least: usize, comptime most: usize) std.math.IntFittingRange(0, most) {
+    const n = std.fmt.parseInt(usize, text, 10) catch most + 1;
+    if (n < least or n > most) badUsage("`{s}` takes a whole number from {d} to {d}, not `{s}`", .{ option, least, most, text });
+    return @intCast(n);
+}
+
+/// A file that an option names must be there before the load, which takes seconds, not after it.
+fn mustOpen(option: []const u8, path: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
+    if (os.statSize(z) != null) return;
+    std.debug.print("{s}: cannot open {s}\n", .{ option, path });
+    return error.FileNotFound;
+}
+
+/// Why `named` is no model to load, where its form alone tells; null: a .gguf file, or a pack's name to look for.
+fn notModel(named: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, named, ".gguf")) {
+        return if (std.mem.indexOfScalar(u8, named, '/') != null) "is a path, but not of a .gguf file: give the model's first .gguf file" else null;
+    }
+    const at = std.mem.lastIndexOf(u8, named, "-of-") orelse return null;
+    const part = named[0..at];
+    if (part.len < 6 or part[part.len - 6] != '-') return null;
+    const n = std.fmt.parseInt(u32, part[part.len - 5 ..], 10) catch return null;
+    return if (n == 1) null else "is not the first file of its model: give the one with -00001-of-, and the others are found beside it";
+}
+
+/// The product build reads few settings of the environment: one it passes over would leave its user measuring nothing.
+fn warnOfSettings() void {
+    if (model.bench) return;
+    var at: usize = 0;
+    while (std.c.environ[at]) |entry| : (at += 1) {
+        const name = std.mem.sliceTo(std.mem.span(entry), '=');
+        if (!std.mem.startsWith(u8, name, "OPENMX_")) continue;
+        for ([_][]const u8{ "OPENMX_NO_WARM", "OPENMX_NO_COPY", "OPENMX_TIMING", "OPENMX_PROFILE" }) |read| {
+            if (std.mem.eql(u8, name, read)) break;
+        } else std.debug.print("{s} is set, but only the bench build reads it (docs/TUNING.md): no effect\n", .{name});
+    }
 }
 
 /// The model at `named`, or the one models.zig picks, behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
 /// `ctx` null: as long a context as the memory holds.
 fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, opts: Opts) !void {
+    if (named) |name| if (notModel(name)) |why| badUsage("{s} {s}", .{ name, why });
+    warnOfSettings();
+    if (vision_on) if (mmproj) |file| try mustOpen("--mmproj", file);
+    if (model.weights_file) |file| try mustOpen("--weights", file);
     // A name that is not a .gguf file names a pack.
     const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
     var pack = std.fs.path.stem(path);
     if (std.mem.indexOf(u8, pack, "-00001-of-")) |at| pack = pack[0..at];
-    // The weights, the kernels and the first forward take seconds and print nothing else.
+    // Before the wait: the weights, the kernels and the first forward take seconds.
+    const listener = http.listen(port) catch |e| {
+        switch (e) {
+            error.AddressInUse => std.debug.print("port {d} is taken by another program (or another openmx): name a free one with --port\n", .{port}),
+            error.PortNotAllowed => std.debug.print("port {d} is not allowed to this user: name one from 1024 up with --port\n", .{port}),
+            else => {},
+        }
+        return e;
+    };
     out("loading {s}\n", .{pack});
     const t0 = os.nowNs();
     // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
     var gate: Gate = .{};
-    const acceptor = try std.Thread.spawn(.{}, http.accept, .{ try http.listen(port), &gate, Gate.handle });
+    const acceptor = try std.Thread.spawn(.{}, http.accept, .{ listener, &gate, Gate.handle });
     // The tower and the conversations kept (one a slot) take memory the context and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
-    const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
+    const md = model.Model.load(gpa, path, ctx, mtp, ple, .{
         .conversations = opts.slots,
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
         .warm_table = opts.warm_table,
-    });
+    }) catch |e| {
+        if (e == error.OutOfMemory) std.debug.print("not enough memory for this model with these options: a smaller --ctx, fewer --slots, --no-vision or a smaller pack (`openmx models`) takes less\n", .{});
+        return e;
+    };
+    if (md.chunk_rows < model.fit_chunk_rows) std.debug.print("little memory is left beside the model and its conversations, so a prompt is read only {d} tokens at a time: a smaller --ctx or fewer --slots leave more\n", .{md.chunk_rows});
     md.copy_drafts = opts.copy_drafts;
     md.draft_rows = opts.draft_rows;
     var phase = os.nowNs();
@@ -206,10 +298,13 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
             md.image_pad = try tok.special("<|image_pad|>");
         } else |e| {
             // One that only lay near the model may be another model's.
-            if (mmproj != null) return e;
+            if (mmproj != null) {
+                std.debug.print("--mmproj: {s} does not load as this model's vision tower (--no-vision runs without one)\n", .{file});
+                return e;
+            }
             std.debug.print("{s}: not this model's vision tower ({s})\n", .{ file, @errorName(e) });
         }
-    }
+    } else if (vision_on) std.debug.print("no images: there is no mmproj*.gguf beside the model or a folder up (--mmproj names one)\n", .{});
     model.Model.loadPhase("vision tower", &phase);
     // The rule in force: OPENMX_LENIENT (bench) wins over --accept.
     const held = sample.share(0);

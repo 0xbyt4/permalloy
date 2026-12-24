@@ -59,6 +59,11 @@ It is skipped unless `OPENMX_TEST_GGUF` names the first file of a model:
 OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
 ```
 
+### `tests/test_start.py`
+
+What the product build (`out/openmx`) says and how it exits on a wrong command line, a missing file or a port in use. No
+model and no GPU. Build first: `./build.sh && python3 -I -B tests/test_start.py`.
+
 ### Settings that change the unit tests
 
 The test binaries read the `OPENMX_*` environment variables, as the bench build does.

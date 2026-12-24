@@ -140,7 +140,7 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 | `--bend K` | where the best token has a chance under 0.7, move the chances towards the draft's, to at most K times and at least 1/K of the model's own (4 is measured). More drafts stand; lossy, so off unless given. Not under `--profile exact` |
 | `--weights FILE` | weights made for this model that replace its own ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)): faster and lossy. None unless given. Not under `--profile exact` |
 | `--port N` | the API port; 8080 unless given |
-| `--ctx N` | the context in tokens; unless given, as many as the memory holds, 131072 at most |
+| `--ctx N` | the context in tokens, 1048576 at most; unless given, as many as the memory holds, up to 131072 |
 | `--mmproj <file>` | the vision tower, when it is not beside the weights or one folder up |
 | `--ple <file>` | the n-gram table, when the engine does not find it on its own |
 | `--no-vision` | do not load the vision tower: text only |
