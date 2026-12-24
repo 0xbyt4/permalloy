@@ -2,6 +2,7 @@
 //! test runner (`./build.sh test`).
 test {
     _ = @import("api.zig");
+    _ = @import("copy.zig");
     _ = @import("state.zig");
     _ = @import("sample.zig");
     _ = @import("model.zig");
