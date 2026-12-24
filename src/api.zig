@@ -32,7 +32,7 @@ const no_room = "not enough memory for this conversation's length; the server ke
 /// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
 fn refusal(e: anyerror) ?[]const u8 {
     return switch (e) {
-        error.OutOfMemory, error.GpuCommandFailed => null,
+        error.OutOfMemory, error.GpuCommandFailed, error.GpuTimeout => null,
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
         error.UnsupportedImageFormat => bad_format,
@@ -1472,6 +1472,7 @@ test "a picture refused for its size, or as unreadable, is a 400; the server's o
     try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
     try std.testing.expect(refusal(error.OutOfMemory) == null);
     try std.testing.expect(refusal(error.GpuCommandFailed) == null);
+    try std.testing.expect(refusal(error.GpuTimeout) == null);
 }
 
 test "/completion takes at most images_kept pictures, and refuses a prompt the smallest pictures could not fit" {
