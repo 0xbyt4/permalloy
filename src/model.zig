@@ -3728,7 +3728,7 @@ pub const Model = struct {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 const whole = b.tile;
                 defer b.tile = whole;
-                if (b.small and b.byRuns(gate) and gate.ty == up.ty and b.byRuns(down)) b.tile = kernels.MOE_BANK_TILE_ROWS;
+                if (b.small and b.byRuns(gate) and gate.ty == up.ty and b.byRuns(down)) b.tile = bankTile();
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
                 b.last().rows.?.mul = hp.picks;
@@ -3759,6 +3759,14 @@ pub const Model = struct {
         fn byRuns(b: *const Builder, wt: Weight) bool {
             const v = if (knob("OPENMX_BANK_RUNS")) |v| v[0] else '1';
             return wt.banked and v != '0' and (b.small or v == '2');
+        }
+
+        /// The rows of an expert that a `byRuns` tile takes. OPENMX_BANK_TILE (bench): 32 or 64, which decode an expert
+        /// of many rows once for more of them.
+        fn bankTile() usize {
+            const v = knob("OPENMX_BANK_TILE") orelse return kernels.MOE_BANK_TILE_ROWS;
+            const tile = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return kernels.MOE_BANK_TILE_ROWS;
+            return if (tile == 32 or tile == 64) tile else kernels.MOE_BANK_TILE_ROWS;
         }
 
         /// An MoE bank over a chunk's sorted pairs (kernels/moe_gather.metal): `.swiglu` leaves the hidden rows as
