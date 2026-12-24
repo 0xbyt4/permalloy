@@ -18,7 +18,7 @@ The total download is about 57.4 GB.
 ### The n-gram table: BF16 or Q8_0
 
 The weights file says it is part 1 of 2. Part 2 is the n-gram table. The engine cannot load the model without
-it: the load stops with `FileNotFound`.
+it: the load stops with `FileNotFound` and names the part it could not open.
 
 The engine accepts two versions of the table:
 
@@ -74,8 +74,15 @@ Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO pack
 
 ## Where to get the files
 
-The built-in downloader (`src/models.zig`) fetches the GSQ-RCO files from the Hugging Face repository
-`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `38e9fe264223145a2c0b52e77d569da0a1161e9f`.
+The built-in downloader (`src/models.zig`) offers packs from two Hugging Face repositories:
+
+- `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `38e9fe264223145a2c0b52e77d569da0a1161e9f`: four GSQ-RCO
+  packs. They share one n-gram table under `ngram/`.
+- `unsloth/Qwen4-35B-A3B-GGUF` at revision `85a51187d937d87d799be9a10fa30732ee31432c`: 23 packs from UD-IQ1_S to
+  BF16. In these packs the n-gram table is the last part of the pack. No unsloth pack was measured with this
+  engine.
+
+The rest of this section is about the GSQ-RCO repository.
 
 - Revision: at this revision the weights file is the measured file (same SHA-256). An earlier revision,
   `97be0ad8caca2bdc547333da095d8551bc8019c2`, holds a different weights file of the same size. The vision tower
@@ -148,8 +155,41 @@ The engine does not search `~/models` on its own, so always give the path of par
 | `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` |
 | `mmproj-Qwen4-35B-A3B-BF16.gguf` | `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` |
 
-At load the engine also checks the file itself. It refuses a file whose architecture is not `qwen4exp` or that
-holds a tensor type its kernels cannot decode.
+At load the engine also checks the file itself, as [Which files the engine runs](#which-files-the-engine-runs)
+describes.
+
+## Which files the engine runs
+
+The engine runs one model: Qwen4-35B-A3B. It checks the file before it does any GPU work (`check` in
+`src/model.zig`). A file passes when all of these hold:
+
+1. The architecture (`general.architecture`) is `qwen4exp`.
+2. Every tensor has one of these types: f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_K, q3_K, q4_K, q5_K,
+   q6_K, iq1_s, iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs. Other types, for example MXFP4 or
+   the ternary types, are refused.
+3. The `qwen4exp.*` metadata the engine reads is present: the layer, attention, state, expert and n-gram sizes.
+4. These sizes are in the range the kernels run. Qwen4-35B-A3B's own values pass. Among the limits: at most 8
+   query heads a key head, a head dim that is a multiple of 128, one compress ratio for all attention layers, and
+   a state size that is a power of two from 32 to 512.
+5. The tokenizer is `gpt2` with pre-tokenizer `qwen4`.
+6. The file set holds `token_embd.weight` and the n-gram table `per_layer_token_embd.weight`, and the table's rows
+   are as wide as the metadata says.
+
+A refused file stops the load with one line that says why, then the error name. Examples:
+
+```
+unsupported model: architecture 'qwen3moe'; this engine runs Qwen4-35B-A3B ('qwen4exp')
+unsupported tensor type 39 in blk.0.ffn_down_exps.weight
+missing model metadata: qwen4exp.expert_count
+unsupported tokenizer 'llama' (pre 'default'); this engine reads 'gpt2' with pre 'qwen4'
+cannot open <model dir>/<name>-00002-of-00002.gguf (FileNotFound), and no n-gram table (ngram/*.gguf) beside it or one directory up; name the table with --ple
+```
+
+The tensor type is the GGUF type number. 39 is MXFP4 in ggml's numbering.
+
+Only one file set was measured with this engine: the GSQ-RCO IQ3_XXS pack in the table above. Other packs that
+pass the check should load, but none was run with this engine: whether they run, how fast, and with what output
+quality is not known.
 
 ## Memory
 

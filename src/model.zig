@@ -982,6 +982,49 @@ pub const Ctl = extern struct {
     block_sin: [max_chunk_rows][rope_pairs]f32,
 };
 
+/// Refuses, before any GPU work and with a line that says why, a file this engine cannot run: another architecture,
+/// a tensor type the kernels do not decode, metadata missing or out of the kernels' range, another tokenizer, or
+/// no n-gram table. Gives the model's shape.
+pub fn check(file: *const gguf.File) !Hparams {
+    const arch = file.getString("general.architecture") orelse "";
+    if (!std.mem.eql(u8, arch, "qwen4exp")) {
+        std.debug.print("unsupported model: architecture '{s}'; this engine runs Qwen4-35B-A3B ('qwen4exp')\n", .{arch});
+        return error.UnsupportedModel;
+    }
+    if (file.firstUnsupportedTensor()) |name| {
+        std.debug.print("unsupported tensor type {d} in {s}\n", .{ @backingInt(file.tensors.get(name).?.ty), name });
+        return error.UnsupportedModel;
+    }
+    const hp = try Hparams.read(file);
+    const tok = file.getString("tokenizer.ggml.model") orelse "";
+    const pre = file.getString("tokenizer.ggml.pre") orelse "";
+    if (!std.mem.eql(u8, tok, "gpt2") or !std.mem.eql(u8, pre, "qwen4")) {
+        std.debug.print("unsupported tokenizer '{s}' (pre '{s}'); this engine reads 'gpt2' with pre 'qwen4'\n", .{ tok, pre });
+        return error.UnsupportedTokenizer;
+    }
+    for ([_][]const u8{ "token_embd.weight", "per_layer_token_embd.weight" }) |name| {
+        if (file.tensors.get(name) == null) {
+            std.debug.print("missing tensor {s}{s}\n", .{ name, if (std.mem.startsWith(u8, name, "per_layer")) ": the n-gram table; name it with --ple" else "" });
+            return error.MissingTensor;
+        }
+    }
+    const table = file.tensors.get("per_layer_token_embd.weight").?;
+    if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) {
+        std.debug.print("unsupported model: the n-gram table's rows are {d} wide, the model reads {d}\n", .{ table.dims[0], hp.ple_row });
+        return error.UnsupportedModel;
+    }
+    // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
+    const rows = table.elems() / table.dims[0];
+    for (0..hp.ple_heads) |h| {
+        const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch std.math.maxInt(i64);
+        if (@as(u64, @intCast(end)) > rows) {
+            std.debug.print("unsupported model: the n-gram table has {d} rows, the model reads up to {d}: it is another model's\n", .{ rows, end });
+            return error.UnsupportedModel;
+        }
+    }
+    return hp;
+}
+
 pub const Hparams = struct {
     layers: usize,
     dim: usize,
@@ -1026,10 +1069,12 @@ pub const Hparams = struct {
 
     fn read(f: *const gguf.File) !Hparams {
         const p = "qwen4exp.";
+        // A pack without an MTP head does not name it.
+        const heads = std.math.cast(usize, f.getInt(p ++ "nextn_predict_layers") orelse 0) orelse 0;
         const hp = Hparams{
-            .layers = try int(f, p ++ "block_count") - (int(f, p ++ "nextn_predict_layers") catch 0),
+            .layers = try int(f, p ++ "block_count") - heads,
             .dim = try int(f, p ++ "embedding_length"),
-            .vocab = (f.getArray("tokenizer.ggml.tokens") orelse return error.MissingMetadata).len,
+            .vocab = (f.getArray("tokenizer.ggml.tokens") orelse return missing("tokenizer.ggml.tokens")).len,
             .hc = try int(f, p ++ "hyper_connection.count"),
             .low = try int(f, p ++ "hyper_connection.low_rank"),
             .nk = try int(f, p ++ "ssm.group_count"),
@@ -1041,33 +1086,38 @@ pub const Hparams = struct {
             .kv = try int(f, p ++ "attention.head_count_kv"),
             .hd = try int(f, p ++ "attention.key_length"),
             .rope = try int(f, p ++ "rope.dimension_count"),
-            .theta = f.getFloat(p ++ "rope.freq_base") orelse return error.MissingMetadata,
+            .theta = f.getFloat(p ++ "rope.freq_base") orelse return missing(p ++ "rope.freq_base"),
             .idx_heads = try int(f, p ++ "attention.indexer.head_count"),
             .idx_dim = try int(f, p ++ "attention.indexer.key_length"),
             .budget = try int(f, p ++ "attention.indexer.top_k"),
-            .compress = try compressRatio(f.getArray(p ++ "attention.compress_ratios") orelse return error.MissingMetadata),
+            .compress = try compressRatio(f.getArray(p ++ "attention.compress_ratios") orelse return missing(p ++ "attention.compress_ratios")),
             .experts = try int(f, p ++ "expert_count"),
             .picks = try int(f, p ++ "expert_used_count"),
             .ffn = try int(f, p ++ "expert_feed_forward_length"),
             .shared_ffn = try int(f, p ++ "expert_shared_feed_forward_length"),
-            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return error.MissingMetadata).int(0) orelse return error.BadMetadata) orelse return error.BadMetadata,
+            .ple_layer = std.math.cast(usize, (f.getArray(p ++ "ple.layers") orelse return missing(p ++ "ple.layers")).int(0) orelse return bad(p ++ "ple.layers")) orelse return bad(p ++ "ple.layers"),
             .ngram = try int(f, p ++ "ple.ngram_size"),
             .ple_heads = (try int(f, p ++ "ple.ngram_size") - 1) * try int(f, p ++ "ple.heads_per_ngram"),
             .ple_row = try int(f, p ++ "embedding_length_per_layer_input"),
             .ple_taps = try int(f, p ++ "ple.conv_kernel"),
             .eos = @intCast(try int(f, p ++ "ple.eos_token_id")),
-            .mtp = (int(f, p ++ "nextn_predict_layers") catch 0) == 1,
-            .sizes = f.getArray(p ++ "ple.head_vocab_sizes") orelse return error.MissingMetadata,
-            .offsets = f.getArray(p ++ "ple.head_offsets") orelse return error.MissingMetadata,
-            .mults = f.getArray(p ++ "ple.layer_multipliers") orelse return error.MissingMetadata,
+            .mtp = heads == 1,
+            .sizes = f.getArray(p ++ "ple.head_vocab_sizes") orelse return missing(p ++ "ple.head_vocab_sizes"),
+            .offsets = f.getArray(p ++ "ple.head_offsets") orelse return missing(p ++ "ple.head_offsets"),
+            .mults = f.getArray(p ++ "ple.layer_multipliers") orelse return missing(p ++ "ple.layer_multipliers"),
         };
         // What the kernels assume beyond their macros.
         if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 8 or hp.hd % 128 != 0 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
-            hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram) return error.UnsupportedModel;
-        // `stageNgrams` reads these as unsigned, divides by the sizes, and `loadParams` checks the rows they reach.
-        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return error.BadMetadata;
+            hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram)
+        {
+            std.debug.print("unsupported model: its attention, state or n-gram sizes are outside what the kernels run\n", .{});
+            return error.UnsupportedModel;
+        }
+        // `stageNgrams` reads these as unsigned, divides by the sizes, and `check` compares the rows they reach.
+        for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return bad(p ++ "ple.layer_multipliers");
         for (0..hp.ple_heads) |h| {
-            if ((hp.sizes.int(h) orelse 0) <= 0 or (hp.offsets.int(h) orelse -1) < 0) return error.BadMetadata;
+            if ((hp.sizes.int(h) orelse 0) <= 0) return bad(p ++ "ple.head_vocab_sizes");
+            if ((hp.offsets.int(h) orelse -1) < 0) return bad(p ++ "ple.head_offsets");
         }
         return hp;
     }
@@ -1076,15 +1126,26 @@ pub const Hparams = struct {
     fn compressRatio(ratios: gguf.Array) !usize {
         var ratio: i64 = 0;
         for (0..ratios.len) |i| {
-            const r = ratios.int(i) orelse return error.UnsupportedModel;
-            if (r != 0 and ratio != 0 and r != ratio) return error.UnsupportedModel;
+            const r = ratios.int(i) orelse break;
+            if (r != 0 and ratio != 0 and r != ratio) break;
             if (r != 0) ratio = r;
-        }
-        return if (ratio > 0) @intCast(ratio) else error.UnsupportedModel;
+        } else if (ratio > 0) return @intCast(ratio);
+        std.debug.print("unsupported model: the attention layers need one compress ratio above 0\n", .{});
+        return error.UnsupportedModel;
     }
 
     fn int(f: *const gguf.File, key: []const u8) !usize {
-        return std.math.cast(usize, f.getInt(key) orelse return error.MissingMetadata) orelse error.BadMetadata;
+        return std.math.cast(usize, f.getInt(key) orelse return missing(key)) orelse bad(key);
+    }
+
+    fn bad(key: []const u8) error{BadMetadata} {
+        std.debug.print("bad model metadata: {s} has a value this engine cannot use\n", .{key});
+        return error.BadMetadata;
+    }
+
+    fn missing(key: []const u8) error{MissingMetadata} {
+        std.debug.print("missing model metadata: {s}\n", .{key});
+        return error.MissingMetadata;
     }
 
     fn isAttention(self: Hparams, layer: usize) bool {
@@ -2263,33 +2324,21 @@ pub const Model = struct {
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
     /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
     pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
-        const md = try gpa.create(Model);
         var phase = os.nowNs();
         var file = try gguf.File.openWithPle(gpa, path, ple);
-        const arch = file.getString("general.architecture") orelse "";
-        if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
-        if (file.firstUnsupportedTensor()) |name| {
-            std.debug.print("unsupported tensor type: {s}\n", .{name});
-            return error.UnsupportedModel;
-        }
-        var hp = try Hparams.read(&file);
+        errdefer file.deinit();
+        var hp = try check(&file);
         // OPENMX_STREAMDUMP: the head's block would write over the streams it dumps (`Builder.head`).
         hp.mtp = hp.mtp and mtp and knob("OPENMX_STREAMDUMP") == null;
         // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
         if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         const dev = try metal.Device.init();
-        const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
-        if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
-        // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
-        if (!table.ty.supported()) return error.UnsupportedModel;
-        for (0..hp.ple_heads) |h| {
-            const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch return error.UnsupportedModel;
-            if (@as(u64, @intCast(end)) > table.elems() / table.dims[0]) return error.UnsupportedModel;
-        }
-        const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
+        const table = file.tensors.get("per_layer_token_embd.weight").?;
+        const embd = file.tensors.get("token_embd.weight").?;
         const tuning = Tuning.resolve();
         loadPhase("open the file and the GPU", &phase);
 
+        const md = try gpa.create(Model);
         md.* = .{
             .gpa = gpa,
             .file = file,
@@ -3904,7 +3953,7 @@ pub const Model = struct {
             }
             const binds = [_]Bind{ fx(0, hs.scores), sl(1, .far, 0), fx(2, hs.kept), fx(3, hs.most), if (hs.list) |l| fx(4, l.ids) else undefined };
             try b.kernel("draft_screen", &.{
-                mac("BELOW", b.short),       mac("START", special_group), mac("SPECIAL", special_from),            mac("GROUP", tail),
+                mac("BELOW", b.short),      mac("START", special_group), mac("SPECIAL", special_from),                 mac("GROUP", tail),
                 mac("SEEN", md.draft_seen), mac("KEEP", md.head_keep),   mac("LISTED", @intFromBool(hs.list != null)),
             }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, binds[0..if (hs.list != null) 5 else 4]);
             const own = try md.fileWeight("output.weight");
@@ -6221,4 +6270,161 @@ test "steps are timed under the settings their block began with, and a block's f
     }
     try std.testing.expect(t.samples.items.len > 330);
     for (t.samples.items) |s| try std.testing.expectEqual(@as(f64, if (s.variant == 0) 12 else 10), s.ms);
+}
+
+/// A GGUF made in memory for `check`'s tests: Qwen4-35B-A3B's metadata with `change` applied (a key's value
+/// replaced, or the key left out when the value is null), the two embedding tables in f32, and `extra` tensors.
+const TestValue = union(enum) { int: u32, float: f32, string: []const u8, ints: []const u64 };
+const TestTensor = struct { name: []const u8, dims: []const u64, ty: quants.GgmlType = .f32 };
+
+fn testModelFile(change: []const struct { []const u8, ?TestValue }, extra: []const TestTensor) !gguf.File {
+    const gpa = std.testing.allocator;
+    const p = "qwen4exp.";
+    var ratios: [41]u64 = @splat(0);
+    for (0..10) |i| ratios[4 * i + 3] = 4;
+    ratios[40] = 4;
+    const offsets: [16]u64 = @splat(0);
+    const sizes: [16]u64 = @splat(1);
+    const base = [_]struct { []const u8, TestValue }{
+        .{ "general.architecture", .{ .string = "qwen4exp" } },
+        .{ "tokenizer.ggml.model", .{ .string = "gpt2" } },
+        .{ "tokenizer.ggml.pre", .{ .string = "qwen4" } },
+        .{ "tokenizer.ggml.tokens", .{ .ints = &.{ 1, 2, 3 } } },
+        .{ p ++ "block_count", .{ .int = 41 } },
+        .{ p ++ "nextn_predict_layers", .{ .int = 1 } },
+        .{ p ++ "embedding_length", .{ .int = 2048 } },
+        .{ p ++ "hyper_connection.count", .{ .int = 4 } },
+        .{ p ++ "hyper_connection.low_rank", .{ .int = 256 } },
+        .{ p ++ "ssm.group_count", .{ .int = 16 } },
+        .{ p ++ "ssm.time_step_rank", .{ .int = 32 } },
+        .{ p ++ "ssm.state_size", .{ .int = 128 } },
+        .{ p ++ "ssm.conv_kernel", .{ .int = 4 } },
+        .{ p ++ "full_attention_interval", .{ .int = 4 } },
+        .{ p ++ "attention.head_count", .{ .int = 16 } },
+        .{ p ++ "attention.head_count_kv", .{ .int = 2 } },
+        .{ p ++ "attention.key_length", .{ .int = 256 } },
+        .{ p ++ "rope.dimension_count", .{ .int = 64 } },
+        .{ p ++ "rope.freq_base", .{ .float = 1e7 } },
+        .{ p ++ "attention.indexer.head_count", .{ .int = 4 } },
+        .{ p ++ "attention.indexer.key_length", .{ .int = 128 } },
+        .{ p ++ "attention.indexer.top_k", .{ .int = 2048 } },
+        .{ p ++ "attention.compress_ratios", .{ .ints = &ratios } },
+        .{ p ++ "expert_count", .{ .int = 256 } },
+        .{ p ++ "expert_used_count", .{ .int = 8 } },
+        .{ p ++ "expert_feed_forward_length", .{ .int = 512 } },
+        .{ p ++ "expert_shared_feed_forward_length", .{ .int = 512 } },
+        .{ p ++ "ple.layers", .{ .ints = &.{1} } },
+        .{ p ++ "ple.ngram_size", .{ .int = 3 } },
+        .{ p ++ "ple.heads_per_ngram", .{ .int = 8 } },
+        .{ p ++ "embedding_length_per_layer_input", .{ .int = 128 } },
+        .{ p ++ "ple.conv_kernel", .{ .int = 4 } },
+        .{ p ++ "ple.eos_token_id", .{ .int = 248044 } },
+        .{ p ++ "ple.head_vocab_sizes", .{ .ints = &sizes } },
+        .{ p ++ "ple.head_offsets", .{ .ints = &offsets } },
+        .{ p ++ "ple.layer_multipliers", .{ .ints = &.{ 23703573157769, 20109073645365, 8052911324071 } } },
+    };
+    var kv: std.ArrayList(struct { []const u8, TestValue }) = .empty;
+    defer kv.deinit(gpa);
+    for (base) |e| {
+        const v = for (change) |c| {
+            if (std.mem.eql(u8, c[0], e[0])) break c[1];
+        } else e[1];
+        if (v) |x| try kv.append(gpa, .{ e[0], x });
+    }
+    const tables = [_]TestTensor{ .{ .name = "token_embd.weight", .dims = &.{32} }, .{ .name = "per_layer_token_embd.weight", .dims = &.{128} } };
+    var tensors: std.ArrayList(TestTensor) = .empty;
+    defer tensors.deinit(gpa);
+    for (tables) |t| if (for (change) |c| {
+        if (std.mem.eql(u8, c[0], t.name)) break false;
+    } else true) try tensors.append(gpa, t);
+    try tensors.appendSlice(gpa, extra);
+
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    const W = struct {
+        fn int(list: *std.ArrayList(u8), comptime T: type, v: T) !void {
+            var x: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &x, v, .little);
+            try list.appendSlice(std.testing.allocator, &x);
+        }
+        fn str(list: *std.ArrayList(u8), s: []const u8) !void {
+            try int(list, u64, s.len);
+            try list.appendSlice(std.testing.allocator, s);
+        }
+    };
+    try b.appendSlice(gpa, "GGUF");
+    try W.int(&b, u32, 3);
+    try W.int(&b, u64, tensors.items.len);
+    try W.int(&b, u64, kv.items.len);
+    // GGUF value types: 4 u32, 6 f32, 8 string, 9 array, 10 u64.
+    for (kv.items) |e| {
+        try W.str(&b, e[0]);
+        switch (e[1]) {
+            .int => |v| {
+                try W.int(&b, u32, 4);
+                try W.int(&b, u32, v);
+            },
+            .float => |v| {
+                try W.int(&b, u32, 6);
+                try W.int(&b, u32, @bitCast(v));
+            },
+            .string => |v| {
+                try W.int(&b, u32, 8);
+                try W.str(&b, v);
+            },
+            .ints => |v| {
+                try W.int(&b, u32, 9);
+                try W.int(&b, u32, 10);
+                try W.int(&b, u64, v.len);
+                for (v) |x| try W.int(&b, u64, x);
+            },
+        }
+    }
+    var at: u64 = 0;
+    for (tensors.items) |t| {
+        try W.str(&b, t.name);
+        try W.int(&b, u32, @intCast(t.dims.len));
+        for (t.dims) |d| try W.int(&b, u64, d);
+        try W.int(&b, u32, @backingInt(t.ty));
+        try W.int(&b, u64, at);
+        if (t.ty == .f32) at += 4 * t.dims[0];
+    }
+    while (b.items.len % 32 != 0) try b.append(gpa, 0);
+    try b.appendNTimes(gpa, 0, @intCast(at));
+
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer f.deinit();
+    // The file reads its bytes in place: keep them in its arena.
+    try f.parse(try f.arena.allocator().dupe(u8, b.items), 0);
+    return f;
+}
+
+fn expectCheck(want: anyerror!void, change: []const struct { []const u8, ?TestValue }, extra: []const TestTensor) !void {
+    var f = try testModelFile(change, extra);
+    defer f.deinit();
+    if (want) |_| {
+        _ = try check(&f);
+    } else |e| try std.testing.expectError(e, check(&f));
+}
+
+test "a file this engine cannot run is refused before any GPU work, and one it can run passes" {
+    try expectCheck({}, &.{}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "general.architecture", .{ .string = "qwen3moe" } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "general.architecture", null }}, &.{});
+    // A type the kernels do not decode (39: MXFP4 in ggml).
+    try expectCheck(error.UnsupportedModel, &.{}, &.{.{ .name = "blk.0.ffn_down_exps.weight", .dims = &.{ 512, 2048 }, .ty = @fromBackingInt(@intCast(39)) }});
+    try expectCheck(error.MissingMetadata, &.{.{ "qwen4exp.expert_count", null }}, &.{});
+    try expectCheck(error.MissingMetadata, &.{.{ "qwen4exp.ple.head_offsets", null }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.attention.key_length", .{ .int = 200 } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.attention.compress_ratios", .{ .ints = &.{ 0, 4, 8 } } }}, &.{});
+    try expectCheck(error.UnsupportedTokenizer, &.{.{ "tokenizer.ggml.model", .{ .string = "llama" } }}, &.{});
+    try expectCheck(error.UnsupportedTokenizer, &.{.{ "tokenizer.ggml.pre", .{ .string = "qwen2" } }}, &.{});
+    try expectCheck(error.MissingTensor, &.{.{ "per_layer_token_embd.weight", null }}, &.{});
+    // The test's table has one row.
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(2))) } }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_offsets", .{ .ints = &(@as([16]u64, @splat(std.math.maxInt(i64)))) } }}, &.{});
+    try expectCheck(error.BadMetadata, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(0))) } }}, &.{});
+    // A pack without an MTP head is one this engine runs.
+    try expectCheck({}, &.{.{ "qwen4exp.nextn_predict_layers", null }}, &.{});
+    try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.embedding_length_per_layer_input", .{ .int = 256 } }}, &.{});
 }
