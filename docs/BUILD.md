@@ -34,7 +34,9 @@ ZIG=/path/to/zig-0.17.1/zig ./build.sh
 | `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |
 | `./build.sh help` | Shows the list of targets | none |
 
-Both builds use `-O ReleaseFast`. The unit tests use `-O ReleaseSafe`.
+Both builds use `-O ReleaseFast`, which checks no array bound and no integer overflow. With `ZIG_MODE=ReleaseSafe` in
+the environment both check them as they run: a fault then ends the program with a message, instead of reading or writing
+memory that is not its own. Its cost in speed is not measured. The unit tests always use `-O ReleaseSafe`.
 
 ## Where the files go
 
