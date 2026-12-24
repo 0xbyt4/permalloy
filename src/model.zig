@@ -1736,23 +1736,46 @@ const LowScreen = struct {
 
     const magic = 0x53584d4f; // "OMXS"
 
+    /// The dims of the file `bytes`, if it is whole and made for an output head of `vocab` rows of `dim` that starts with
+    /// `own`.
+    fn dimsOf(bytes: []const u8, dim: usize, vocab: usize, own: []const u8) !usize {
+        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
+        // The pack before the sizes: those of another model's file differ too.
+        if (std.mem.readInt(u32, bytes[8..12], .little) != std.hash.Crc32.hash(own)) return error.ScreenFileOfAnotherPack;
+        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        if (dims == 0 or dims % 64 != 0 or dims > dim) return error.BadScreenFile;
+        const all = sizesOf(dims, dim, vocab);
+        if (bytes.len != 16 + all[0] + all[1] + all[2]) return error.BadScreenFile;
+        return dims;
+    }
+
+    /// The bytes of `down`, `bias` and `coarse`, as they follow each other in the file.
+    fn sizesOf(dims: usize, dim: usize, vocab: usize) [3]usize {
+        return .{ dims * dim * 2, vocab * 4, kernels.Kernels.coarseBytes(dims, vocab) };
+    }
+
+    /// The file `named` (OPENMX_SCREEN_FILE) or `screen.proj`, in the kernels' folder. Without the setting, null where that
+    /// is missing, damaged or made for another pack, the last two with a line: the first stage then reads every dim.
+    fn find(md: *const Model, named: ?[]const u8) !?LowScreen {
+        return read(md, named orelse "screen.proj") catch |e| {
+            if (named != null or e == error.OutOfMemory) return e;
+            if (e != error.FileNotFound) std.debug.print("{s}/screen.proj {s}: not used, a reply is a little slower (tools/screen_file.py makes one)\n", .{ md.ker.dir, if (e == error.ScreenFileOfAnotherPack) "was made for another pack" else "is damaged or cannot be read" });
+            return null;
+        };
+    }
+
     fn read(md: *const Model, name: []const u8) !LowScreen {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const bytes = try os.readFile(md.gpa, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ md.ker.dir, name }));
         defer md.gpa.free(bytes);
         const hp = md.hp;
-        if (bytes.len < 16 or std.mem.readInt(u32, bytes[0..4], .little) != magic) return error.BadScreenFile;
-        const dims: usize = std.mem.readInt(u32, bytes[4..8], .little);
-        if (dims == 0 or dims % 64 != 0 or dims > hp.dim) return error.BadScreenFile;
-        const sizes = [3]usize{ dims * hp.dim * 2, hp.vocab * 4, kernels.Kernels.coarseBytes(dims, hp.vocab) };
-        if (bytes.len != 16 + sizes[0] + sizes[1] + sizes[2]) return error.BadScreenFile;
         // The output head it was made for, by the start of its weight.
         const own = try md.fileWeight("output.weight");
         const start = own.buf.bytes()[own.off..][0..@min(1 << 20, kernels.rowBytes(own.ty, own.k) * own.rows)];
-        if (std.mem.readInt(u32, bytes[8..12], .little) != std.hash.Crc32.hash(start)) return error.ScreenFileOfAnotherPack;
+        const dims = try dimsOf(bytes, hp.dim, hp.vocab, start);
         var bufs: [3]Buf = undefined;
         var at: usize = 16;
-        for (&bufs, sizes) |*b, n| {
+        for (&bufs, sizesOf(dims, hp.dim, hp.vocab)) |*b, n| {
             b.* = try md.dev.hostBuffer(n);
             @memcpy(b.bytes()[0..n], bytes[at..][0..n]);
             md.dev.publish(b.*, 0, n);
@@ -3267,9 +3290,7 @@ pub const Model = struct {
             try coarsened;
             try cmds.wait();
         }
-        // Without the setting: `screen.proj` beside the kernels, if it is there.
-        const named = knob("OPENMX_SCREEN_FILE");
-        s.low = LowScreen.read(md, if (named) |n| std.mem.span(n) else "screen.proj") catch |e| if (named == null and e == error.FileNotFound) null else return e;
+        s.low = try LowScreen.find(md, if (knob("OPENMX_SCREEN_FILE")) |n| std.mem.span(n) else null);
         md.screen = s;
         if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
@@ -6480,4 +6501,27 @@ test "a fault in the packed banks' trial leaves the banks, any other fault the m
     // Banks that do not run packed are not tried.
     const unpacked = Model.unitsFault(Fake{ .banks = "a packed down bank", .runs = &runs }, false);
     try std.testing.expect(unpacked.banks == null and unpacked.units == null);
+}
+
+test "a projection for the output head's first stage is taken whole and for its own pack, else refused" {
+    const gpa = std.testing.allocator;
+    const dim = 128;
+    const vocab = 96;
+    const own = "the start of the output head";
+    const sizes = LowScreen.sizesOf(64, dim, vocab);
+    const bytes = try gpa.alloc(u8, 16 + sizes[0] + sizes[1] + sizes[2]);
+    defer gpa.free(bytes);
+    @memset(bytes, 0);
+    std.mem.writeInt(u32, bytes[0..4], LowScreen.magic, .little);
+    std.mem.writeInt(u32, bytes[4..8], 64, .little);
+    std.mem.writeInt(u32, bytes[8..12], std.hash.Crc32.hash(own), .little);
+    try std.testing.expectEqual(@as(usize, 64), try LowScreen.dimsOf(bytes, dim, vocab, own));
+    try std.testing.expectError(error.ScreenFileOfAnotherPack, LowScreen.dimsOf(bytes, dim, vocab, "another head"));
+    for ([_]usize{ 0, 15, 16, bytes.len - 1 }) |n| try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes[0..n], dim, vocab, own));
+    for ([_]u32{ 0, 63, 192, std.math.maxInt(u32) }) |dims| {
+        std.mem.writeInt(u32, bytes[4..8], dims, .little);
+        try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
+    }
+    bytes[0] = 0;
+    try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
 }
