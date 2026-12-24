@@ -3114,11 +3114,23 @@ pub const Model = struct {
         const list = md.mx orelse return;
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        var weights: std.ArrayList(Weight) = .empty;
+        defer weights.deinit(md.gpa);
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (t.n_dims != 2 or isParam(name, t) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
             const leaf = if (std.mem.startsWith(u8, name, "blk.")) name[std.mem.indexOfScalarPos(u8, name, 4, '.').? + 1 ..] else name;
-            if (mxTakes(list, leaf, max_rows)) _ = try md.mxOf(try md.weight(name), max_rows);
+            if (mxTakes(list, leaf, max_rows)) try weights.append(md.gpa, try md.weight(name));
         }
+        // The kernels first, side by side: one after another they take most of this phase.
+        const start = metal.hostSeconds();
+        md.ker.list();
+        const listed: anyerror!void = for (weights.items) |wt| {
+            if (md.packs(wt, max_rows) and kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows) != 0) _ = md.ker.mxPack(wt.ty, wt.k, wt.rows) catch |e| break e;
+        } else {};
+        try md.ker.compileListed();
+        try listed;
+        md.mx_seconds += metal.hostSeconds() - start;
+        for (weights.items) |wt| _ = try md.mxOf(wt, max_rows);
         md.packReport(0);
     }
 
@@ -3130,15 +3142,20 @@ pub const Model = struct {
     /// Where a packed weight comes from, and the rows its layout groups.
     const PackedKey = struct { buf: usize, off: usize, group: usize };
 
+    /// Whether a forward of `m` rows runs `wt` packed.
+    fn packs(md: *const Model, wt: Weight, m: usize) bool {
+        // An OPENMX_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return false;
+        // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
+        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return false;
+        return m <= max_rows and mxTakes(list, wt.leaf, m) and md.ker.packs(wt.ty, wt.k);
+    }
+
     /// `wt` as the matrix units read it (kernels/mx_walk.h), packed at load or the first time a program asks, or null where
     /// a forward of `m` rows runs it as `matvec` does (`mxTakes`). The packed copy stands beside the file's weight,
     /// which the chunk forwards read.
     fn mxOf(md: *Model, wt: Weight, m: usize) !?Weight {
-        // An OPENMX_AB variant's own list holds for its programs.
-        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return null;
-        // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
-        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return null;
-        if (m > max_rows or !mxTakes(list, wt.leaf, m) or !md.ker.packs(wt.ty, wt.k)) return null;
+        if (!md.packs(wt, m)) return null;
         const size = kernels.Kernels.packedBytes(wt.ty, wt.k, wt.rows);
         if (size == 0) return if (wt.rows % 32 == 0) wt else null; // the file's rows, read by whole groups
         const key: PackedKey = .{ .buf = wt.buf.key(), .off = wt.off, .group = kernels.Kernels.mxGroup(wt.ty, wt.rows) };
