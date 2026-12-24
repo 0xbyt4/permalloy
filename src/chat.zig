@@ -227,21 +227,45 @@ pub const Parser = struct {
     }
 
     pub fn feed(p: *Parser, token: u32) !void {
-        if (token != p.think and token != p.think_end and token != p.call and token != p.call_end) {
+        const text = switch (p.mode) {
+            // In a call only its end is a mark, and the start of another once its function is whole: any other is text of
+            // a value (a file about this format, say).
+            .call => token != p.call_end and !(token == p.call and p.wholeFunction()),
+            else => token != p.think and token != p.think_end and token != p.call and token != p.call_end,
+        };
+        if (text) {
             try p.held.appendSlice(p.gpa, p.tok.tokens[token]);
             if (p.mode != .call) try p.commit(false);
             return;
         }
         // A control token closes the open segment and opens the next.
-        if (p.mode != .call) try p.commit(true) else if (token == p.call_end) try p.finishCall();
+        if (p.mode != .call) try p.commit(true) else if (!try p.finishCall()) try p.unread(token == p.call_end);
         p.held.clearRetainingCapacity();
         p.fresh = true;
         p.mode = if (token == p.think) .reasoning else if (token == p.call) .call else .content;
     }
 
-    /// The reply is over: what was held back for more text is final now. An unclosed call is dropped.
-    pub fn finish(p: *Parser) !void {
-        if (p.mode != .call) try p.commit(true);
+    /// The reply is over: what was held back for more text is final now. Where the model `ended` it in an open call, the
+    /// call counts if its function is whole, else its text is content. A reply cut by its limit drops an open call: it
+    /// may have been cut inside a value.
+    pub fn finish(p: *Parser, ended: bool) !void {
+        if (p.mode != .call) return p.commit(true);
+        if (!ended) return;
+        if (!p.wholeFunction() or !try p.finishCall()) try p.unread(false);
+    }
+
+    /// Whether the open call's function is closed: only `</tool_call>` is missing.
+    fn wholeFunction(p: *const Parser) bool {
+        return std.mem.endsWith(u8, pyStrip(p.held.items, .right), "</function>");
+    }
+
+    /// Gives the held body, no call that can be read, back as content: a client must not take the reply for one that
+    /// asked for nothing.
+    fn unread(p: *Parser, closed: bool) !void {
+        if (p.content.items.len > 0) try p.content.append(p.gpa, '\n');
+        try p.content.appendSlice(p.gpa, "<tool_call>");
+        try p.content.appendSlice(p.gpa, p.held.items);
+        if (closed) try p.content.appendSlice(p.gpa, "</tool_call>");
     }
 
     /// Moves what is final of the held text out; all of it (but trailing whitespace) when the segment is `over`.
@@ -273,55 +297,92 @@ pub const Parser = struct {
 
     /// The held body, `<function=name>` then `<parameter=key>\nvalue\n</parameter>` each, as a call. A value is a
     /// string where the tool's schema says so (and a boolean where it says that: the model writes Python's `True`
-    /// as readily as JSON's), else whatever JSON it reads as, else a string.
-    fn finishCall(p: *Parser) !void {
+    /// as readily as JSON's), else whatever JSON it reads as, else a string. False: the body names no function.
+    fn finishCall(p: *Parser) !bool {
         const body = p.held.items;
         const open = "<function=";
-        const at = std.mem.indexOf(u8, body, open) orelse return;
-        const name_end = std.mem.indexOfScalarPos(u8, body, at, '>') orelse return;
+        const at = std.mem.indexOf(u8, body, open) orelse return false;
+        const name_end = std.mem.indexOfScalarPos(u8, body, at, '>') orelse return false;
         const name = try p.gpa.dupe(u8, pyStrip(pyStrip(body[at + open.len .. name_end], .left), .right));
-        var args: std.ArrayList(u8) = .empty;
-        try args.append(p.gpa, '{');
+        if (name.len == 0) return false;
+        // Each parameter's value as JSON. Of one written twice the last counts: a repeated key is an error to some
+        // readers of JSON, this server's own among them.
+        var values: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
         var rest = body[name_end + 1 ..];
         const param = "<parameter=";
         while (std.mem.indexOf(u8, rest, param)) |start| {
             const key_end = std.mem.indexOfScalarPos(u8, rest, start, '>') orelse break;
             const key = pyStrip(pyStrip(rest[start + param.len .. key_end], .left), .right);
-            const end = std.mem.indexOfPos(u8, rest, key_end, "</parameter>") orelse rest.len;
+            const end, const after = valueEnd(rest, key_end + 1);
             // The format's own newlines around the value are not the value's.
             var value = rest[key_end + 1 .. end];
             if (std.mem.startsWith(u8, value, "\n")) value = value[1..];
             if (std.mem.endsWith(u8, value, "\n")) value = value[0 .. value.len - 1];
-            if (args.items.len > 1) try args.append(p.gpa, ',');
-            try pyDumps(p.gpa, &args, .{ .string = key });
-            try args.append(p.gpa, ':');
+            var json: std.ArrayList(u8) = .empty;
             const ty = p.declared(name, key) orelse "";
             const truth: ?bool = if (std.ascii.eqlIgnoreCase(value, "true")) true else if (std.ascii.eqlIgnoreCase(value, "false")) false else null;
             if (std.mem.eql(u8, ty, "boolean") and truth != null) {
-                try args.appendSlice(p.gpa, if (truth.?) "true" else "false");
+                try json.appendSlice(p.gpa, if (truth.?) "true" else "false");
             } else if (!std.mem.eql(u8, ty, "string") and (std.json.validate(p.gpa, value) catch false)) {
-                try args.appendSlice(p.gpa, value);
-            } else try pyDumps(p.gpa, &args, .{ .string = value });
-            rest = rest[@min(end + "</parameter>".len, rest.len)..];
+                try json.appendSlice(p.gpa, value);
+            } else try pyDumps(p.gpa, &json, .{ .string = value });
+            try values.put(p.gpa, key, json.items);
+            rest = rest[after..];
+        }
+        var args: std.ArrayList(u8) = .empty;
+        try args.append(p.gpa, '{');
+        for (values.keys(), values.values(), 0..) |key, json, i| {
+            if (i > 0) try args.append(p.gpa, ',');
+            try pyDumps(p.gpa, &args, .{ .string = key });
+            try args.append(p.gpa, ':');
+            try args.appendSlice(p.gpa, json);
         }
         try args.append(p.gpa, '}');
         try p.calls.append(p.gpa, .{ .name = name, .arguments = args.items });
+        return true;
     }
 
-    /// The JSON type tool `name` declares for parameter `key`: of several, "string" if it is one, else the first.
+    /// Where the value that starts at `from` ends in `s`, and where what follows it starts. A `</parameter>` ends it if
+    /// the format goes on behind it (another parameter, the function's end, or nothing): one inside the value does not.
+    /// Failing that the first one does; without any, the function's end or that of `s`.
+    fn valueEnd(s: []const u8, from: usize) struct { usize, usize } {
+        const close = "</parameter>";
+        var first: ?usize = null;
+        var at = from;
+        while (std.mem.indexOfPos(u8, s, at, close)) |i| {
+            at = i + close.len;
+            const next = pyStrip(s[at..], .left);
+            if (next.len == 0 or std.mem.startsWith(u8, next, "<parameter=") or std.mem.startsWith(u8, next, "</function>")) return .{ i, at };
+            if (first == null) first = i;
+        }
+        if (first) |i| return .{ i, i + close.len };
+        const end = std.mem.lastIndexOf(u8, s[from..], "</function>") orelse return .{ s.len, s.len };
+        return .{ from + end, s.len };
+    }
+
+    /// The JSON type tool `name` declares for parameter `key`.
     fn declared(p: *const Parser, name: []const u8, key: []const u8) ?[]const u8 {
         for (p.tools) |t| {
             const f = if (field(t, "function")) |fv| (if (fv == .object) fv else t) else t;
             if (!std.mem.eql(u8, str(field(f, "name")) orelse "", name)) continue;
             const props = field(field(f, "parameters") orelse return null, "properties") orelse return null;
-            const ty = field(field(props, key) orelse return null, "type") orelse return null;
-            if (ty != .array) return str(ty);
-            for (ty.array.items) |item| {
-                if (std.mem.eql(u8, str(item) orelse "", "string")) return "string";
-            }
-            return if (ty.array.items.len > 0) str(ty.array.items[0]) else null;
+            return typeOf(field(props, key) orelse return null);
         }
         return null;
+    }
+
+    /// The type a schema names: of several (a list, or the choices of `anyOf` and `oneOf`), "string" if it is one, else
+    /// the first that is not "null".
+    fn typeOf(schema: Value) ?[]const u8 {
+        const of = field(schema, "type") orelse field(schema, "anyOf") orelse field(schema, "oneOf") orelse return null;
+        if (of != .array) return str(of);
+        var first: ?[]const u8 = null;
+        for (of.array.items) |item| {
+            const ty = str(item) orelse typeOf(item) orelse continue;
+            if (std.mem.eql(u8, ty, "string")) return ty;
+            if (first == null and !std.mem.eql(u8, ty, "null")) first = ty;
+        }
+        return first;
     }
 };
 
@@ -723,7 +784,7 @@ test "render: refuses an unknown role, an unknown part type and arguments that a
 
 /// A reply in `text`, fed to a parser a token at a time: the control tokens where `text` has them, a byte each for the
 /// rest. `tools` is JSON.
-fn parseForTest(a: std.mem.Allocator, text: []const u8, tools: []const u8, stops: []const []const u8, thinking: bool) !Parser {
+fn parseForTest(a: std.mem.Allocator, text: []const u8, tools: []const u8, stops: []const []const u8, thinking: bool, ended: bool) !Parser {
     const tok = try a.create(Tokenizer);
     tok.* = try Tokenizer.forTests(a, &.{}, &test_controls);
     var ids: std.ArrayList(u32) = .empty;
@@ -734,8 +795,25 @@ fn parseForTest(a: std.mem.Allocator, text: []const u8, tools: []const u8, stops
         try p.feed(id);
         if (p.stopped) break;
     }
-    try p.finish();
+    try p.finish(ended or p.stopped);
     return p;
+}
+
+test "parse: a thought, an answer and two calls, the parameters typed by the schema" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseForTest(a, "\n plan \n</think>\n\nReading.\n<tool_call>\n<function=read>\n<parameter=path>\n12\n</parameter>\n<parameter=n>\n12\n</parameter>\n" ++
+        "<parameter=all>\nTrue\n</parameter>\n<parameter=note>\n two\nlines \n</parameter>\n</function>\n</tool_call><tool_call>\n<function=stop>\n</function>\n</tool_call>",
+        \\[{"type": "function", "function": {"name": "read", "parameters": {"properties": {"path": {"type": "string"}, "n": {"type": "integer"}, "all": {"type": "boolean"}}}}}]
+    , &.{}, true, true);
+    try std.testing.expectEqualStrings("plan", p.reasoning.items);
+    try std.testing.expectEqualStrings("Reading.", p.content.items);
+    try std.testing.expectEqual(@as(usize, 2), p.calls.items.len);
+    try std.testing.expectEqualStrings("read", p.calls.items[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"12\",\"n\":12,\"all\":true,\"note\":\" two\\nlines \"}", p.calls.items[0].arguments);
+    try std.testing.expectEqualStrings("stop", p.calls.items[1].name);
+    try std.testing.expectEqualStrings("{}", p.calls.items[1].arguments);
 }
 
 test "parse: the earliest stop sequence cuts the answer, and one that only began before it takes nothing with it" {
@@ -743,12 +821,114 @@ test "parse: the earliest stop sequence cuts the answer, and one that only began
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const []const u8{ &.{ "\n", ".\nUser:" }, &.{ ".\nUser:", "\n" } }) |stops| {
-        const p = try parseForTest(a, "Done.\nMore", "[]", stops, false);
+        const p = try parseForTest(a, "Done.\nMore", "[]", stops, false, true);
         try std.testing.expect(p.stopped);
         try std.testing.expectEqualStrings("Done.", p.content.items);
     }
     // One that begins and does not come is part of the answer, also at its very end.
-    const p = try parseForTest(a, "a STO b ST", "[]", &.{"STOP"}, false);
+    const p = try parseForTest(a, "a STO b ST", "[]", &.{"STOP"}, false, true);
     try std.testing.expect(!p.stopped);
     try std.testing.expectEqualStrings("a STO b ST", p.content.items);
+}
+
+test "parse: a parameter whose type is a choice of schemas is a string if one of them is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseForTest(a, "<tool_call>\n<function=f>\n<parameter=text>\n{\"a\": 1}\n</parameter>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=on>\nFalse\n</parameter>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>",
+        \\[{"type": "function", "function": {"name": "f", "parameters": {"properties": {
+        \\  "text": {"anyOf": [{"type": "null"}, {"type": "string"}]}, "flag": {"oneOf": [{"type": "null"}, {"type": "boolean"}]},
+        \\  "on": {"type": ["null", "boolean"]}, "n": {"anyOf": [{"type": "integer"}, {"type": "null"}]}}}}}]
+    , &.{}, false, true);
+    try std.testing.expectEqualStrings("{\"text\":\"{\\\"a\\\": 1}\",\"flag\":true,\"on\":false,\"n\":7}", p.calls.items[0].arguments);
+}
+
+test "parse: a value keeps the call format's own tags and the think tags in it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseForTest(a, "<tool_call>\n<function=write>\n<parameter=text>\nclose with </parameter> and\n<think>x</think>\n<tool_call>\n</parameter>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>", "[]", &.{}, false, true);
+    try std.testing.expectEqual(@as(usize, 1), p.calls.items.len);
+    try std.testing.expectEqualStrings("{\"text\":\"close with </parameter> and\\n<think>x</think>\\n<tool_call>\",\"path\":\"a\"}", p.calls.items[0].arguments);
+    try std.testing.expectEqualStrings("", p.content.items);
+}
+
+test "parse: a parameter written twice is in the arguments once, with its last value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseForTest(a, "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=b>\ny\n</parameter>\n<parameter=a>\nz\n</parameter>\n</function>\n</tool_call>", "[]", &.{}, false, true);
+    try std.testing.expectEqualStrings("{\"a\":\"z\",\"b\":\"y\"}", p.calls.items[0].arguments);
+}
+
+test "parse: calls that lack a closing tag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const whole = "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n";
+    // No `</parameter>` before the function's end: the end is not part of the value.
+    var p = try parseForTest(a, "<tool_call>\n<function=f>\n<parameter=a>\nx\n</function>\n</tool_call>", "[]", &.{}, false, true);
+    try std.testing.expectEqualStrings("{\"a\":\"x\"}", p.calls.items[0].arguments);
+    // No `</tool_call>`: a whole function is a call, before the next call and where the model ended the reply.
+    p = try parseForTest(a, whole ++ whole, "[]", &.{}, false, true);
+    try std.testing.expectEqual(@as(usize, 2), p.calls.items.len);
+    try std.testing.expectEqualStrings("{\"a\":\"x\"}", p.calls.items[1].arguments);
+    try std.testing.expectEqualStrings("", p.content.items);
+    // A reply cut by its limit may have been cut inside a value: its open call is not run.
+    p = try parseForTest(a, whole, "[]", &.{}, false, false);
+    try std.testing.expectEqual(@as(usize, 0), p.calls.items.len);
+    try std.testing.expectEqualStrings("", p.content.items);
+}
+
+test "parse: a call that cannot be read is given back as text, not lost" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=a>\nhalf",
+        "<tool_call>",
+    }) |text| {
+        const p = try parseForTest(a, try std.mem.concat(a, u8, &.{ "So: ", text }), "[]", &.{}, false, true);
+        try std.testing.expectEqual(@as(usize, 0), p.calls.items.len);
+        try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "So:\n", text }), p.content.items);
+    }
+}
+
+test "parse: any order of pieces gives calls whose arguments are one JSON object, and text that only grows" {
+    const pieces = [_][]const u8{
+        "<think>", "</think>", "<tool_call>", "</tool_call>", "<function=f>",         "<function=",       "</function>", "<parameter=a>", "<parameter=b>", "<parameter=", "</parameter>",
+        "\n",      " ",        "x",           "\"",           "{\"a\": 1, \"a\": 2}", "\u{142}\u{1F600}", "\xe2\x82",    "\xff",          "true",          "12",          "STOP",
+    };
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..3000) |_| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const tok = try a.create(Tokenizer);
+        tok.* = try Tokenizer.forTests(a, &.{}, &test_controls);
+        var p = try Parser.init(a, tok, &.{}, &.{"STOP"}, random.boolean());
+        var ids: std.ArrayList(u32) = .empty;
+        for (0..random.uintLessThan(usize, 24)) |_| try tok.encode(a, pieces[random.uintLessThan(usize, pieces.len)], true, &ids);
+        for (ids.items) |id| {
+            const thought = p.reasoning.items.len;
+            const answer = p.content.items.len;
+            const calls = p.calls.items.len;
+            try p.feed(id);
+            try std.testing.expect(p.reasoning.items.len >= thought and p.content.items.len >= answer and p.calls.items.len >= calls);
+            if (p.stopped) break;
+        }
+        try p.finish(p.stopped or random.boolean());
+        for (p.calls.items) |c| {
+            try std.testing.expect(c.name.len > 0);
+            // The API writes bytes that are not UTF-8 as U+FFFD (`http.jsonString`).
+            var args: std.ArrayList(u8) = .empty;
+            for (c.arguments) |b| try args.append(a, if (b < 0x80) b else '?');
+            const v = try std.json.parseFromSliceLeaky(Value, a, args.items, .{ .duplicate_field_behavior = .use_last });
+            try std.testing.expect(v == .object);
+        }
+    }
 }

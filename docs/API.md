@@ -376,10 +376,15 @@ A reply with a call:
 - `id` is `call_`, the request counter as 8 hexadecimal digits, then the call's position in the reply.
 - `arguments` is the text of a JSON object.
 - The model writes each parameter value as text. The server turns it into JSON with the tool's schema:
-  - A parameter of type `string` stays a string. If the type is a list that has `"string"`, it stays a string.
+  - A parameter of type `string` stays a string. If the type is a list that has `"string"`, or a choice
+    (`anyOf`, `oneOf`) with a string in it, it stays a string.
   - A parameter of type `boolean` becomes `true` or `false` when the text is `true` or `false` in any case.
   - Any other value becomes the JSON it parses as. If it does not parse, it becomes a string.
-- A call that the model does not close before the reply ends is dropped.
+  - Of a parameter that the model writes twice, the last value counts.
+- A call without its closing tag counts if its function is complete and the model ended the reply.
+- A call that the token limit or the end of the context cuts is dropped; `finish_reason` is then `length`.
+- A call that the server cannot read (no function name, or not in the model's call format) comes back as text in
+  `content`, from `<tool_call>` on. The reply is then not empty, and `finish_reason` is `stop` if it has no other call.
 - The server does not check the arguments against the schema. It does not force a call:
   `tool_choice` values `"required"` and `{"type":"function",...}` act as `"auto"`.
 

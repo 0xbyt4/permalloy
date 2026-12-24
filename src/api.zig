@@ -386,7 +386,7 @@ pub const Server = struct {
         try run.close();
         conn.flush();
         conn.discard();
-        try parser.finish();
+        try parser.finish(run.ended);
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
         std.debug.print("request {d}: ", .{self.requests});
         run.log();
