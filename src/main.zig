@@ -206,10 +206,12 @@ fn mustOpen(option: []const u8, path: []const u8) !void {
     return error.FileNotFound;
 }
 
-/// Why `named` is no model to load, where its form alone tells; null: a .gguf file, or a pack's name to look for.
-fn notModel(named: []const u8) ?[]const u8 {
-    if (!std.mem.endsWith(u8, named, ".gguf")) {
-        return if (std.mem.indexOfScalar(u8, named, '/') != null) "is a path, but not of a .gguf file: give the model's first .gguf file" else null;
+/// Why `path` is no model to load, where its form alone tells; null: a .gguf file, or a pack's name to look for.
+fn notModel(path: []const u8) ?[]const u8 {
+    // The file's own name: a folder may be called after a part.
+    const named = std.fs.path.basename(path);
+    if (!std.mem.endsWith(u8, path, ".gguf")) {
+        return if (std.mem.indexOfScalar(u8, path, '/') != null) "is a path, but not of a .gguf file: give the model's first .gguf file" else null;
     }
     const at = std.mem.lastIndexOf(u8, named, "-of-") orelse return null;
     const part = named[0..at];

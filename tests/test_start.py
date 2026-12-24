@@ -80,6 +80,10 @@ class Start(unittest.TestCase):
             self.assertEqual(r.stderr.splitlines()[-1], "error: FileNotFound")
             self.assertNotIn("loading", r.stdout)
 
+    def test_a_model_in_a_folder_named_after_a_part_is_taken(self):
+        r = run("/nowhere/m-00002-of-00002/model.gguf", "--port", free_port())
+        self.assertEqual(r.returncode, 1, r.stderr)
+
     def test_a_port_in_use_is_named(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
