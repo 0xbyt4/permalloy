@@ -287,7 +287,7 @@ def serve(
     server.ids_kept = []
     server.vocab = {}
     server.requests = []
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     return server
 
 
