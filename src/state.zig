@@ -46,6 +46,9 @@ const wide_prior_ms = 60;
 const wide_row_ms = 0.7;
 const wide_out_ms = 0.1;
 const wide_split = 48;
+/// How far a wide round's time, once above what this Mac's narrow forwards make of the prior, goes back towards it with
+/// each round that is not wide (`Slot.relaxWide`).
+const wide_relax = 1.0 / 64.0;
 /// How often a copied draft comes until any is verified, by the repeat's bucket, and how many drafts that counts for.
 const wide_comes_prior = [copy_buckets]f32{ 0.3, 0.5, 0.75, 0.9 };
 const wide_prior_rows = 2;
@@ -393,7 +396,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
+            timed(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0), self.draftMs());
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -428,7 +431,7 @@ pub const Slot = struct {
         if (twin) try self.twinRows(md, ids[0..2]);
         const t0 = @TypeOf(md.*).nowMs();
         try md.forward(st, ids[0..n], 0, true);
-        average(&self.forward_ms[n - 1], @floatCast(@TypeOf(md.*).nowMs() - t0));
+        timed(&self.forward_ms[n - 1], @floatCast(@TypeOf(md.*).nowMs() - t0), self.forwardMs(n));
         if (twin) self.twinCompare(md, st.ids.items.len - 2);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
@@ -452,7 +455,7 @@ pub const Slot = struct {
     /// null if none does, or the forward would be too short for the chunk family (`model.max_rows` rows at most).
     /// Whether the round is wide and how wide hangs on what is known before its tokens are sampled: the drafts
     /// copied are each verified whatever they are, so the sampling stays exact.
-    fn wideOut(self: *const Slot, md: anytype, found: usize, again: usize) ?usize {
+    fn wideOut(self: *Slot, md: anytype, found: usize, again: usize) ?usize {
         if (md.wide == 0 or !md.copy_drafts) return null;
         const most = @min(found + 1, md.wide, self.st.end(md) - self.st.ids.items.len, md.chunk_rows -| again);
         if (again + most <= model.max_rows) return null;
@@ -479,7 +482,30 @@ pub const Slot = struct {
                 best = out;
             }
         }
+        if (best == null) self.relaxWide();
         return best;
+    }
+
+    /// A wide forward of `rows` rows, `out` of them read out, took `took` ms.
+    fn wideTimed(self: *Slot, rows: usize, out: usize, took: f32) void {
+        const k: usize = @intFromBool(rows > wide_split);
+        timed(&self.wide_ms[k], took, widePrior(@floatFromInt(rows), @floatFromInt(out)));
+        average(&self.wide_rows[k], @floatFromInt(rows));
+    }
+
+    /// No wide round was worth its time. That time is measured only when one runs, so times taken while the Mac was
+    /// short of memory would keep the slot from wide rounds for good: they go back towards the prior, at the speed of the
+    /// slot's own narrow forwards, and a round is tried again.
+    fn relaxWide(self: *Slot) void {
+        const speed = @max(1, self.forwardMs(1) / forward_prior_ms);
+        for (&self.wide_ms, self.wide_rows) |*ms, rows| {
+            const usual = widePrior(rows, rows) * speed;
+            if (ms.* > usual) ms.* += (usual - ms.*) * wide_relax;
+        }
+    }
+
+    fn widePrior(rows: f32, out: f32) f32 {
+        return wide_prior_ms + wide_row_ms * rows + wide_out_ms * out;
     }
 
     /// Tokens a millisecond of the narrow rounds, as the slot's own plans make them: the head's drafts or the copy's.
@@ -494,15 +520,13 @@ pub const Slot = struct {
     /// at the prior's part a row, or the prior.
     fn wideMs(self: *const Slot, rows: usize, out: usize) f32 {
         const r: f32 = @floatFromInt(rows);
-        const o: f32 = @floatFromInt(out);
-        const prior = wide_prior_ms + wide_row_ms * r + wide_out_ms * o;
         const lo = self.wide_ms[0] != 0;
         const hi = self.wide_ms[1] != 0;
         if (lo and hi and self.wide_rows[1] > self.wide_rows[0] + 8) {
             const slope = (self.wide_ms[1] - self.wide_ms[0]) / (self.wide_rows[1] - self.wide_rows[0]);
             return @max(1, self.wide_ms[0] + @max(slope, 0) * (r - self.wide_rows[0]));
         }
-        const k: usize = if (hi) 1 else if (lo) 0 else return prior;
+        const k: usize = if (hi) 1 else if (lo) 0 else return widePrior(r, @floatFromInt(out));
         return @max(1, self.wide_ms[k] + (wide_row_ms + wide_out_ms) * (r - self.wide_rows[k]));
     }
 
@@ -525,9 +549,7 @@ pub const Slot = struct {
         const t0 = @TypeOf(md.*).nowMs();
         try md.forwardWide(st, ids[0..n], if (drafts.len > 0) again + 1 else 0, out);
         const took: f32 = @floatCast(@TypeOf(md.*).nowMs() - t0);
-        const k: usize = @intFromBool(n > wide_split);
-        average(&self.wide_ms[k], took);
-        average(&self.wide_rows[k], @floatFromInt(n));
+        self.wideTimed(n, out, took);
         if (twin) self.wideCompare(md, base + again, out);
         st.ids.shrinkRetainingCapacity(base + again + 1);
         if (drafts.len > 0) {
@@ -825,7 +847,7 @@ pub const Slot = struct {
             self.top_chance[i - 1] = q.p[0];
             if (model.clock.on) model.clock.made += 1;
         }
-        average(&self.draft_ms, @floatCast((model.Model.nowMs() - t0) / @as(f64, @floatFromInt(made))));
+        timed(&self.draft_ms, @floatCast((model.Model.nowMs() - t0) / @as(f64, @floatFromInt(made))), self.draftMs());
         return if (out[made - 1].kept != 0) made else made - 1;
     }
 
@@ -862,7 +884,7 @@ pub const Slot = struct {
                 const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
                 const q = &self.proposals[i - 1];
                 self.sampler.?.proposeFor(cands[0..got], .{ .a = st.ids.items, .b = ids[0..i] }, q);
-                average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
+                timed(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0), self.draftMs());
                 // Before the draw: the chance this draft comes as q predicts it (each token's chance under q, through
                 // `by_chance`, weighted by q). The draft goes into the forward only if that pays its row, the head's
                 // pass being spent either way. This looks at q, not at the draft, so it keeps the sampling exact.
@@ -878,7 +900,7 @@ pub const Slot = struct {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
             }
-            if (!drawn) average(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0));
+            if (!drawn) timed(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0), self.draftMs());
             self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
             self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
@@ -945,6 +967,13 @@ pub const Slot = struct {
 
     fn draftMs(self: *const Slot) f32 {
         return if (self.draft_ms != 0) self.draft_ms else draft_ratio * self.forwardMs(1);
+    }
+
+    /// `average` of a time that `prior` stands for until one is taken. A forward now and then waits for memory, or for
+    /// another program on the GPU, for seconds: one value counts as twice the average at most, the first as four times the
+    /// prior, so that one stall does not decide the plans of the many forwards after it.
+    fn timed(avg: *f32, value: f32, prior: f32) void {
+        average(avg, @min(value, if (avg.* == 0) 4 * prior else 2 * avg.*));
     }
 
     /// A moving average over about the last 8 values; the first value starts it.
@@ -2257,6 +2286,46 @@ test "a wide round is weighed by the copy's chance and the forwards' times" {
     sl.wide_ms = .{ 30, 50 };
     sl.wide_rows = .{ 20, 100 };
     try std.testing.expectApproxEqAbs(@as(f32, 40), sl.wideMs(60, 50), 1e-3);
+}
+
+test "one stalled forward does not end the wide rounds, and slow times are not kept for good" {
+    var sl = WT.slot();
+    var fm = WT.fake(128, 6);
+    sl.forward_ms = .{ 11.3, 15.4, 19.3, 23.8, 24.5, 0, 0, 0 };
+    sl.bucket = 3;
+    sl.wide_comes[3] = 0.995;
+    for (0..8) |_| {
+        sl.wideTimed(40, 40, 80);
+        sl.wideTimed(128, 128, 120);
+    }
+    // Four seconds for one round, as seen when the system had let go of the weights' memory.
+    sl.wideTimed(128, 128, 4000);
+    try std.testing.expect(sl.wideOut(&fm, 127, 0) != null);
+    // The same for the first round of a slot.
+    var fresh = WT.slot();
+    fresh.forward_ms = sl.forward_ms;
+    fresh.bucket = 3;
+    fresh.wide_comes[3] = 0.995;
+    fresh.wideTimed(128, 128, 4000);
+    for (0..200) |_| _ = fresh.wideOut(&fm, 127, 0);
+    try std.testing.expect(fresh.wideOut(&fm, 127, 0) != null);
+    // Every round slow for a while: none is worth it then, and one is tried again later.
+    for (0..40) |_| {
+        sl.wideTimed(40, 40, 4000);
+        sl.wideTimed(128, 128, 4000);
+    }
+    try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
+    var waited: usize = 0;
+    while (sl.wideOut(&fm, 127, 0) == null) waited += 1;
+    std.debug.print("wide rounds: tried again after {d} narrow ones\n", .{waited});
+    try std.testing.expect(waited < 400);
+    // On a slower Mac whose wide rounds are as slow as its narrow ones, the times stay as measured.
+    sl.forward_ms = .{ 45, 61, 77, 95, 98, 0, 0, 0 };
+    sl.wide_ms = .{ 300, 450 };
+    sl.wide_rows = .{ 40, 100 };
+    sl.wide_comes[3] = 0.5;
+    try std.testing.expectEqual(@as(?usize, null), sl.wideOut(&fm, 127, 0));
+    try std.testing.expectEqual([2]f32{ 300, 450 }, sl.wide_ms);
 }
 
 /// A model with only what `Cache.forget` reaches: a Metal device and a tiny recurrent state (40 bytes of GDN state,
