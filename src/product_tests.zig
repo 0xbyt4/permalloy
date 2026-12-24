@@ -10,4 +10,5 @@ test {
     _ = @import("vision.zig");
     _ = @import("units.zig");
     _ = @import("repack.zig");
+    _ = @import("shapes.zig");
 }
