@@ -32,7 +32,7 @@ The script builds three test binaries:
 | Root | Tests that run |
 |---|---|
 | `src/api.zig` | `api.zig`: pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. `chat.zig`: the chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, and control-token text in every data field. `gguf.zig`: the model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. `http.zig`: the Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. `model.zig`: the run profile names and defaults. `sample.zig`: the sampler and the draft acceptance rule. `tokenizer.zig`: the pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. `vision.zig`: picture size limits. |
-| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `model.zig` and `sample.zig` again. |
+| `src/state.zig` | `state.zig`: slots, speculative and copied drafts, wide copy rounds. `copy.zig`: a copy followed through its changes. `model.zig` and `sample.zig` again. |
 | `src/repack.zig` | `repack.zig`: the requantization of weights at load. |
 | `src/product_tests.zig` | The tests of `api.zig`, `state.zig`, `sample.zig`, `model.zig`, `vision.zig`, `units.zig` and `repack.zig` (and the files they reach), built as the product build: its runner, `tests/product_runner.zig`, is the binary's root and sets `bench_build = false`. In every other test binary the root is Zig's own runner, so `model.bench` is true there. |
 
@@ -95,6 +95,14 @@ It needs `tiktoken`. You need it only when the tokenizer or the chat template ch
 
 The servers that these scripts start listen on 127.0.0.1 only.
 They write their logs to `/tmp/openmx-*.log`.
+
+## Copied drafts
+
+`tests/copy_sim.zig` runs the slot's own loop over texts that give a file back changed (`tests/copy_texts.py`), with no
+model and no GPU, and counts rounds, rows and time by kind of edit; the comment at its top has the commands. The forwards
+cost what they took on an M5 Pro. Use it to compare rules, not as a speed of the engine.
+`tests/copy_speed.py` asks a running server for the same kind of replies and prints tokens a second and wrong lines.
+`python3 -I -B tests/test_copy_texts.py` tests both scripts without a model.
 
 ## Quality cost of the fast profile
 
