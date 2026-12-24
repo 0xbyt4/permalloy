@@ -44,10 +44,11 @@ What the files test:
 | `chat.zig` | The chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, arguments that nest too deep, and control-token text in every data field. |
 | `copy.zig` | A copy followed through its changes. |
 | `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
-| `http.zig` | The Host, Origin and Content-Type checks, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
-| `kernels.zig` | Which form of a kernel is taken, and the check of the kernel sources. |
+| `http.zig` | The Host, Origin and Content-Type checks, the limits on a request, the order in which requests get the engine, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
+| `kernels.zig` | Which form of a kernel is taken, the order of a tile's rows, and the check of the kernel sources. |
+| `metal.zig` | The times of a command buffer, and a copy after one that failed. |
 | `model.zig` | Profiles and knobs, the check that refuses a model file the engine cannot run, a trained head's file, weight files, and the order of the steps of a forward. |
-| `os.zig` | Files read by rows and by spans. |
+| `os.zig` | Files read by rows and by spans, the pages read ahead of them, and work started and waited for. |
 | `quants.zig` | Any bytes decode as any type, within their bounds. |
 | `repack.zig` | The requantization of weights at load. |
 | `sample.zig` | The sampler and the draft acceptance rule. |
@@ -55,7 +56,7 @@ What the files test:
 | `state.zig` | Slots, marks, speculative and copied drafts, wide copy rounds. |
 | `tokenizer.zig` | The pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. |
 | `units.zig` | The comparison in the trial of the matrix units. |
-| `vision.zig` | Picture size limits. |
+| `vision.zig` | Pictures: formats, size limits, turned ones, damaged ones, the resize, and the rows they make. Which vision towers are taken. |
 
 Last comes the one test of `tests/quants.zig` that needs no GPU: every quantization type of `quants.zig` against ggml's
 own output, from `tests/fixtures/*.bin`.
