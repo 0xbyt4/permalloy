@@ -1124,7 +1124,9 @@ pub const Cache = struct {
     /// weights are slow the first time the GPU takes them, which is now rather than in a request. A slot left out
     /// takes its memory when a conversation first needs it.
     pub fn warm(self: *Cache, count: usize) !void {
-        const ids = try gpa.alloc(u32, @min(self.md.chunk_rows + 1, self.md.ctx));
+        // OPENMX_WARM_ROWS (bench): a shorter forward than the longest, which takes seconds of the load.
+        const rows = if (model.knob("OPENMX_WARM_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch self.md.chunk_rows else self.md.chunk_rows;
+        const ids = try gpa.alloc(u32, @min(@max(1, @min(rows, self.md.chunk_rows)) + 1, self.md.ctx));
         defer gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(1000 + 7 * i);
         for (self.slots[0..count], 0..) |*s, i| {
