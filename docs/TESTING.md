@@ -47,8 +47,10 @@ What the files test:
 | `kernels.zig` | Which form of a kernel is taken, and the check of the kernel sources. |
 | `model.zig` | Profiles and knobs, a trained head's file, weight files, and the order of the steps of a forward. |
 | `os.zig` | Files read by rows and by spans. |
+| `quants.zig` | Any bytes decode as any type, within their bounds. |
 | `repack.zig` | The requantization of weights at load. |
 | `sample.zig` | The sampler and the draft acceptance rule. |
+| `shapes.zig` | Metadata ranges and tensor shapes of a model file. |
 | `state.zig` | Slots, marks, speculative and copied drafts, wide copy rounds. |
 | `tokenizer.zig` | The pre-tokenizer split, merges, control tokens, long pieces, text that is not UTF-8, and a vocabulary of the wrong value type. |
 | `units.zig` | The comparison in the trial of the matrix units. |

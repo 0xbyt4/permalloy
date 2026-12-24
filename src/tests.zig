@@ -10,8 +10,10 @@ test {
     _ = @import("metal.zig");
     _ = @import("model.zig");
     _ = @import("os.zig");
+    _ = @import("quants.zig");
     _ = @import("repack.zig");
     _ = @import("sample.zig");
+    _ = @import("shapes.zig");
     _ = @import("state.zig");
     _ = @import("tokenizer.zig");
     _ = @import("units.zig");

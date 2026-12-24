@@ -195,8 +195,14 @@ pub const File = struct {
         errdefer f.deinit();
         const a = f.arena.allocator();
         const first = try mapFile(a, path);
+        // Before the parse can fail, so that `deinit` unmaps it.
+        f.maps = try a.dupe(Map, &.{first.map});
         try f.parse(first.map, 0);
         const count = std.math.cast(u32, f.getInt("split.count") orelse 1) orelse return error.BadSplit;
+        // The count is the file's word: it must be the name's too before anything is made of it.
+        var suffix_buf: [32]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&suffix_buf, "-00001-of-{d:0>5}.gguf", .{count}) catch return error.BadSplit;
+        if (count > 1 and !std.mem.endsWith(u8, path, suffix)) return error.BadSplit;
         const extra: usize = if (count <= 1 and ple != null) 1 else 0;
         const total = @max(count, 1) + extra;
         const maps = try a.alloc(Map, total);
@@ -216,9 +222,6 @@ pub const File = struct {
             }
             return f;
         }
-        var suffix_buf: [32]u8 = undefined;
-        const suffix = std.fmt.bufPrint(&suffix_buf, "-00001-of-{d:0>5}.gguf", .{count}) catch return error.BadSplit;
-        if (!std.mem.endsWith(u8, path, suffix)) return error.BadSplit;
         const stem = path[0 .. path.len - suffix.len];
         for (1..count) |i| {
             const last = i + 1 == count;
@@ -281,10 +284,16 @@ pub const File = struct {
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {
         const z = try a.dupeSentinel(u8, path, 0);
         const fd = std.c.open(z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.FileNotFound;
+        // A file that is there but may not be read (its mode, a sandbox) is not one that is missing.
+        if (fd < 0) return switch (std.c.errno(fd)) {
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.FileNotFound,
+        };
         defer _ = std.c.close(fd); // the mapping outlives the fd
         const size = std.c.lseek(fd, 0, std.c.SEEK.END);
         if (size < 0) return error.StatFailed;
+        // std's mmap takes a length of nothing for a mistake of the program's: undefined in a build without checks.
+        if (size == 0) return error.Truncated;
         return .{ .map = try std.posix.mmap(null, @intCast(size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0), .path = z };
     }
 
@@ -328,7 +337,8 @@ pub const File = struct {
 
         const alignment: u64 = if (f.kv.get("general.alignment")) |v| blk: {
             const given = v.asInt() orelse break :blk 32;
-            if (given <= 0) return error.BadTensor;
+            // The format's own rule, and the kernels': they read a weight's blocks 8 bytes at a time.
+            if (given <= 0 or @rem(given, 8) != 0) return error.BadTensor;
             break :blk @intCast(given);
         } else 32;
         const data_start = std.math.add(u64, r.pos, alignment - 1) catch return error.BadTensor;
@@ -336,9 +346,10 @@ pub const File = struct {
 
         for (pending) |p| {
             var t = p.t;
+            if (t.offset % alignment != 0) return error.BadTensor;
             t.offset = std.math.add(u64, data_at, t.offset) catch return error.BadTensor;
             // A type we have no decoder for stays in the directory with no data, so the loader can name it.
-            if (t.ty.supported()) {
+            if (t.ty.inFile()) {
                 if (t.dims[0] % t.ty.blockElems() != 0) return error.BadTensor;
                 const size = std.math.mul(u64, t.elems() / t.ty.blockElems(), t.ty.blockBytes()) catch return error.Truncated;
                 if (t.offset > bytes.len or size > bytes.len - t.offset) return error.Truncated;
@@ -377,7 +388,7 @@ pub const File = struct {
     /// First tensor whose type we have no decoder for, null when all are servable.
     pub fn firstUnsupportedTensor(self: *const File) ?[]const u8 {
         var it = self.tensors.iterator();
-        while (it.next()) |e| if (!e.value_ptr.ty.supported()) return e.key_ptr.*;
+        while (it.next()) |e| if (!e.value_ptr.ty.inFile()) return e.key_ptr.*;
         return null;
     }
 };
@@ -462,6 +473,49 @@ test "data past the end, a bad alignment, a repeated name and an impossible tens
     try std.testing.expectError(error.Truncated, testParse(many));
 }
 
+test "a tensor off the file's alignment, an alignment that is no multiple of 8, and a type number of the engine's own are refused" {
+    const gpa = std.testing.allocator;
+    const off = try testFile(&.{}, &.{.{ .name = "a", .dims = &.{4}, .offset = 4 }}, null, 32);
+    defer gpa.free(off);
+    try std.testing.expectError(error.BadTensor, testParse(off));
+    const one = try testFile(&.{.{ "general.alignment", 1 }}, &.{.{ .name = "a", .dims = &.{4} }}, null, 32);
+    defer gpa.free(one);
+    try std.testing.expectError(error.BadTensor, testParse(one));
+    const eight = try testFile(&.{.{ "general.alignment", 8 }}, &.{.{ .name = "a", .dims = &.{4}, .offset = 8 }}, null, 32);
+    defer gpa.free(eight);
+    var f = try testParse(eight);
+    defer f.arena.deinit();
+    try std.testing.expectEqual(@as(usize, 16), f.tensors.get("a").?.data.len);
+    // ggml's numbers go on past the types we decode: 40 and 42 in a file are ggml's, not `i4` and `i4s`.
+    for ([_]GgmlType{ .i4, .i4s }) |ty| {
+        const bytes = try testFile(&.{}, &.{.{ .name = "a", .dims = &.{256} }}, null, 1024);
+        defer gpa.free(bytes);
+        const at = std.mem.indexOf(u8, bytes, &.{ 'a', 1, 0, 0, 0 }).? + 5 + 8;
+        std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(ty), .little);
+        var g = try testParse(bytes);
+        defer g.arena.deinit();
+        try std.testing.expectEqualStrings("a", g.firstUnsupportedTensor().?);
+    }
+}
+
+test "an empty, an unreadable and a missing file are told apart, and one that does not parse leaves no mapping behind" {
+    const gpa = std.testing.allocator;
+    var name = "/tmp/openmx-gguf-XXXXXX".*;
+    const fd = struct {
+        extern "c" fn mkstemp(template: [*:0]u8) c_int;
+    }.mkstemp(&name);
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.unlink(&name);
+    defer _ = std.c.close(fd);
+    try std.testing.expectError(error.Truncated, File.open(gpa, &name));
+    // Zeros without a block on the disk: 4096 mappings of 64 GB are twice the addresses that a process has.
+    try std.testing.expectEqual(0, std.c.ftruncate(fd, 64 << 30));
+    for (0..4096) |_| try std.testing.expectError(error.BadMagic, File.open(gpa, &name));
+    try std.testing.expectEqual(0, std.c.fchmod(fd, 0));
+    try std.testing.expectError(error.AccessDenied, File.open(gpa, &name));
+    try std.testing.expectError(error.FileNotFound, File.open(gpa, "/tmp/openmx-gguf-none"));
+}
+
 test "mutated and cut files parse or fail with an error, and their arrays read or give null" {
     const gpa = std.testing.allocator;
     // A seed with every kind of value: a string, arrays of integers, floats and strings, a u64 past i64, tensors.
@@ -511,10 +565,10 @@ test "mutated and cut files parse or fail with an error, and their arrays read o
         try W.int(&seed, u64, 32);
         try W.int(&seed, u64, 2);
         try W.int(&seed, u32, @backingInt(GgmlType.q8_0));
-        try W.int(&seed, u64, i * 68);
+        try W.int(&seed, u64, i * 96);
     }
     while (seed.items.len % 32 != 0) try seed.append(gpa, 0);
-    try seed.appendNTimes(gpa, 0, 2 * 68);
+    try seed.appendNTimes(gpa, 0, 96 + 68);
     {
         var f = try testParse(seed.items);
         defer f.arena.deinit();
