@@ -132,8 +132,11 @@ pub const Tower = struct {
         };
         try t.wrap();
         // A first image now rather than in a request: the kernels compile on first use.
-        var gray: [64 * 64 * 4]u8 = @splat(128);
-        scratch.free((try t.run(scratch, .{ .px = &gray, .w = 64, .h = 64 })).rows);
+        const gray = try fit(64, 64, 2 * t.patch);
+        const px = try scratch.alloc(u8, gray[0] * gray[1] * 4);
+        defer scratch.free(px);
+        @memset(px, 128);
+        scratch.free((try t.run(scratch, .{ .px = px, .w = gray[1], .h = gray[0] })).rows);
         return t;
     }
 
@@ -199,22 +202,22 @@ pub const Tower = struct {
     pub fn embed(t: *Tower, a: std.mem.Allocator, bytes: []const u8) !Rows {
         const clock = os.nowNs();
         const image = try decode(bytes);
-        defer scratch.free(image.px);
-        const rows = try t.run(a, image);
+        // The file's pixels, up to 256 MiB, go before the GPU starts.
+        const sized = fitted(image, 2 * t.patch);
+        scratch.free(image.px);
+        const shown = try upright(try sized);
+        defer scratch.free(shown.px);
+        const rows = try t.run(a, shown);
         std.debug.print("image: {d} x {d}, {d} tokens in {d:.0} ms\n", .{ image.w, image.h, rows.gh * rows.gw, os.msSince(clock) });
         return rows;
     }
 
+    /// `image`, upright and of a size `fit` gives.
     fn run(t: *Tower, a: std.mem.Allocator, image: Pixels) !Rows {
-        const sized = try upright(try fitted(image, 2 * t.patch));
-        defer scratch.free(sized.px);
-        const px = sized.px;
-        const size = [2]usize{ sized.h, sized.w };
-        // The grid in patches, and the patches in merge order.
-        const gh = size[0] / t.patch;
-        const gw = size[1] / t.patch;
+        // The grid in patches.
+        const gh = image.h / t.patch;
+        const gw = image.w / t.patch;
         const n = gh * gw;
-        const k = 3 * t.patch * t.patch;
         const x = try t.dev.buffer(n * t.dim * 4);
         defer x.deinit();
         const h = try t.dev.buffer(n * t.dim * 2);
@@ -226,26 +229,8 @@ pub const Tower = struct {
         const hidden = try t.dev.buffer(n * @max((try t.weight("v.blk.0.", "ffn_up")).n, t.dim) * 2);
         defer hidden.deinit();
 
-        const patches = h.as(f16);
-        const positions = x.as(f32);
-        for (0..n) |m| {
-            const row = m / 4 / (gw / 2) * 2 + m % 4 / 2;
-            const col = m / 4 % (gw / 2) * 2 + m % 2;
-            for (0..3) |c| for (0..t.patch) |y| for (0..t.patch) |i| {
-                const v: f32 = @floatFromInt(px[((row * t.patch + y) * size[1] + col * t.patch + i) * 4 + c]);
-                patches[m * k + (c * t.patch + y) * t.patch + i] = @floatCast(v / 127.5 - 1);
-            };
-            // The patch's learned position: the table's grid stretched over the image's, corner on corner.
-            const top, const down = along(row, gh, t.side);
-            const left, const right = along(col, gw, t.side);
-            const cell = positions[m * t.dim ..][0..t.dim];
-            @memset(cell, 0);
-            for ([_]usize{ top, @min(top + 1, t.side - 1) }, [_]f32{ 1 - down, down }) |ty, wy| {
-                for ([_]usize{ left, @min(left + 1, t.side - 1) }, [_]f32{ 1 - right, right }) |tx, wx| {
-                    for (cell, t.table[(ty * t.side + tx) * t.dim ..][0..t.dim]) |*to, from| to.* += wy * wx * from;
-                }
-            }
-        }
+        var prep = Prep{ .image = image, .gw = gw, .gh = gh, .patch = t.patch, .dim = t.dim, .table = t.table, .side = t.side, .patches = h.as(f16), .positions = x.as(f32) };
+        os.parallelFor(gh / 2, &prep, Prep.blocks);
 
         const pool = metal.Pool.open();
         defer pool.close();
@@ -311,6 +296,54 @@ pub const Tower = struct {
     fn norm(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
         const p = try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }});
         try cmds.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
+    }
+};
+
+/// What the tower's first stage reads of an image: its patches' pixels, scaled to -1..1, and their learned positions.
+const Prep = struct {
+    image: Pixels,
+    /// The grid in patches, which lie in merge order.
+    gh: usize,
+    gw: usize,
+    patch: usize,
+    dim: usize,
+    table: []const f32,
+    side: usize,
+    patches: []f16,
+    positions: []f32,
+
+    /// A pixel's byte as the tower takes it.
+    const scaled = scaled: {
+        var all: [256]f16 = undefined;
+        for (&all, 0..) |*to, v| to.* = @floatCast(@as(f32, @floatFromInt(v)) / 127.5 - 1);
+        break :scaled all;
+    };
+
+    /// The patches of row `b` of the 2 x 2 blocks.
+    fn blocks(ctx: ?*anyopaque, b: usize) callconv(.c) void {
+        const p: *const Prep = @ptrCast(@alignCast(ctx));
+        const k = 3 * p.patch * p.patch;
+        for (2 * b * p.gw..2 * (b + 1) * p.gw) |m| {
+            const row = 2 * b + m % 4 / 2;
+            const col = m / 4 % (p.gw / 2) * 2 + m % 2;
+            const patch = p.patches[m * k ..][0..k];
+            for (0..p.patch) |y| {
+                const line = std.mem.bytesAsSlice([4]u8, p.image.px)[(row * p.patch + y) * p.image.w + col * p.patch ..][0..p.patch];
+                for (0..3) |c| for (patch[(c * p.patch + y) * p.patch ..][0..p.patch], line) |*to, px| {
+                    to.* = scaled[px[c]];
+                };
+            }
+            // The patch's learned position: the table's grid stretched over the image's, corner on corner.
+            const top, const down = along(row, p.gh, p.side);
+            const left, const right = along(col, p.gw, p.side);
+            const cell = p.positions[m * p.dim ..][0..p.dim];
+            @memset(cell, 0);
+            for ([_]usize{ top, @min(top + 1, p.side - 1) }, [_]f32{ 1 - down, down }) |ty, wy| {
+                for ([_]usize{ left, @min(left + 1, p.side - 1) }, [_]f32{ 1 - right, right }) |tx, wx| {
+                    for (cell, p.table[(ty * p.side + tx) * p.dim ..][0..p.dim]) |*to, from| to.* += wy * wx * from;
+                }
+            }
+        }
     }
 };
 
@@ -402,6 +435,33 @@ fn orientation(source: ?*anyopaque) u8 {
     return if (CFNumberGetValue(v, cf_sint64, &n) and n >= 1 and n <= 8) @intCast(n) else 1;
 }
 
+/// PNG's checksum by the processor's own instructions (every Apple Silicon Mac's): `std.hash.Crc32` took 70 ms over a
+/// screenshot of 12 MB, as long as the decoding.
+fn crc32(bytes: []const u8) u32 {
+    var c: u32 = 0xFFFFFFFF;
+    var rest = bytes;
+    while (rest.len >= 8) : (rest = rest[8..]) {
+        c = asm ("crc32x %[out:w], %[in:w], %[data]"
+            : [out] "=r" (-> u32),
+            : [in] "r" (c),
+              [data] "r" (std.mem.readInt(u64, rest[0..8], .little)),
+        );
+    }
+    for (rest) |b| c = asm ("crc32b %[out:w], %[in:w], %[data:w]"
+        : [out] "=r" (-> u32),
+        : [in] "r" (c),
+          [data] "r" (@as(u32, b)),
+    );
+    return ~c;
+}
+
+test "crc32 is PNG's" {
+    var bytes: [100]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(2);
+    prng.random().bytes(&bytes);
+    for (0..bytes.len + 1) |n| try std.testing.expectEqual(std.hash.Crc32.hash(bytes[0..n]), crc32(bytes[0..n]));
+}
+
 /// Whether the PNG or BMP `bytes` hold all their picture, which ImageIO does not tell: every critical chunk of a PNG up
 /// to its end chunk whole and with the right sum, every row of an uncompressed BMP there. True of the other formats.
 fn whole(bytes: []const u8) bool {
@@ -413,7 +473,7 @@ fn whole(bytes: []const u8) bool {
             if (rest.len < @as(usize, len) + 12) return false;
             const sum = std.mem.readInt(u32, rest[8 + len ..][0..4], .big);
             // A lower-case first letter: a chunk that a reader may leave out.
-            if (rest[4] & 0x20 == 0 and std.hash.Crc32.hash(rest[4 .. 8 + len]) != sum) return false;
+            if (rest[4] & 0x20 == 0 and crc32(rest[4 .. 8 + len]) != sum) return false;
             rest = rest[12 + len ..];
         }
         return false;
@@ -562,33 +622,69 @@ const Taps = struct {
         scratch.free(t.first);
         scratch.free(t.weights);
     }
-
-    /// Output pixel `o`'s channel: the taps' sum over the bytes `step` apart from `from`, which is input pixel 0's.
-    fn at(t: Taps, o: usize, from: [*]const u8, step: usize, in: usize) u8 {
-        var sum: i64 = 1 << 21;
-        const first = t.first[o];
-        for (t.weights[o * t.per ..][0..@min(t.per, in - first)], 0..) |w, j| sum += @as(i64, from[(first + j) * step]) * w;
-        return @intCast(std.math.clamp(sum >> 22, 0, 255));
-    }
 };
 
-/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes.
+/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes. The rows
+/// of a pass are made side by side.
 fn resize(image: Pixels, w: usize, h: usize) ![]u8 {
     const across = try Taps.init(image.w, w);
     defer across.deinit();
     const down = try Taps.init(image.h, h);
     defer down.deinit();
-    const mid = try scratch.alloc(u8, image.h * w * 4);
-    defer scratch.free(mid);
-    for (0..image.h) |y| for (0..w) |x| for (0..3) |c| {
-        mid[(y * w + x) * 4 + c] = if (w == image.w) image.px[(y * w + x) * 4 + c] else across.at(x, image.px.ptr + y * image.w * 4 + c, 4, image.w);
-    };
+    // A side that keeps its length is left as it is.
+    const mid = if (w == image.w) image.px else try scratch.alloc(u8, image.h * w * 4);
+    defer if (w != image.w) scratch.free(mid);
+    if (w != image.w) Pass.run(across, image.px, mid, image.w, w, image.h, Pass.wide);
+    if (h == image.h) return scratch.dupe(u8, mid);
     const out = try scratch.alloc(u8, h * w * 4);
-    for (0..h) |y| for (0..w) |x| for (0..3) |c| {
-        out[(y * w + x) * 4 + c] = if (h == image.h) mid[(y * w + x) * 4 + c] else down.at(y, mid.ptr + x * 4 + c, w * 4, image.h);
-    };
+    Pass.run(down, mid, out, image.h, w, h, Pass.high);
     return out;
 }
+
+/// One pass of `resize` over `rows` rows of `w` pixels each: `in` is the length of the side that changes, before.
+const Pass = struct {
+    taps: Taps,
+    from: []const u8,
+    to: []u8,
+    in: usize,
+    w: usize,
+
+    fn run(taps: Taps, from: []const u8, to: []u8, in: usize, w: usize, rows: usize, row: *const fn (?*anyopaque, usize) callconv(.c) void) void {
+        var pass = Pass{ .taps = taps, .from = from, .to = to, .in = in, .w = w };
+        os.parallelFor(rows, &pass, row);
+    }
+
+    /// Row `y` across: a pixel is its taps' sum over the pixels of its own row. A sum holds in 32 bits, as in Pillow:
+    /// the weights add up to 1 << 22, their sizes to less than twice that.
+    fn wide(ctx: ?*anyopaque, y: usize) callconv(.c) void {
+        const p: *const Pass = @ptrCast(@alignCast(ctx));
+        const from = std.mem.bytesAsSlice([4]u8, p.from)[y * p.in ..][0..p.in];
+        for (std.mem.bytesAsSlice([4]u8, p.to)[y * p.w ..][0..p.w], p.taps.first, 0..) |*to, first, x| {
+            var sum: @Vector(4, i32) = @splat(1 << 21);
+            const n = @min(p.taps.per, p.in - first);
+            for (from[first..][0..n], p.taps.weights[x * p.taps.per ..][0..n]) |px, weight| sum += @as(@Vector(4, i32), @as(@Vector(4, u8), px)) * @as(@Vector(4, i32), @splat(weight));
+            to.* = @as(@Vector(4, u8), @intCast(std.math.clamp(sum >> @splat(22), @as(@Vector(4, i32), @splat(0)), @as(@Vector(4, i32), @splat(255)))));
+        }
+    }
+
+    /// Row `y` down: the taps' sum over whole rows, some bytes of them at a time.
+    fn high(ctx: ?*anyopaque, y: usize) callconv(.c) void {
+        const p: *const Pass = @ptrCast(@alignCast(ctx));
+        const row = p.w * 4;
+        const first = p.taps.first[y];
+        const n = @min(p.taps.per, p.in - first);
+        var at: usize = 0;
+        while (at < row) {
+            var sums: [256]i32 = @splat(1 << 21);
+            const some = @min(sums.len, row - at);
+            for (p.taps.weights[y * p.taps.per ..][0..n], first..) |weight, i| {
+                for (sums[0..some], p.from[i * row + at ..][0..some]) |*sum, b| sum.* += @as(i32, b) * weight;
+            }
+            for (p.to[y * row + at ..][0..some], sums[0..some]) |*to, sum| to.* = @intCast(std.math.clamp(sum >> 22, 0, 255));
+            at += some;
+        }
+    }
+};
 
 /// A PNG of `w` x `h` gray pixels of `depth` bits whose zlib stream is `z`.
 fn testPng(a: std.mem.Allocator, w: u32, h: u32, depth: u8, z: []const u8) ![]u8 {
@@ -840,6 +936,42 @@ test "a picture's format is one of the common ones, checked before its header is
     try std.testing.expectError(error.UnreadableImage, decode(""));
 }
 
+test "resize makes Pillow's bytes at every size: larger, smaller, one side, neither" {
+    // The sums one at a time, in 64 bits.
+    const slow = struct {
+        /// Output pixel `o`'s channel: the taps' sum over the bytes `step` apart from `from`, which is input pixel 0's.
+        fn at(t: Taps, o: usize, from: [*]const u8, step: usize, in: usize) u8 {
+            var sum: i64 = 1 << 21;
+            const first = t.first[o];
+            for (t.weights[o * t.per ..][0..@min(t.per, in - first)], 0..) |w, j| sum += @as(i64, from[(first + j) * step]) * w;
+            return @intCast(std.math.clamp(sum >> 22, 0, 255));
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(5);
+    const sizes = [_][4]usize{ .{ 61, 47, 100, 80 }, .{ 200, 150, 64, 32 }, .{ 97, 40, 97, 64 }, .{ 40, 97, 64, 97 }, .{ 33, 20, 33, 20 }, .{ 1, 300, 32, 64 }, .{ 700, 3, 96, 32 } };
+    for (sizes) |s| {
+        const px = try scratch.alloc(u8, s[0] * s[1] * 4);
+        defer scratch.free(px);
+        // Black and white alone overshoot the most.
+        for (px) |*b| b.* = if (prng.random().boolean()) 255 else 0;
+        const got = try resize(.{ .px = px, .w = s[0], .h = s[1] }, s[2], s[3]);
+        defer scratch.free(got);
+        const across = try Taps.init(s[0], s[2]);
+        defer across.deinit();
+        const down = try Taps.init(s[1], s[3]);
+        defer down.deinit();
+        const mid = try scratch.alloc(u8, s[2] * s[1] * 4);
+        defer scratch.free(mid);
+        for (0..s[1]) |y| for (0..s[2]) |x| for (0..4) |c| {
+            mid[(y * s[2] + x) * 4 + c] = if (s[0] == s[2]) px[(y * s[0] + x) * 4 + c] else slow.at(across, x, px.ptr + y * s[0] * 4 + c, 4, s[0]);
+        };
+        for (0..s[3]) |y| for (0..s[2]) |x| for (0..4) |c| {
+            const want = if (s[1] == s[3]) mid[(y * s[2] + x) * 4 + c] else slow.at(down, y, mid.ptr + x * 4 + c, s[2] * 4, s[1]);
+            try std.testing.expectEqual(want, got[(y * s[2] + x) * 4 + c]);
+        };
+    }
+}
+
 test "a picture whose long side is past max_ratio times its short one is refused" {
     try std.testing.expectError(error.ImageTooThin, fit(1, max_ratio + 1, 32));
     try std.testing.expectError(error.ImageTooThin, fit(10 * max_ratio + 1, 10, 32));
@@ -859,6 +991,43 @@ test "a picture's rows are known from its header, as many as its pixels then mak
         try std.testing.expectEqual(shown.w * shown.h / 1024, try declaredRows(png, 16));
     }
     try std.testing.expectError(error.ImageTooThin, declaredRows(try testPng(a, 1000, 1, 8, try zlibZeros(a, 1001)), 16));
+}
+
+test "the first stage's patches and positions are each patch's own, in merge order" {
+    const patch = 2;
+    const dim = 3;
+    const side = 5;
+    const gh = 6;
+    const gw = 4;
+    var prng = std.Random.DefaultPrng.init(9);
+    var px: [gh * patch * gw * patch * 4]u8 = undefined;
+    prng.random().bytes(&px);
+    var table: [side * side * dim]f32 = undefined;
+    for (&table) |*v| v.* = prng.random().float(f32);
+    var patches: [gh * gw * 3 * patch * patch]f16 = undefined;
+    var positions: [gh * gw * dim]f32 = undefined;
+    var prep = Prep{ .image = .{ .px = &px, .w = gw * patch, .h = gh * patch }, .gh = gh, .gw = gw, .patch = patch, .dim = dim, .table = &table, .side = side, .patches = &patches, .positions = &positions };
+    os.parallelFor(gh / 2, &prep, Prep.blocks);
+    var m: usize = 0;
+    for (0..gh / 2) |br| for (0..gw / 2) |bc| for (0..2) |r| for (0..2) |c| {
+        const row = 2 * br + r;
+        const col = 2 * bc + c;
+        for (0..3) |colour| for (0..patch) |y| for (0..patch) |x| {
+            const v: f32 = @floatFromInt(px[((row * patch + y) * gw * patch + col * patch + x) * 4 + colour]);
+            try std.testing.expectEqual(@as(f16, @floatCast(v / 127.5 - 1)), patches[(m * 3 * patch + colour * patch + y) * patch + x]);
+        };
+        // Bilinear between the four cells around, the corners on the corners.
+        const at = [2]f32{ @as(f32, @floatFromInt(row * (side - 1))) / (gh - 1), @as(f32, @floatFromInt(col * (side - 1))) / (gw - 1) };
+        for (0..dim) |d| {
+            var want: f32 = 0;
+            for (0..side) |ty| for (0..side) |tx| {
+                const near = @max(0, 1 - @abs(at[0] - @as(f32, @floatFromInt(ty)))) * @max(0, 1 - @abs(at[1] - @as(f32, @floatFromInt(tx))));
+                want += near * table[(ty * side + tx) * dim + d];
+            };
+            try std.testing.expectApproxEqAbs(want, positions[m * dim + d], 1e-5);
+        }
+        m += 1;
+    };
 }
 
 test "every picture becomes at least minRows rows" {
