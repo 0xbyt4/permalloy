@@ -378,7 +378,7 @@ test "the pre-tokenizer cuts text as the qwen4 split pattern does" {
         // Contractions, also in capitals, and the long s that folds to s.
         .{ "it's we'LL I'VE x'\u{17F}", "it|'s| we|'LL| I|'VE| x|'\u{17F}" },
         // Of two letters: both, or none.
-        .{ "we're I'll o'rly y'l", "we|'re| I|'ll| o|'rly| y|'l" },
+        .{ "we'rex I'llx o'rly y'l", "we|'re|x| I|'ll|x| o|'rly| y|'l" },
         // A space before a word stays with it; the last of several spaces goes with the next word.
         .{ "a   b", "a|  | b" },
         .{ "a   ", "a|   " },

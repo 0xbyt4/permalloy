@@ -649,13 +649,16 @@ test "a pack's n-gram table is the one named, else the one beside the model or a
     const folder = try std.fmt.allocPrintSentinel(arena, "{s}/ngram", .{dir}, 0);
     try std.testing.expectEqual(0, std.c.mkdir(folder, 0o755));
     const mine = try std.fmt.allocPrintSentinel(arena, "{s}/my-ngram.gguf", .{folder}, 0);
+    const notes = try std.fmt.allocPrintSentinel(arena, "{s}/ngram.txt", .{folder}, 0);
     const other = try std.fmt.allocPrintSentinel(arena, "{s}/other-ngram.gguf", .{folder}, 0);
     defer {
         _ = std.c.unlink(mine);
         _ = std.c.unlink(other);
+        _ = std.c.unlink(notes);
         _ = c.rmdir(folder);
     }
     try Files.put(mine, &.{}, "mine");
+    try Files.put(notes, &.{}, "notes");
     try Files.opens(split, null, "mine");
     try Files.put(other, &.{}, "other");
     try std.testing.expectError(error.SeveralFiles, File.openWithPle(a, split, null));

@@ -997,6 +997,10 @@ test "the DRY rule penalises the token that goes on with a long repeat of the th
         try std.testing.expectEqual(@as(usize, 1), all.hits(&(past ++ [_]u32{ 1, 2, 3, 4, 5, 6 }), &out));
         try std.testing.expectEqual(@as(f32, 4), out[0].by);
     }
+    // Only `open` given: from the last one on.
+    const since = Dry{ .multiplier = 1, .base = 2, .allowed = 4, .open = open };
+    try std.testing.expectEqual(@as(usize, 1), since.hits(&ids, &out));
+    try std.testing.expectEqual(@as(usize, 0), since.hits(&thought, &out));
     // Only `close` given: the whole text, until a `close` stands in it.
     const until = Dry{ .multiplier = 1, .base = 2, .allowed = 4, .close = close };
     try std.testing.expectEqual(@as(usize, 2), until.hits(&ids, &out));
