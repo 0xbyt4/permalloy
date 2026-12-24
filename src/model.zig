@@ -686,6 +686,9 @@ const chunk_step = 256;
 /// Bytes of scratch a chunk row takes at the longest default context (`Model.scratchBytes`, which a test holds this to),
 /// and the share of the GPU's working set the load aims to stay under: past it the machine swaps.
 const scratch_row_bytes = 682 << 10;
+/// What the fit reserves for a chunk row unless OPENMX_FIT_WHOLE is set: too little, but with the whole scratch counted a
+/// chunk gets fewer rows, and what that does to the reading of a prompt is not measured.
+const fit_row_bytes = 585 << 10;
 pub const working_set_share = 0.8;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
@@ -2521,7 +2524,7 @@ pub const Model = struct {
         if (md.dense_half) fitted.extra += md.denseHalfBound();
         const outside = fitted.extra;
         // What the scratch takes beside its rows, the logits of a wide round above all.
-        fitted.extra += try md.scratchBytes(0);
+        if (fitsWhole()) fitted.extra += try md.scratchBytes(0);
         if (ctx == null) md.fitCtx(fitted);
         md.fitChunkRows(fitted);
         md.fit = fit;
@@ -2944,6 +2947,15 @@ pub const Model = struct {
         return budget -| md.dev.currentAllocatedSize() -| fit.extra;
     }
 
+    /// OPENMX_FIT_WHOLE (bench): the context and the chunk are fitted to all that the scratch takes.
+    fn fitsWhole() bool {
+        return knob("OPENMX_FIT_WHOLE") != null;
+    }
+
+    fn fitRowBytes() usize {
+        return if (fitsWhole()) scratch_row_bytes else fit_row_bytes;
+    }
+
     /// Sets `ctx` to the longest that `fit.conversations` states of hold beside a chunk of `fit_chunk_rows`, in
     /// steps of 1024 tokens from `min_ctx` to `default_ctx`.
     fn fitCtx(md: *Model, fit: Fit) void {
@@ -2951,13 +2963,13 @@ pub const Model = struct {
         const fixed = State.bytes(md);
         md.ctx = 1024;
         const per_k = State.bytes(md) - fixed;
-        const each = (md.free(fit) -| fit_chunk_rows * scratch_row_bytes) / fit.conversations;
+        const each = (md.free(fit) -| fit_chunk_rows * fitRowBytes()) / fit.conversations;
         md.ctx = std.math.clamp((each -| fixed) / per_k * 1024, min_ctx, default_ctx);
     }
 
     /// Sets `chunk_rows` to what is left of the working set after the conversations' states.
     fn fitChunkRows(md: *Model, fit: Fit) void {
-        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / scratch_row_bytes;
+        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / fitRowBytes();
         md.chunk_rows = std.math.clamp(rows / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
     }
 
@@ -3052,7 +3064,7 @@ pub const Model = struct {
     const scratch_fixed = [_][]const u8{ "attn_part", "logits", "stats", "wh", "runs", "gdn_work", "kept_gdn", "kept_hist" };
 
     /// Bench: the bytes the scratch took, a chunk row's and the fixed part, beside what the fit reserves a row
-    /// (`scratch_row_bytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
+    /// (`fitRowBytes`). A row's bytes include the scores of the context (`scores`), so they grow with `ctx`.
     fn printScratch(md: *const Model) void {
         comptime for (scratch_fixed) |name| {
             if (!@hasField(Scratch, name)) @compileError("not a scratch buffer: " ++ name);
@@ -3068,7 +3080,7 @@ pub const Model = struct {
         }
         const r = md.chunk_rows;
         std.debug.print("scratch: {d} chunk rows, {d} MB: {d} KB a row ({d} KB of it scores at ctx {d}), {d} MB fixed; the fit reserves {d} KB a row\n", .{
-            r, (fixed + rows) >> 20, rows / r >> 10, md.scratch.scores.len() / r >> 10, md.ctx, fixed >> 20, scratch_row_bytes >> 10,
+            r, (fixed + rows) >> 20, rows / r >> 10, md.scratch.scores.len() / r >> 10, md.ctx, fixed >> 20, fitRowBytes() >> 10,
         });
     }
 
@@ -6574,7 +6586,7 @@ test "a projection for the output head's first stage is taken whole and for its 
     try std.testing.expectError(error.BadScreenFile, LowScreen.dimsOf(bytes, dim, vocab, own));
 }
 
-test "the memory fit reserves a chunk row what the scratch takes for it, and counts what does not grow with the rows" {
+test "the whole memory fit reserves a chunk row what the scratch takes for it, and it is off unless asked for" {
     var f = try testModelFile(&.{}, &.{});
     defer f.deinit();
     var md: Model = undefined;
@@ -6593,4 +6605,5 @@ test "the memory fit reserves a chunk row what the scratch takes for it, and cou
     const row = try md.scratchBytes(1) - fixed;
     try std.testing.expectEqual(fixed + 8192 * row, try md.scratchBytes(8192));
     try std.testing.expect(row <= scratch_row_bytes and row > scratch_row_bytes * 95 / 100);
+    try std.testing.expectEqual(@as(usize, 585 << 10), Model.fitRowBytes());
 }
