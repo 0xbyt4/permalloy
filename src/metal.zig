@@ -17,7 +17,6 @@ extern "IOKit" fn IOServiceGetMatchingService(main_port: u32, matching: ?*anyopa
 extern "IOKit" fn IORegistryEntryCreateCFProperty(entry: u32, key: Id, allocator: ?*anyopaque, options: u32) Id;
 extern "IOKit" fn IOObjectRelease(obj: u32) c_int;
 
-/// `[target sel:args...]` returning `R`. The selector is looked up once: a forward sends thousands.
 /// Now on the clock of a command buffer's `GPUStartTime` (mach_absolute_time, in seconds).
 pub fn hostSeconds() f64 {
     var ts: std.c.timespec = undefined;
@@ -25,6 +24,7 @@ pub fn hostSeconds() f64 {
     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
 }
 
+/// `[target sel:args...]` returning `R`. The selector is looked up once: a forward sends thousands.
 pub fn msg(comptime R: type, target: Id, comptime sel: [:0]const u8, args: anytype) R {
     // A type per selector: it captures `sel`, so Zig does not share it between them.
     const S = struct {
@@ -284,8 +284,10 @@ pub const Device = struct {
         self.blit("fillBuffer:range:value:", .{ b.id, @as(usize, 0), len, @as(u8, 0) });
     }
 
-    /// One blit, waited for.
+    /// One blit, waited for. None after one that failed, until `copyFailed` is asked: the caller throws all of them
+    /// away, and a GPU that does not answer would take `patience` over each of a conversation's marks.
     fn blit(self: Device, comptime sel: [:0]const u8, args: anytype) void {
+        if (blit_failed.load(.acquire)) return;
         const pool = Pool.open();
         defer pool.close();
         const cb = msg(Id, self.queue, "commandBuffer", .{});
@@ -650,4 +652,17 @@ test "a command buffer with a stamp still at zero has no times" {
     try std.testing.expectEqual(null, Times.of(393535.0, 0, 393535.4));
     try std.testing.expectEqual(null, Times.of(393535.0, 393535.1, 0));
     try std.testing.expectEqual(null, Times.of(0, 393535.1, 393535.4));
+}
+
+test "a copy after one that failed is not begun, and still counts as failed" {
+    // No device and no queue: a command buffer of theirs would be waited for until `patience` ran out.
+    const dev = Device{ .dev = null, .queue = null };
+    const none = Buffer{ .id = null };
+    blit_failed.store(true, .release);
+    const from = hostSeconds();
+    dev.copy(none, 0, none, 0, 16);
+    dev.zero(none, 16);
+    try std.testing.expect(hostSeconds() - from < 1);
+    try std.testing.expect(dev.copyFailed());
+    try std.testing.expect(!dev.copyFailed());
 }

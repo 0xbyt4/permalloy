@@ -2821,15 +2821,20 @@ pub const Model = struct {
         const file = if (knob("OPENMX_HEAD_FILE")) |v| std.mem.span(v) else try headPath(&buf_path, path);
         if (std.mem.eql(u8, file, "0")) return null;
         const patch = openHead(md.gpa, file, &md.file.tensors, mtp) catch |e| {
-            std.debug.print("draft head: the pack's own ({s})\n", .{switch (e) {
-                error.FileNotFound => "no trained head that can be opened beside the pack",
-                error.OtherPack => "the trained head beside it was made for another pack",
-                error.OutOfMemory => return e,
-                else => "the trained head beside it cannot be read",
-            }});
+            if (e == error.OutOfMemory) return e;
+            std.debug.print("draft head: the pack's own ({s})\n", .{whyNoHead(e)});
             return null;
         };
         return patch;
+    }
+
+    fn whyNoHead(e: anyerror) []const u8 {
+        return switch (e) {
+            // A sandbox may answer for a file that is not there as for one it does not let be read.
+            error.FileNotFound, error.AccessDenied => "no trained head that can be opened beside the pack",
+            error.OtherPack => "the trained head beside it was made for another pack",
+            else => "the trained head beside it cannot be read",
+        };
     }
 
     /// The trained head's matrices over the pack's.
@@ -6257,6 +6262,8 @@ test "a trained head's file stands beside the pack, under the pack's name" {
     try std.testing.expectEqualStrings("/m-00001-of-1/a.head", try Model.headPath(&buf, "/m-00001-of-1/a.gguf"));
     var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
     try std.testing.expectError(error.FileNotFound, Model.openHead(std.testing.allocator, "/nonexistent/a.head", &known, "blk.40."));
+    // Where a sandbox keeps the path shut, no one can tell whether there is a head: it is not called damaged.
+    try std.testing.expectEqualStrings(Model.whyNoHead(error.FileNotFound), Model.whyNoHead(error.AccessDenied));
 }
 
 test "steps that write other parts of one buffer run side by side, and what reads it waits for them all" {
