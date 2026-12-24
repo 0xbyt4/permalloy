@@ -1,6 +1,6 @@
 //! Buffers in plain memory in place of Metal's (src/gpu.zig), for the unit tests: they need no GPU, and leave a busy one
-//! alone. The engine's kernel code compiles against it, and a test that comes to run a kernel ends in
-//! error.NoGpu or a panic.
+//! alone. The engine's kernel code compiles against it. A kernel asked for is an empty pipeline, never compiled, and a
+//! test that comes to run one ends in a panic.
 const std = @import("std");
 const metal = @import("metal.zig");
 
@@ -99,13 +99,13 @@ pub const Device = struct {
     }
 
     pub fn library(_: Device, _: []const u8, _: []const Macro, _: usize, _: ?*[]const u8) !Id {
-        return error.NoGpu;
+        return null;
     }
 
     pub fn compileWide(_: Device, _: bool) void {}
 
-    pub fn pipeline(_: Device, _: Id, _: []const u8) !Pipeline {
-        return error.NoGpu;
+    pub fn pipeline(_: Device, _: Id, function: []const u8) !Pipeline {
+        return .{ .id = null, .name = function };
     }
 
     pub fn event(_: Device) !Event {

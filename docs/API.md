@@ -462,6 +462,7 @@ An image part is one of:
 - The URL must be a `data:` URL with `;base64,`. The server does not fetch `http` or `https` URLs.
 - The picture must be PNG, JPEG, WebP, GIF, HEIC (or HEIF) or BMP. The server reads the format from the
   bytes. The MIME type in the URL is not checked. Of a GIF, only the first frame is used.
+- A picture is turned upright as its EXIF orientation says. Its transparent parts are white.
 - The base64 text must have no line breaks or spaces.
 - One picture may be 16384 pixels on a side and 67,108,864 pixels in total at most.
 - The long side of a picture may be at most 200 times its short side.
@@ -483,8 +484,8 @@ and send it with `-d @request.json`.
 The server keeps the encoded rows of the last 32 pictures. A picture that comes again (the same bytes)
 is not encoded again. The kept rows take up to about 19 MB a picture (2,304 rows of 2,048 floats), so up to
 about 600 MB for 32 large pictures. A picture counts as many prompt tokens as it has rows. The fewest rows a picture can
-have depends on the vision tower. The server refuses a prompt that cannot fit the context even with that
-fewest number.
+have depends on the vision tower. The server counts the rows from the sizes that the files declare, and refuses a
+prompt that does not fit the context before it encodes any picture.
 
 Image errors (all `400`):
 
@@ -494,6 +495,7 @@ Image errors (all `400`):
 | ``an image must be a base64 `data:` URL of a picture ImageIO reads`` | Not a base64 `data:` URL, bad base64, or bytes ImageIO cannot decode. |
 | `a picture may be at most 16384 pixels on a side and 67108864 pixels in all` | The picture is too large. |
 | `a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP` | ImageIO knows the format, but the server does not take it (for example TIFF, TGA or camera RAW). |
+| `a picture's file is damaged or cut short` | A part of the file is missing or wrong. In a GIF or a WebP, damage that does not change the file's length can stay unseen. |
 | `a picture's long side may be at most 200 times its short side` | The picture is too thin. |
 | `a request may hold at most 32 pictures` | More than 32 pictures. |
 | `two pictures of this request share an image id: send them in separate requests` | Two different pictures in one request have the same 31-bit id (about one chance in 2^31 per pair). |
@@ -713,6 +715,7 @@ server took up the request. These lines say more when they apply:
 
 - `request <n>: waited <seconds> s for the requests before it`: one second or more.
 - `a request's client hung up while it waited, after <seconds> s`: the request never ran.
+- `request <n>: the client hung up before its pictures were encoded`.
 - `request <n>: the client hung up while its prompt was read, <a> of <b> tokens in`.
 - `a request was refused (<status>): <message>` and `a request failed (<status>): <message>`: the message is the one the
   client got. It never repeats what the request said. The refusals of a server that is busy or still loading are not

@@ -23,6 +23,7 @@ const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO re
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const collision = "two pictures of this request share an image id: send them in separate requests";
 const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on a side and {d} pixels in all", .{ vision.max_side, vision.max_decoded });
+const damaged = "a picture's file is damaged or cut short";
 const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
 const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
@@ -33,17 +34,20 @@ const no_endpoint = "no such endpoint: there are GET /health, GET /v1/models, PO
 /// The 500 of a request whose slot could not grow (`state.Cache.acquire`): what the slots hold stays.
 const no_room = "not enough memory for this conversation's length; the server keeps what it holds";
 
-/// The 400 for a request whose pictures `see` refused with `e`; null: `e` is the server's, not the request's.
+/// The 400 for a request whose pictures `look` or `see` refused with `e`; null: `e` is the server's (the GPU's, a
+/// kernel's, memory's), not the request's.
 fn refusal(e: anyerror) ?[]const u8 {
     return switch (e) {
-        error.OutOfMemory, error.GpuCommandFailed => null,
         error.NoVisionTower => no_tower,
         error.ImageTooLarge => too_large,
         error.UnsupportedImageFormat => bad_format,
+        error.DamagedImage => damaged,
         error.ImageTooThin => too_thin,
         error.TooManyImages => too_many,
         error.ImageIdCollision => collision,
-        else => bad_image,
+        error.PromptTooLong => "the prompt with its pictures is longer than the context (--ctx)",
+        error.BadImage, error.UnreadableImage, error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => bad_image,
+        else => null,
     };
 }
 
@@ -144,6 +148,9 @@ fn evictTo(kept: *std.ArrayList(model.Image), most: usize, now: u64, slots: anyt
 /// A request's picture: its bytes, their SHA-256 and the image id from it.
 const Picture = struct { bytes: []const u8, digest: [32]u8, id: u32 };
 
+/// A request's pictures and the rows they come to.
+const Shown = struct { pictures: []const Picture, rows: usize };
+
 /// The picture of a message part: a `data:` URL, or an object with one as `url`.
 fn picture(a: std.mem.Allocator, part: Value) !Picture {
     const url = string(part) orelse string(field(part, "url")) orelse return error.BadImage;
@@ -160,8 +167,9 @@ fn picture(a: std.mem.Allocator, part: Value) !Picture {
 
 /// Gives each of `pictures`, request `now`'s, its kept image in `kept` (allocated with `gpa`), `tower` embedding
 /// the new ones, and writes its row count to `rows`. `tower` is a `vision.Tower` or a stand-in with its `embed`;
-/// `slots` as `drop` takes. The kept images go back to `images_kept` after.
-fn place(gpa: std.mem.Allocator, kept: *std.ArrayList(model.Image), pictures: []const Picture, rows: []usize, now: u64, tower: anytype, slots: anytype) !void {
+/// `slots` as `drop` takes. The kept images go back to `images_kept` after. error.ClientGone: `client` (an
+/// `http.Conn`) left before all were embedded; those that were stay kept.
+fn place(gpa: std.mem.Allocator, kept: *std.ArrayList(model.Image), pictures: []const Picture, rows: []usize, now: u64, tower: anytype, slots: anytype, client: anytype) !void {
     // Back to `images_kept` whatever came of the request.
     defer evictTo(kept, images_kept, now, slots);
     // The request's kept pictures are its own before any is evicted: a new picture at an earlier pad must not
@@ -180,6 +188,7 @@ fn place(gpa: std.mem.Allocator, kept: *std.ArrayList(model.Image), pictures: []
             .reuse, .new => {},
         }
         const image = if (found == .reuse) &kept.items[found.reuse] else new: {
+            if (client.gone()) return error.ClientGone;
             const made = try tower.embed(std.heap.c_allocator, p.bytes);
             errdefer std.heap.c_allocator.free(made.rows);
             evictTo(kept, images_kept - 1, now, slots);
@@ -369,12 +378,19 @@ pub const Server = struct {
             if (images.items.len > images_kept) return fail(conn, a, 400, null, too_many);
             const least = leastTokens(ids.items.len, images.items.len, s.least_rows);
             if (least >= s.ctx) return fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is at least {d} tokens with its pictures, the context {d} (--ctx)", .{ least, s.ctx }));
-        } else if (ids.items.len >= self.md.ctx) return chatTooLong(conn, a, ids.items.len, self.md.ctx); // Not after a wait for the engine.
+        }
+
+        // Before the wait for the engine: a prompt that has no room, pictures and all, is refused at once.
+        const shown = self.look(a, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
+        const length = leastTokens(ids.items.len, shown.pictures.len, 0) + shown.rows;
+        if (length >= self.md.ctx) {
+            const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ length, self.md.ctx });
+            return fail(conn, a, 400, "context_length_exceeded", text);
+        }
 
         if (!self.wait(conn)) return;
         defer self.line.leave();
-        if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
-        if (ids.items.len >= self.md.ctx) return chatTooLong(conn, a, ids.items.len, self.md.ctx);
+        self.see(a, &ids, shown, conn) catch |e| return if (e == error.ClientGone) {} else if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
         var head: std.ArrayList(u8) = .empty;
         const created = os.unixTime();
         const id = replyId(created, self.requests);
@@ -511,8 +527,14 @@ pub const Server = struct {
             dry.close = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
         };
 
-        // Not after a wait for the engine.
-        if (pictures.len == 0 and ids.len >= self.md.ctx) return completionTooLong(conn, a, ids.len, self.md.ctx);
+        // As in /v1/chat/completions: before the wait for the engine.
+        const shown = self.look(a, pictures) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
+        const length = leastTokens(ids.len, shown.pictures.len, 0) + shown.rows;
+        if (length >= self.md.ctx) {
+            const text = try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ length, self.md.ctx });
+            return fail(conn, a, 400, "exceed_context_size_error", text);
+        }
+
         if (!self.wait(conn)) return;
         defer self.line.leave();
         // Each picture's `<|image_pad|>` becomes its rows, as in /v1/chat/completions: the prompt's length, cached
@@ -520,10 +542,9 @@ pub const Server = struct {
         var prompt: []const u32 = ids;
         if (pictures.len > 0) {
             var seen: std.ArrayList(u32) = .fromOwnedSlice(ids);
-            self.see(a, &seen, pictures) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
+            self.see(a, &seen, shown, conn) catch |e| return if (e == error.ClientGone) {} else if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
             prompt = seen.items;
         }
-        if (prompt.len >= self.md.ctx) return completionTooLong(conn, a, prompt.len, self.md.ctx);
         if (stream) conn.sseStart();
         var run = try self.start(a, prompt, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
@@ -615,18 +636,35 @@ pub const Server = struct {
         }
     }
 
-    /// Puts each image's tokens where `ids` has its `<|image_pad|>`: `images` are the prompt's, in order, as their
-    /// message parts give them (a `data:` URL, or an object with one as `url`). An image's rows are the tower's
-    /// work once, while the model keeps them.
-    fn see(self: *Server, a: std.mem.Allocator, ids: *std.ArrayList(u32), images: []const Value) !void {
+    /// The pictures `images` are, in prompt order, as their message parts give them (a `data:` URL, or an object with
+    /// one as `url`), and the rows they come to, from the sizes their files declare. No GPU and no engine lock: a
+    /// request that cannot be served is refused before any of its pictures is embedded.
+    fn look(self: *Server, a: std.mem.Allocator, images: []const Value) !Shown {
+        if (images.len == 0) return .{ .pictures = &.{}, .rows = 0 };
         const tower = self.tower orelse return error.NoVisionTower;
         // The callers refuse more first; a request never needs more images at once than are kept.
         if (images.len > images_kept) return error.TooManyImages;
-        if (std.mem.countScalar(u32, ids.items, self.md.image_pad) != images.len) return error.BadImage;
         const pictures = try a.alloc(Picture, images.len);
-        for (images, pictures) |image, *p| p.* = try picture(a, image);
-        const rows = try a.alloc(usize, images.len);
-        try place(self.md.gpa, &self.md.images, pictures, rows, self.requests, tower, &self.cache);
+        var rows: usize = 0;
+        for (images, pictures) |image, *p| {
+            p.* = try picture(a, image);
+            rows += try tower.rowsOf(p.bytes);
+        }
+        return .{ .pictures = pictures, .rows = rows };
+    }
+
+    /// Puts each picture's tokens where `ids` has its `<|image_pad|>`. A picture's rows are the tower's work once,
+    /// while the model keeps them. error.ClientGone as `place` says.
+    fn see(self: *Server, a: std.mem.Allocator, ids: *std.ArrayList(u32), shown: Shown, conn: *http.Conn) !void {
+        const pictures = shown.pictures;
+        if (pictures.len == 0) return;
+        const tower = self.tower orelse return error.NoVisionTower;
+        if (std.mem.countScalar(u32, ids.items, self.md.image_pad) != pictures.len) return error.BadImage;
+        const rows = try a.alloc(usize, pictures.len);
+        place(self.md.gpa, &self.md.images, pictures, rows, self.requests, tower, &self.cache, conn) catch |e| {
+            if (e == error.ClientGone) std.debug.print("request {d}: the client hung up before its pictures were encoded\n", .{self.requests});
+            return e;
+        };
         const prompt = try a.dupe(u32, ids.items);
         ids.clearRetainingCapacity();
         var next: usize = 0;
@@ -638,6 +676,8 @@ pub const Server = struct {
             try ids.appendNTimes(a, pictures[next].id, rows[next]);
             next += 1;
         }
+        // `look`'s callers have refused what does not fit, by the sizes the files declare; the pixels have the last word.
+        if (ids.items.len >= self.md.ctx) return error.PromptTooLong;
     }
 
     /// Runs the prompt `ids` in the slot that holds the most of it, for a reply `sampler` picks the tokens of.
@@ -1266,15 +1306,6 @@ fn messageFault(a: std.mem.Allocator, tok: *const Tokenizer, messages: []const V
     };
 }
 
-/// The 400 of a prompt of `n` tokens that the context has no room for.
-fn chatTooLong(conn: *http.Conn, a: std.mem.Allocator, n: usize, ctx: usize) !void {
-    fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ n, ctx }));
-}
-
-fn completionTooLong(conn: *http.Conn, a: std.mem.Allocator, n: usize, ctx: usize) !void {
-    fail(conn, a, 400, "exceed_context_size_error", try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ n, ctx }));
-}
-
 /// A JSON value that asks for something: not absent, not an empty string or list.
 fn nonEmpty(v: ?Value) bool {
     return switch (v orelse return false) {
@@ -1699,10 +1730,12 @@ test "a picture refused for its size, or as unreadable, is a 400; the server's o
     try std.testing.expectEqualStrings("a picture may be at most 16384 pixels on a side and 67108864 pixels in all", too_large);
     try std.testing.expectEqualStrings(bad_image, refusal(error.UnreadableImage).?);
     try std.testing.expectEqualStrings(bad_format, refusal(error.UnsupportedImageFormat).?);
+    try std.testing.expectEqualStrings(damaged, refusal(error.DamagedImage).?);
     try std.testing.expectEqualStrings(too_thin, refusal(error.ImageTooThin).?);
     try std.testing.expectEqualStrings(no_tower, refusal(error.NoVisionTower).?);
     try std.testing.expect(refusal(error.OutOfMemory) == null);
-    try std.testing.expect(refusal(error.GpuCommandFailed) == null);
+    try std.testing.expectEqualStrings(bad_image, refusal(error.InvalidPadding).?);
+    for ([_]anyerror{ error.OutOfMemory, error.GpuCommandFailed, error.GpuTimeout, error.KernelCompileFailed }) |e| try std.testing.expect(refusal(e) == null);
 }
 
 test "/completion takes at most images_kept pictures, and refuses a prompt the smallest pictures could not fit" {
@@ -1823,6 +1856,16 @@ const TestTower = struct {
     }
 };
 
+/// A stand-in for the connection: its client is there the first `stays` times it is asked.
+const TestClient = struct {
+    stays: usize = 1000,
+    asked: usize = 0,
+    fn gone(c: *TestClient) bool {
+        c.asked += 1;
+        return c.asked > c.stays;
+    }
+};
+
 fn testPicture(name: []const u8) Picture {
     var p: Picture = .{ .bytes = name, .digest = undefined, .id = undefined };
     std.crypto.hash.sha2.Sha256.hash(name, &p.digest, .{});
@@ -1850,7 +1893,8 @@ test "a request's kept picture at a later pad is not evicted for a new picture a
     const pictures = [_]Picture{ testPicture("new picture"), old };
     var rows: [2]usize = undefined;
     var tower: TestTower = .{};
-    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 1, &tower, &slots);
+    var client: TestClient = .{};
+    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 1, &tower, &slots, &client);
     try std.testing.expectEqual(@as(usize, 1), tower.runs);
     try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, &rows);
     try std.testing.expectEqual(@as(usize, images_kept), kept.items.len);
@@ -1859,9 +1903,17 @@ test "a request's kept picture at a later pad is not evicted for a new picture a
     try std.testing.expectEqualSlices(u32, &.{testPicture(&names[1]).id}, slots.ids.items);
     for (kept.items) |image| if (image.id == old.id or image.id == pictures[0].id) try std.testing.expectEqual(@as(u64, images_kept + 1), image.used);
     // The same request again: nothing is embedded or evicted.
-    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 2, &tower, &slots);
+    try place(std.testing.allocator, &kept, &pictures, &rows, images_kept + 2, &tower, &slots, &client);
     try std.testing.expectEqual(@as(usize, 1), tower.runs);
     try std.testing.expectEqual(@as(usize, 1), slots.ids.items.len);
+    // A client that leaves after the first of two new pictures: the second is not embedded, the first stays kept.
+    const more = [_]Picture{ testPicture("third"), testPicture("fourth") };
+    client.asked = 0;
+    client.stays = 1;
+    try std.testing.expectError(error.ClientGone, place(std.testing.allocator, &kept, &more, &rows, images_kept + 3, &tower, &slots, &client));
+    try std.testing.expectEqual(@as(usize, 2), tower.runs);
+    try std.testing.expect(admit(kept.items, more[0].id, &more[0].digest, more[0].bytes.len, 0) == .reuse);
+    try std.testing.expect(admit(kept.items, more[1].id, &more[1].digest, more[1].bytes.len, 0) == .new);
 }
 
 test "the penalties of a prompt with pictures read its text tokens alone, as the same prompt without them" {

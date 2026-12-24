@@ -41,6 +41,12 @@ extern "c" fn CFDictionaryGetValue(dict: ?*anyopaque, key: ?*const anyopaque) ?*
 extern "c" fn CFNumberGetValue(number: ?*anyopaque, kind: isize, out: *i64) bool;
 extern "c" const kCGImagePropertyPixelWidth: ?*const anyopaque;
 extern "c" const kCGImagePropertyPixelHeight: ?*const anyopaque;
+extern "c" const kCGImagePropertyOrientation: ?*const anyopaque;
+extern "c" fn CGImageSourceGetStatusAtIndex(source: ?*anyopaque, index: usize) i32;
+extern "c" fn CGImageGetDataProvider(image: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGDataProviderCopyData(provider: ?*anyopaque) ?*anyopaque;
+/// CGImageSourceStatus kCGImageStatusComplete.
+const image_complete = 0;
 /// CFNumberType kCFNumberSInt64Type.
 const cf_sint64 = 4;
 extern "c" fn CGImageGetWidth(image: ?*anyopaque) usize;
@@ -52,8 +58,9 @@ extern "c" fn CGContextFillRect(ctx: ?*anyopaque, rect: Rect) void;
 extern "c" fn CGContextDrawImage(ctx: ?*anyopaque, rect: Rect, image: ?*anyopaque) void;
 const Rect = extern struct { x: f64 = 0, y: f64 = 0, w: f64, h: f64 };
 
-/// Pixels of four bytes, red, green, blue and one unused, row by row from the top.
-const Pixels = struct { px: []u8, w: usize, h: usize };
+/// Pixels of four bytes, red, green, blue and one unused, row by row from the top. `turn`: the way they lie, as
+/// EXIF's orientation counts it (1: upright); a camera stores a picture as its sensor was held.
+const Pixels = struct { px: []u8, w: usize, h: usize, turn: u8 = 1 };
 
 /// kernels/vision.h `Grid`.
 const Grid = extern struct { rows: u32, gw: u32 };
@@ -101,12 +108,7 @@ pub const Tower = struct {
     pub fn load(gpa: std.mem.Allocator, dev: metal.Device, ker: *kernels.Kernels, path: []const u8, width: usize) !*Tower {
         var file = try gguf.File.open(gpa, path);
         errdefer file.deinit();
-        const p = "clip.vision.";
-        const mean = file.getArray(p ++ "image_mean") orelse return error.UnsupportedTower;
-        const scale = file.getArray(p ++ "image_std") orelse return error.UnsupportedTower;
-        // What the code below assumes of it: Qwen's merger over 2 x 2 patches, and pixels scaled to -1..1.
-        if (!std.mem.eql(u8, file.getString("clip.projector_type") orelse "", "qwen3vl_merger") or file.getInt(p ++ "spatial_merge_size") != 2 or
-            file.getInt(p ++ "projection_dim") != @as(i64, @intCast(width)) or mean.float(0) != 0.5 or scale.float(0) != 0.5 or file.firstUnsupportedTensor() != null) return error.UnsupportedTower;
+        const shape = try shapeOf(&file, width);
         const t = try gpa.create(Tower);
         t.* = .{
             .gpa = gpa,
@@ -115,19 +117,35 @@ pub const Tower = struct {
             .file = file,
             .params = undefined,
             .table = undefined,
-            .side = undefined,
+            .side = shape.side,
             .ctl = try dev.buffer(@sizeOf(model.Ctl)),
-            .blocks = @intCast(file.getInt(p ++ "block_count") orelse return error.UnsupportedTower),
-            .dim = @intCast(file.getInt(p ++ "embedding_length") orelse return error.UnsupportedTower),
-            .heads = @intCast(file.getInt(p ++ "attention.head_count") orelse return error.UnsupportedTower),
-            .patch = @intCast(file.getInt(p ++ "patch_size") orelse return error.UnsupportedTower),
+            .blocks = shape.blocks,
+            .dim = shape.dim,
+            .heads = shape.heads,
+            .patch = shape.patch,
             .out = width,
         };
         try t.wrap();
-        // A first image now rather than in a request: the kernels compile on first use.
-        var gray: [64 * 64 * 4]u8 = @splat(128);
-        scratch.free((try t.run(scratch, .{ .px = &gray, .w = 64, .h = 64 })).rows);
+        try t.compile();
+        // A first image now rather than in a request.
+        const gray = try fit(64, 64, 2 * t.patch);
+        const px = try scratch.alloc(u8, gray[0] * gray[1] * 4);
+        defer scratch.free(px);
+        @memset(px, 128);
+        scratch.free((try t.run(scratch, .{ .px = px, .w = gray[1], .h = gray[0] })).rows);
         return t;
+    }
+
+    /// Compiles the kernels of an image, side by side.
+    fn compile(t: *Tower) !void {
+        const none = Work{ .x = t.ctl, .h = t.ctl, .qkv = t.ctl, .heads = t.ctl, .hidden = t.ctl, .grid = .{ .rows = 4, .gw = 2 } };
+        t.ker.list();
+        // The blocks are alike: the patch embedding, one of them and the merger ask for every kernel.
+        for ([_]usize{ 0, 1, t.blocks + 1 }) |stage| t.encode(null, stage, none) catch |e| {
+            t.ker.compileListed() catch {};
+            return e;
+        };
+        try t.ker.compileListed();
     }
 
     /// The file's tensors as the kernels take them.
@@ -157,7 +175,6 @@ pub const Tower = struct {
             } else if (std.mem.eql(u8, name, "v.position_embd.weight")) {
                 t.table = try gpa.alloc(f32, n);
                 try quants.dequantize(ten.ty, ten.data, t.table);
-                t.side = std.math.sqrt(n / t.dim);
             } else if (std.mem.startsWith(u8, name, stem)) {
                 if (n != t.dim * k) return error.UnsupportedTower;
                 try quants.dequantize(ten.ty, ten.data, kernel[@intFromBool(name.len > stem.len) * n ..][0..n]);
@@ -183,25 +200,31 @@ pub const Tower = struct {
         return minRows(t.patch);
     }
 
+    /// The rows `embed` makes of the picture in `bytes`, from the size its file declares: nothing is decoded.
+    pub fn rowsOf(t: *const Tower, bytes: []const u8) !usize {
+        return declaredRows(bytes, t.patch);
+    }
+
     /// The image in `bytes`, of any format ImageIO reads, as the trunk's rows, which are `a`'s.
     pub fn embed(t: *Tower, a: std.mem.Allocator, bytes: []const u8) !Rows {
         const clock = os.nowNs();
         const image = try decode(bytes);
-        defer scratch.free(image.px);
-        const rows = try t.run(a, image);
+        // The file's pixels, up to 256 MiB, go before the GPU starts.
+        const sized = fitted(image, 2 * t.patch);
+        scratch.free(image.px);
+        const shown = try upright(try sized);
+        defer scratch.free(shown.px);
+        const rows = try t.run(a, shown);
         std.debug.print("image: {d} x {d}, {d} tokens in {d:.0} ms\n", .{ image.w, image.h, rows.gh * rows.gw, os.msSince(clock) });
         return rows;
     }
 
+    /// `image`, upright and of a size `fit` gives.
     fn run(t: *Tower, a: std.mem.Allocator, image: Pixels) !Rows {
-        const size = try fit(image.h, image.w, 2 * t.patch);
-        const px = try resize(image, size[1], size[0]);
-        defer scratch.free(px);
-        // The grid in patches, and the patches in merge order.
-        const gh = size[0] / t.patch;
-        const gw = size[1] / t.patch;
+        // The grid in patches.
+        const gh = image.h / t.patch;
+        const gw = image.w / t.patch;
         const n = gh * gw;
-        const k = 3 * t.patch * t.patch;
         const x = try t.dev.buffer(n * t.dim * 4);
         defer x.deinit();
         const h = try t.dev.buffer(n * t.dim * 2);
@@ -213,26 +236,8 @@ pub const Tower = struct {
         const hidden = try t.dev.buffer(n * @max((try t.weight("v.blk.0.", "ffn_up")).n, t.dim) * 2);
         defer hidden.deinit();
 
-        const patches = h.as(f16);
-        const positions = x.as(f32);
-        for (0..n) |m| {
-            const row = m / 4 / (gw / 2) * 2 + m % 4 / 2;
-            const col = m / 4 % (gw / 2) * 2 + m % 2;
-            for (0..3) |c| for (0..t.patch) |y| for (0..t.patch) |i| {
-                const v: f32 = @floatFromInt(px[((row * t.patch + y) * size[1] + col * t.patch + i) * 4 + c]);
-                patches[m * k + (c * t.patch + y) * t.patch + i] = @floatCast(v / 127.5 - 1);
-            };
-            // The patch's learned position: the table's grid stretched over the image's, corner on corner.
-            const top, const down = along(row, gh, t.side);
-            const left, const right = along(col, gw, t.side);
-            const cell = positions[m * t.dim ..][0..t.dim];
-            @memset(cell, 0);
-            for ([_]usize{ top, @min(top + 1, t.side - 1) }, [_]f32{ 1 - down, down }) |ty, wy| {
-                for ([_]usize{ left, @min(left + 1, t.side - 1) }, [_]f32{ 1 - right, right }) |tx, wx| {
-                    for (cell, t.table[(ty * t.side + tx) * t.dim ..][0..t.dim]) |*to, from| to.* += wy * wx * from;
-                }
-            }
-        }
+        var prep = Prep{ .image = image, .gw = gw, .gh = gh, .patch = t.patch, .dim = t.dim, .table = t.table, .side = t.side, .patches = h.as(f16), .positions = x.as(f32) };
+        os.parallelFor(gh / 2, &prep, Prep.blocks);
 
         const pool = metal.Pool.open();
         defer pool.close();
@@ -250,8 +255,9 @@ pub const Tower = struct {
         return .{ .gh = @intCast(gh / 2), .gw = @intCast(gw / 2), .rows = try a.dupe(f32, x.as(f32)[0 .. n / 4 * t.out]) };
     }
 
-    /// Stage 0: the patch embedding, onto the positions. The last: the merger. Between them, the blocks.
-    fn encode(t: *const Tower, cmds: metal.Commands, stage: usize, w: Work) !void {
+    /// Stage 0: the patch embedding, onto the positions. The last: the merger. Between them, the blocks. No `cmds`:
+    /// the stage only asks for its kernels.
+    fn encode(t: *const Tower, cmds: ?metal.Commands, stage: usize, w: Work) !void {
         if (stage == 0) return t.linear(cmds, "v.", "patch_embd", w.h, w.x, .bias_add, false, 4);
         if (stage > t.blocks) {
             // Four patches' rows in a line are one row of four times the width.
@@ -266,9 +272,9 @@ pub const Tower = struct {
         try t.linear(cmds, block, "attn_qkv", w.h, w.qkv, .bias, true, 4);
         const grid: metal.Arg = .{ .bytes = std.mem.asBytes(&w.grid) };
         const rope = try t.ker.get("vis_rope", &head);
-        try cmds.launch(kernels.Launch{ .pipeline = rope, .groups = .{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .group = .{ 64, 1, 1 } }, &.{ .of(w.qkv), .of(w.heads), grid });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = rope, .groups = .{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .group = .{ 64, 1, 1 } }, &.{ .of(w.qkv), .of(w.heads), grid });
         const attn = try t.ker.get("vis_attn", &(head ++ [_]kernels.Macro{ .{ .name = "TM", .value = attn_rows }, .{ .name = "TN", .value = attn_keys }, .{ .name = "SGS", .value = attn_simdgroups } }));
-        try cmds.launch(kernels.Launch{ .pipeline = attn, .groups = .{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .group = .{ 32 * attn_simdgroups, 1, 1 } }, &.{ .of(w.heads), .of(w.h), grid });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = attn, .groups = .{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .group = .{ 32 * attn_simdgroups, 1, 1 } }, &.{ .of(w.heads), .of(w.h), grid });
         try t.linear(cmds, block, "attn_out", w.h, w.x, .bias_add, false, 4);
         try t.norm(cmds, block, "ln2", w);
         try t.linear(cmds, block, "ffn_up", w.h, w.hidden, .gelu, true, 4);
@@ -287,17 +293,127 @@ pub const Tower = struct {
     }
 
     /// out = act(in w^T + b) for the linear `block``leaf`, `per` rows a token (kernels/gemm.metal).
-    fn linear(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
+    fn linear(t: *const Tower, cmds: ?metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
         const w = try t.weight(block, leaf);
         var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
         l.groups[1] = std.math.divCeil(usize, t.ctl.as(model.Ctl)[0].n * per, kernels.gemmRows(w.k)) catch unreachable;
-        try cmds.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
+        if (cmds) |c| try c.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
     }
 
     /// h = the layer norm `block``leaf` of the streams, as halfs (kernels/vis_norm.metal).
-    fn norm(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
+    fn norm(t: *const Tower, cmds: ?metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
         const p = try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }});
-        try cmds.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
+    }
+};
+
+const Shape = struct { blocks: usize, dim: usize, heads: usize, patch: usize, side: usize };
+
+/// The tower in `file`, for a trunk `width` wide, where it is one that this code runs. Qwen's other models have
+/// mmproj files much like it: Qwen3-VL's tower feeds the trunk's first layers too (`deepstack`), which would be left out.
+fn shapeOf(file: *const gguf.File, width: usize) !Shape {
+    const p = "clip.vision.";
+    const mean = file.getArray(p ++ "image_mean") orelse return error.UnsupportedTower;
+    const scale = file.getArray(p ++ "image_std") orelse return error.UnsupportedTower;
+    // What the tower's code assumes: Qwen's merger over 2 x 2 patches, and pixels scaled to -1..1.
+    if (!std.mem.eql(u8, file.getString("clip.projector_type") orelse "", "qwen3vl_merger") or file.getInt(p ++ "spatial_merge_size") != 2 or
+        file.getInt(p ++ "projection_dim") != @as(i64, @intCast(width)) or file.firstUnsupportedTensor() != null) return error.UnsupportedTower;
+    for (0..3) |c| if (mean.float(c) != 0.5 or scale.float(c) != 0.5) return error.UnsupportedTower;
+    for (file.tensors.keys()) |name| if (std.mem.startsWith(u8, name, "v.deepstack.")) return error.UnsupportedTower;
+    var s: Shape = undefined;
+    inline for (.{ "blocks", "dim", "heads", "patch" }, .{ "block_count", "embedding_length", "attention.head_count", "patch_size" }) |to, key| {
+        const n = file.getInt(p ++ key) orelse return error.UnsupportedTower;
+        if (n <= 0 or n > 1 << 16) return error.UnsupportedTower;
+        @field(s, to) = @intCast(n);
+    }
+    // The attention's multiply (kernels/vis_attn.metal) makes columns in eights.
+    if (s.dim % s.heads != 0 or s.dim / s.heads % 8 != 0 or s.patch > 128) return error.UnsupportedTower;
+    const table = file.tensors.get("v.position_embd.weight") orelse return error.MissingTensor;
+    s.side = std.math.sqrt(table.elems() / s.dim);
+    if (s.side == 0 or table.elems() != s.side * s.side * s.dim) return error.UnsupportedTower;
+    // `wrap` binds the one file; the kernels take a weight's shape from here and read past one that is smaller.
+    if (file.maps.len > 1) return error.UnsupportedTower;
+    const stem = 3 * s.patch * s.patch;
+    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |name| {
+        if ((file.tensors.get(name) orelse return error.MissingTensor).elems() != stem * s.dim) return error.UnsupportedTower;
+    }
+    try vector(file, "v.patch_embd.bias", s.dim);
+    var buf: [48]u8 = undefined;
+    const hidden = try linearShape(file, "v.blk.0.ffn_up", s.dim, null);
+    for (0..s.blocks) |b| {
+        for ([_][]const u8{ "ln1.weight", "ln1.bias", "ln2.weight", "ln2.bias" }) |leaf| try vector(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), s.dim);
+        for ([_][]const u8{ "attn_qkv", "attn_out", "ffn_up", "ffn_down" }, [_][2]usize{ .{ s.dim, 3 * s.dim }, .{ s.dim, s.dim }, .{ s.dim, hidden }, .{ hidden, s.dim } }) |leaf, want| {
+            _ = try linearShape(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), want[0], want[1]);
+        }
+    }
+    for ([_][]const u8{ "v.post_ln.weight", "v.post_ln.bias" }) |name| try vector(file, name, s.dim);
+    const merged = try linearShape(file, "mm.0", 4 * s.dim, null);
+    // The merger's hidden rows, one of four patches, lie where the blocks' do.
+    if (merged > 4 * @max(hidden, s.dim)) return error.UnsupportedTower;
+    _ = try linearShape(file, "mm.2", merged, width);
+    return s;
+}
+
+/// The outputs of the linear `name`: a weight of rows `k` wide, `n` of them if given, and as many biases.
+fn linearShape(file: *const gguf.File, name: []const u8, k: usize, n: ?usize) !usize {
+    var buf: [64]u8 = undefined;
+    const w = file.tensors.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse return error.MissingTensor;
+    if (w.n_dims != 2 or w.dims[0] != k or (n != null and w.dims[1] != n.?)) return error.UnsupportedTower;
+    const outs = std.math.cast(usize, w.dims[1]) orelse return error.UnsupportedTower;
+    try vector(file, try std.fmt.bufPrint(&buf, "{s}.bias", .{name}), outs);
+    return outs;
+}
+
+fn vector(file: *const gguf.File, name: []const u8, n: usize) !void {
+    const v = file.tensors.get(name) orelse return error.MissingTensor;
+    if (v.n_dims != 1 or v.dims[0] != n) return error.UnsupportedTower;
+}
+
+/// What the tower's first stage reads of an image: its patches' pixels, scaled to -1..1, and their learned positions.
+const Prep = struct {
+    image: Pixels,
+    /// The grid in patches, which lie in merge order.
+    gh: usize,
+    gw: usize,
+    patch: usize,
+    dim: usize,
+    table: []const f32,
+    side: usize,
+    patches: []f16,
+    positions: []f32,
+
+    /// A pixel's byte as the tower takes it.
+    const scaled = scaled: {
+        var all: [256]f16 = undefined;
+        for (&all, 0..) |*to, v| to.* = @floatCast(@as(f32, @floatFromInt(v)) / 127.5 - 1);
+        break :scaled all;
+    };
+
+    /// The patches of row `b` of the 2 x 2 blocks.
+    fn blocks(ctx: ?*anyopaque, b: usize) callconv(.c) void {
+        const p: *const Prep = @ptrCast(@alignCast(ctx));
+        const k = 3 * p.patch * p.patch;
+        for (2 * b * p.gw..2 * (b + 1) * p.gw) |m| {
+            const row = 2 * b + m % 4 / 2;
+            const col = m / 4 % (p.gw / 2) * 2 + m % 2;
+            const patch = p.patches[m * k ..][0..k];
+            for (0..p.patch) |y| {
+                const line = std.mem.bytesAsSlice([4]u8, p.image.px)[(row * p.patch + y) * p.image.w + col * p.patch ..][0..p.patch];
+                for (0..3) |c| for (patch[(c * p.patch + y) * p.patch ..][0..p.patch], line) |*to, px| {
+                    to.* = scaled[px[c]];
+                };
+            }
+            // The patch's learned position: the table's grid stretched over the image's, corner on corner.
+            const top, const down = along(row, p.gh, p.side);
+            const left, const right = along(col, p.gw, p.side);
+            const cell = p.positions[m * p.dim ..][0..p.dim];
+            @memset(cell, 0);
+            for ([_]usize{ top, @min(top + 1, p.side - 1) }, [_]f32{ 1 - down, down }) |ty, wy| {
+                for ([_]usize{ left, @min(left + 1, p.side - 1) }, [_]f32{ 1 - right, right }) |tx, wx| {
+                    for (cell, p.table[(ty * p.side + tx) * p.dim ..][0..p.dim]) |*to, from| to.* += wy * wx * from;
+                }
+            }
+        }
     }
 };
 
@@ -309,14 +425,56 @@ fn along(i: usize, n: usize, side: usize) struct { usize, f32 } {
     return .{ @intFromFloat(at), at - @floor(at) };
 }
 
-/// The image over white, as wide and tall as its file has it.
+fn declaredRows(bytes: []const u8, patch: usize) !usize {
+    const source = try sourceOf(bytes);
+    defer CFRelease(source);
+    const size = try declaredSize(source);
+    const to = try fit(size[1], size[0], 2 * patch);
+    return to[0] * to[1] / (4 * patch * patch);
+}
+
+/// `image` at the size `fit` gives it.
+fn fitted(image: Pixels, unit: usize) !Pixels {
+    const size = try fit(image.h, image.w, unit);
+    return .{ .px = try resize(image, size[1], size[0]), .w = size[1], .h = size[0], .turn = image.turn };
+}
+
+/// `image` turned upright; its pixels, `scratch`'s, are freed or given back.
+fn upright(image: Pixels) !Pixels {
+    if (image.turn == 1) return image;
+    defer scratch.free(image.px);
+    const from = std.mem.bytesAsSlice([4]u8, image.px);
+    const px = try scratch.alloc(u8, image.px.len);
+    const right = image.w - 1;
+    const low = image.h - 1;
+    // From 5 on the picture lies on its side.
+    const w, const h = if (image.turn >= 5) .{ image.h, image.w } else .{ image.w, image.h };
+    for (std.mem.bytesAsSlice([4]u8, px), 0..) |*to, i| {
+        const x = i % w;
+        const y = i / w;
+        const at: [2]usize = switch (image.turn) {
+            2 => .{ right - x, y },
+            3 => .{ right - x, low - y },
+            4 => .{ x, low - y },
+            5 => .{ y, x },
+            6 => .{ y, low - x },
+            7 => .{ right - y, low - x },
+            8 => .{ right - y, x },
+            else => unreachable,
+        };
+        to.* = from[at[1] * image.w + at[0]];
+    }
+    return .{ .px = px, .w = w, .h = h };
+}
+
+/// The image over white, as wide and tall as its file has it, not turned yet. A file that is damaged or cut short is
+/// refused: ImageIO draws what it can of one, and the model would take the gray, black or white rest for the picture.
 fn decode(bytes: []const u8) !Pixels {
-    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
-    defer CFRelease(data);
-    const source = CGImageSourceCreateWithData(data, null) orelse return error.UnreadableImage;
+    const source = try sourceOf(bytes);
     defer CFRelease(source);
     const image = try firstImage(source);
     defer CFRelease(image);
+    if (!whole(bytes)) return error.DamagedImage;
     // The image's own size too: it sets the bitmap's.
     const w, const h = try imageSize(image);
     const px = try scratch.alloc(u8, w * h * 4);
@@ -330,7 +488,84 @@ fn decode(bytes: []const u8) !Pixels {
     CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
     CGContextFillRect(ctx, all);
     CGContextDrawImage(ctx, all, image);
-    return .{ .px = px, .w = w, .h = h };
+    // Known once the pixels are decoded, for a JPEG.
+    if (CGImageSourceGetStatusAtIndex(source, 0) != image_complete) return error.DamagedImage;
+    // Nothing is drawn of a damaged HEIC: an all-white picture is asked for its pixels, and a damaged one has none.
+    if (std.mem.allEqual(u32, @alignCast(std.mem.bytesAsSlice(u32, px)), std.mem.bytesToValue(u32, px[0..4])))
+        CFRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)) orelse return error.DamagedImage);
+    return .{ .px = px, .w = w, .h = h, .turn = orientation(source) };
+}
+
+/// The way the first image of `source` lies (`Pixels.turn`); upright where its file does not say or says nonsense.
+fn orientation(source: ?*anyopaque) u8 {
+    const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return 1;
+    defer CFRelease(props);
+    var n: i64 = 1;
+    const v = CFDictionaryGetValue(props, kCGImagePropertyOrientation) orelse return 1;
+    return if (CFNumberGetValue(v, cf_sint64, &n) and n >= 1 and n <= 8) @intCast(n) else 1;
+}
+
+/// PNG's checksum by the processor's own instructions (every Apple Silicon Mac's): `std.hash.Crc32` took 70 ms over a
+/// screenshot of 12 MB, as long as the decoding.
+fn crc32(bytes: []const u8) u32 {
+    var c: u32 = 0xFFFFFFFF;
+    var rest = bytes;
+    while (rest.len >= 8) : (rest = rest[8..]) {
+        c = asm ("crc32x %[out:w], %[in:w], %[data]"
+            : [out] "=r" (-> u32),
+            : [in] "r" (c),
+              [data] "r" (std.mem.readInt(u64, rest[0..8], .little)),
+        );
+    }
+    for (rest) |b| c = asm ("crc32b %[out:w], %[in:w], %[data:w]"
+        : [out] "=r" (-> u32),
+        : [in] "r" (c),
+          [data] "r" (@as(u32, b)),
+    );
+    return ~c;
+}
+
+test "crc32 is PNG's" {
+    var bytes: [100]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(2);
+    prng.random().bytes(&bytes);
+    for (0..bytes.len + 1) |n| try std.testing.expectEqual(std.hash.Crc32.hash(bytes[0..n]), crc32(bytes[0..n]));
+}
+
+/// Whether the PNG or BMP `bytes` hold all their picture, which ImageIO does not tell: every critical chunk of a PNG up
+/// to its end chunk whole and with the right sum, every row of an uncompressed BMP there. True of the other formats.
+fn whole(bytes: []const u8) bool {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) {
+        var rest = bytes[8..];
+        while (rest.len >= 8) {
+            const len = std.mem.readInt(u32, rest[0..4], .big);
+            if (std.mem.eql(u8, rest[4..8], "IEND")) return true;
+            if (rest.len < @as(usize, len) + 12) return false;
+            const sum = std.mem.readInt(u32, rest[8 + len ..][0..4], .big);
+            // A lower-case first letter: a chunk that a reader may leave out.
+            if (rest[4] & 0x20 == 0 and crc32(rest[4 .. 8 + len]) != sum) return false;
+            rest = rest[12 + len ..];
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, bytes, "BM") and bytes.len >= 34 and std.mem.readInt(u32, bytes[14..18], .little) >= 40) {
+        const bits = std.mem.readInt(u16, bytes[28..30], .little);
+        const packing = std.mem.readInt(u32, bytes[30..34], .little);
+        // 0: none; 3: colour masks, the pixels as they are.
+        if (packing != 0 and packing != 3) return true;
+        const w: u64 = @abs(std.mem.readInt(i32, bytes[18..22], .little));
+        const h: u64 = @abs(std.mem.readInt(i32, bytes[22..26], .little));
+        const row = (w * bits + 31) / 32 * 4;
+        return bytes.len >= std.mem.readInt(u32, bytes[10..14], .little) + @as(u128, row) * h;
+    }
+    return true;
+}
+
+/// An image source of the file `bytes`.
+fn sourceOf(bytes: []const u8) !?*anyopaque {
+    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
+    defer CFRelease(data);
+    return CGImageSourceCreateWithData(data, null) orelse error.UnreadableImage;
 }
 
 /// The formats a picture may come in, as ImageIO names them: the common photo and screenshot formats. ImageIO reads
@@ -352,11 +587,18 @@ fn checkFormat(source: ?*anyopaque) !void {
 /// The first image of `source` (a `CGImageSource`), the caller's to release. Its format is checked first, then the
 /// size its file declares in its header, before ImageIO makes an image of it or anything is allocated.
 fn firstImage(source: ?*anyopaque) !?*anyopaque {
+    _ = try declaredSize(source);
+    return CGImageSourceCreateImageAtIndex(source, 0, null) orelse error.UnreadableImage;
+}
+
+/// The width and height the file of `source` declares, within `checkSize`'s limits, once its format is checked.
+fn declaredSize(source: ?*anyopaque) ![2]usize {
     try checkFormat(source);
     const props = CGImageSourceCopyPropertiesAtIndex(source, 0, null) orelse return error.UnreadableImage;
     defer CFRelease(props);
-    try checkSize(try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight));
-    return CGImageSourceCreateImageAtIndex(source, 0, null) orelse error.UnreadableImage;
+    const size = [2]usize{ try dimension(props, kCGImagePropertyPixelWidth), try dimension(props, kCGImagePropertyPixelHeight) };
+    try checkSize(size[0], size[1]);
+    return size;
 }
 
 /// The width and height of `image` (a `CGImage`), within `checkSize`'s limits.
@@ -450,33 +692,69 @@ const Taps = struct {
         scratch.free(t.first);
         scratch.free(t.weights);
     }
-
-    /// Output pixel `o`'s channel: the taps' sum over the bytes `step` apart from `from`, which is input pixel 0's.
-    fn at(t: Taps, o: usize, from: [*]const u8, step: usize, in: usize) u8 {
-        var sum: i64 = 1 << 21;
-        const first = t.first[o];
-        for (t.weights[o * t.per ..][0..@min(t.per, in - first)], 0..) |w, j| sum += @as(i64, from[(first + j) * step]) * w;
-        return @intCast(std.math.clamp(sum >> 22, 0, 255));
-    }
 };
 
-/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes.
+/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes. The rows
+/// of a pass are made side by side.
 fn resize(image: Pixels, w: usize, h: usize) ![]u8 {
     const across = try Taps.init(image.w, w);
     defer across.deinit();
     const down = try Taps.init(image.h, h);
     defer down.deinit();
-    const mid = try scratch.alloc(u8, image.h * w * 4);
-    defer scratch.free(mid);
-    for (0..image.h) |y| for (0..w) |x| for (0..3) |c| {
-        mid[(y * w + x) * 4 + c] = if (w == image.w) image.px[(y * w + x) * 4 + c] else across.at(x, image.px.ptr + y * image.w * 4 + c, 4, image.w);
-    };
+    // A side that keeps its length is left as it is.
+    const mid = if (w == image.w) image.px else try scratch.alloc(u8, image.h * w * 4);
+    defer if (w != image.w) scratch.free(mid);
+    if (w != image.w) Pass.run(across, image.px, mid, image.w, w, image.h, Pass.wide);
+    if (h == image.h) return scratch.dupe(u8, mid);
     const out = try scratch.alloc(u8, h * w * 4);
-    for (0..h) |y| for (0..w) |x| for (0..3) |c| {
-        out[(y * w + x) * 4 + c] = if (h == image.h) mid[(y * w + x) * 4 + c] else down.at(y, mid.ptr + x * 4 + c, w * 4, image.h);
-    };
+    Pass.run(down, mid, out, image.h, w, h, Pass.high);
     return out;
 }
+
+/// One pass of `resize` over `rows` rows of `w` pixels each: `in` is the length of the side that changes, before.
+const Pass = struct {
+    taps: Taps,
+    from: []const u8,
+    to: []u8,
+    in: usize,
+    w: usize,
+
+    fn run(taps: Taps, from: []const u8, to: []u8, in: usize, w: usize, rows: usize, row: *const fn (?*anyopaque, usize) callconv(.c) void) void {
+        var pass = Pass{ .taps = taps, .from = from, .to = to, .in = in, .w = w };
+        os.parallelFor(rows, &pass, row);
+    }
+
+    /// Row `y` across: a pixel is its taps' sum over the pixels of its own row. A sum holds in 32 bits, as in Pillow:
+    /// the weights add up to 1 << 22, their sizes to less than twice that.
+    fn wide(ctx: ?*anyopaque, y: usize) callconv(.c) void {
+        const p: *const Pass = @ptrCast(@alignCast(ctx));
+        const from = std.mem.bytesAsSlice([4]u8, p.from)[y * p.in ..][0..p.in];
+        for (std.mem.bytesAsSlice([4]u8, p.to)[y * p.w ..][0..p.w], p.taps.first, 0..) |*to, first, x| {
+            var sum: @Vector(4, i32) = @splat(1 << 21);
+            const n = @min(p.taps.per, p.in - first);
+            for (from[first..][0..n], p.taps.weights[x * p.taps.per ..][0..n]) |px, weight| sum += @as(@Vector(4, i32), @as(@Vector(4, u8), px)) * @as(@Vector(4, i32), @splat(weight));
+            to.* = @as(@Vector(4, u8), @intCast(std.math.clamp(sum >> @splat(22), @as(@Vector(4, i32), @splat(0)), @as(@Vector(4, i32), @splat(255)))));
+        }
+    }
+
+    /// Row `y` down: the taps' sum over whole rows, some bytes of them at a time.
+    fn high(ctx: ?*anyopaque, y: usize) callconv(.c) void {
+        const p: *const Pass = @ptrCast(@alignCast(ctx));
+        const row = p.w * 4;
+        const first = p.taps.first[y];
+        const n = @min(p.taps.per, p.in - first);
+        var at: usize = 0;
+        while (at < row) {
+            var sums: [256]i32 = @splat(1 << 21);
+            const some = @min(sums.len, row - at);
+            for (p.taps.weights[y * p.taps.per ..][0..n], first..) |weight, i| {
+                for (sums[0..some], p.from[i * row + at ..][0..some]) |*sum, b| sum.* += @as(i32, b) * weight;
+            }
+            for (p.to[y * row + at ..][0..some], sums[0..some]) |*to, sum| to.* = @intCast(std.math.clamp(sum >> 22, 0, 255));
+            at += some;
+        }
+    }
+};
 
 /// A PNG of `w` x `h` gray pixels of `depth` bits whose zlib stream is `z`.
 fn testPng(a: std.mem.Allocator, w: u32, h: u32, depth: u8, z: []const u8) ![]u8 {
@@ -486,19 +764,19 @@ fn testPng(a: std.mem.Allocator, w: u32, h: u32, depth: u8, z: []const u8) ![]u8
     std.mem.writeInt(u32, ihdr[0..4], w, .big);
     std.mem.writeInt(u32, ihdr[4..8], h, .big);
     ihdr[8..13].* = .{ depth, 0, 0, 0, 0 };
-    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |c| {
-        var n: [4]u8 = undefined;
-        std.mem.writeInt(u32, &n, @intCast(c[1].len), .big);
-        try out.appendSlice(a, &n);
-        try out.appendSlice(a, c[0]);
-        try out.appendSlice(a, c[1]);
-        var crc = std.hash.Crc32.init();
-        crc.update(c[0]);
-        crc.update(c[1]);
-        std.mem.writeInt(u32, &n, crc.final(), .big);
-        try out.appendSlice(a, &n);
-    }
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |c| try out.appendSlice(a, try pngChunk(a, c[0], c[1]));
     return out.items;
+}
+
+fn pngChunk(a: std.mem.Allocator, kind: []const u8, data: []const u8) ![]u8 {
+    var n: [4]u8 = undefined;
+    std.mem.writeInt(u32, &n, @intCast(data.len), .big);
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(data);
+    var sum: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sum, crc.final(), .big);
+    return std.mem.concat(a, u8, &.{ &n, kind, data, &sum });
 }
 
 /// `raw` as a zlib stream of one stored block.
@@ -557,11 +835,99 @@ fn zlibZeros(a: std.mem.Allocator, n: usize) ![]u8 {
     return b.out.items;
 }
 
-/// An image source of the file `bytes`.
-fn testSource(bytes: []const u8) !?*anyopaque {
-    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
+test "a picture is turned upright as its file says" {
+    // 3 wide, 2 high, a pixel's red its number:  0 1 2 / 3 4 5
+    const want = [_]struct { w: usize, px: [6]u8 }{
+        .{ .w = 3, .px = .{ 0, 1, 2, 3, 4, 5 } }, .{ .w = 3, .px = .{ 2, 1, 0, 5, 4, 3 } },
+        .{ .w = 3, .px = .{ 5, 4, 3, 2, 1, 0 } }, .{ .w = 3, .px = .{ 3, 4, 5, 0, 1, 2 } },
+        .{ .w = 2, .px = .{ 0, 3, 1, 4, 2, 5 } }, .{ .w = 2, .px = .{ 3, 0, 4, 1, 5, 2 } },
+        .{ .w = 2, .px = .{ 5, 2, 4, 1, 3, 0 } }, .{ .w = 2, .px = .{ 2, 5, 1, 4, 0, 3 } },
+    };
+    for (want, 1..) |w, turn| {
+        const px = try scratch.alloc(u8, 24);
+        for (0..6) |i| px[i * 4 ..][0..4].* = .{ @intCast(i), 0, 0, 0 };
+        const got = try upright(.{ .px = px, .w = 3, .h = 2, .turn = @intCast(turn) });
+        defer scratch.free(got.px);
+        try std.testing.expectEqual(w.w, got.w);
+        try std.testing.expectEqual(6 / w.w, got.h);
+        for (w.px, 0..) |red, i| try std.testing.expectEqual(red, got.px[i * 4]);
+    }
+    // The file's word for it: a PNG's eXIf chunk, a big-endian TIFF header and one entry, 0x0112, a short.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const png = try testPng(a, 2, 1, 8, try zlibStored(a, &.{ 0, 10, 200 }));
+    for ([_]u8{ 1, 6, 8, 9 }) |turn| {
+        const exif = [_]u8{ 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, turn, 0, 0, 0, 0, 0, 0 };
+        const head = 8 + 25;
+        const file = try std.mem.concat(a, u8, &.{ png[0..head], try pngChunk(a, "eXIf", &exif), png[head..] });
+        const got = try decode(file);
+        defer scratch.free(got.px);
+        try std.testing.expectEqual(if (turn == 9) 1 else turn, got.turn);
+    }
+}
+
+test "a picture that is damaged or cut short is refused, not shown in part" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw: [64 * 65]u8 = undefined;
+    for (&raw, 0..) |*b, i| b.* = if (i % 65 == 0) 0 else @truncate(i * 31);
+    const png = try testPng(a, 64, 64, 8, try zlibStored(a, &raw));
+    scratch.free((try decode(png)).px);
+    // Cut in its pixels, before its end chunk, and one byte of the pixels another.
+    for ([_]usize{ png.len / 2, png.len - 12 }) |n| try std.testing.expectError(error.DamagedImage, decode(png[0..n]));
+    // Without the end chunk's sum it is all there.
+    scratch.free((try decode(png[0 .. png.len - 4])).px);
+    const bad = try a.dupe(u8, png);
+    bad[png.len / 2] ^= 1;
+    try std.testing.expectError(error.DamagedImage, decode(bad));
+    // The files ImageIO writes of the same pixels, and those cut.
+    const source = try sourceOf(png);
+    defer CFRelease(source);
+    const image = try firstImage(source);
+    defer CFRelease(image);
+    for ([_][*:0]const u8{ "public.jpeg", "com.compuserve.gif", "com.microsoft.bmp", "public.heic" }) |kind| {
+        const file = try testFile(a, image, kind) orelse continue;
+        scratch.free((try decode(file)).px);
+        for ([_]usize{ file.len * 6 / 10, file.len * 9 / 10 }) |n| {
+            if (decode(file[0..n])) |shown| {
+                scratch.free(shown.px);
+                std.debug.print("{s} cut to {d} of {d} bytes was taken\n", .{ kind, n, file.len });
+                return error.TestUnexpectedResult;
+            } else |e| try std.testing.expect(e == error.DamagedImage or e == error.UnreadableImage);
+        }
+    }
+    // White pictures, which a damaged HEIC looks like once drawn, are taken.
+    const white = try testPng(a, 64, 64, 8, try zlibStored(a, &@as([64 * 65]u8, white: {
+        @setEvalBranchQuota(10_000);
+        var px: [64 * 65]u8 = @splat(255);
+        for (0..64) |y| px[y * 65] = 0;
+        break :white px;
+    })));
+    scratch.free((try decode(white)).px);
+}
+
+/// `image` as a file of the type `kind`; null: this system writes none.
+fn testFile(a: std.mem.Allocator, image: ?*anyopaque, kind: [*:0]const u8) !?[]u8 {
+    const c = struct {
+        extern "c" fn CFStringCreateWithCString(allocator: ?*anyopaque, text: [*:0]const u8, encoding: u32) ?*anyopaque;
+        extern "c" fn CFDataCreateMutable(allocator: ?*anyopaque, capacity: isize) ?*anyopaque;
+        extern "c" fn CFDataGetBytePtr(data: ?*anyopaque) [*]const u8;
+        extern "c" fn CFDataGetLength(data: ?*anyopaque) isize;
+        extern "c" fn CGImageDestinationCreateWithData(data: ?*anyopaque, kind: ?*anyopaque, count: usize, options: ?*anyopaque) ?*anyopaque;
+        extern "c" fn CGImageDestinationAddImage(to: ?*anyopaque, image: ?*anyopaque, props: ?*anyopaque) void;
+        extern "c" fn CGImageDestinationFinalize(to: ?*anyopaque) bool;
+    };
+    const name = c.CFStringCreateWithCString(null, kind, cf_utf8);
+    defer CFRelease(name);
+    const data = c.CFDataCreateMutable(null, 0);
     defer CFRelease(data);
-    return CGImageSourceCreateWithData(data, null) orelse error.UnreadableImage;
+    const to = c.CGImageDestinationCreateWithData(data, name, 1, null) orelse return null;
+    defer CFRelease(to);
+    c.CGImageDestinationAddImage(to, image, null);
+    if (!c.CGImageDestinationFinalize(to)) return null;
+    return try a.dupe(u8, c.CFDataGetBytePtr(data)[0..@intCast(c.CFDataGetLength(data))]);
 }
 
 test "a picture is decoded only within the declared-size limits, and a small one still is" {
@@ -590,18 +956,18 @@ test "a picture is decoded only within the declared-size limits, and a small one
     // Each check on its own, so that either one refuses these without the other: no image is made of a file whose
     // header declares too many pixels, and an image of too many is refused by its own size.
     for ([_][]const u8{ bomb, wide, many }) |png| {
-        const source = try testSource(png);
+        const source = try sourceOf(png);
         defer CFRelease(source);
         try std.testing.expectError(error.ImageTooLarge, firstImage(source));
     }
     for ([_][]const u8{ wide, many }) |png| {
-        const source = try testSource(png);
+        const source = try sourceOf(png);
         defer CFRelease(source);
         const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
         defer CFRelease(image);
         try std.testing.expectError(error.ImageTooLarge, imageSize(image));
     }
-    const fine = try testSource(try testPng(a, 8192, 8192, 1, try zlibZeros(a, 8192 * 1025)));
+    const fine = try sourceOf(try testPng(a, 8192, 8192, 1, try zlibZeros(a, 8192 * 1025)));
     defer CFRelease(fine);
     const fine_image = try firstImage(fine);
     defer CFRelease(fine_image);
@@ -640,10 +1006,189 @@ test "a picture's format is one of the common ones, checked before its header is
     try std.testing.expectError(error.UnreadableImage, decode(""));
 }
 
+test "resize makes Pillow's bytes at every size: larger, smaller, one side, neither" {
+    // The sums one at a time, in 64 bits.
+    const slow = struct {
+        /// Output pixel `o`'s channel: the taps' sum over the bytes `step` apart from `from`, which is input pixel 0's.
+        fn at(t: Taps, o: usize, from: [*]const u8, step: usize, in: usize) u8 {
+            var sum: i64 = 1 << 21;
+            const first = t.first[o];
+            for (t.weights[o * t.per ..][0..@min(t.per, in - first)], 0..) |w, j| sum += @as(i64, from[(first + j) * step]) * w;
+            return @intCast(std.math.clamp(sum >> 22, 0, 255));
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(5);
+    const sizes = [_][4]usize{ .{ 61, 47, 100, 80 }, .{ 200, 150, 64, 32 }, .{ 97, 40, 97, 64 }, .{ 40, 97, 64, 97 }, .{ 33, 20, 33, 20 }, .{ 1, 300, 32, 64 }, .{ 700, 3, 96, 32 } };
+    for (sizes) |s| {
+        const px = try scratch.alloc(u8, s[0] * s[1] * 4);
+        defer scratch.free(px);
+        // Black and white alone overshoot the most.
+        for (px) |*b| b.* = if (prng.random().boolean()) 255 else 0;
+        const got = try resize(.{ .px = px, .w = s[0], .h = s[1] }, s[2], s[3]);
+        defer scratch.free(got);
+        const across = try Taps.init(s[0], s[2]);
+        defer across.deinit();
+        const down = try Taps.init(s[1], s[3]);
+        defer down.deinit();
+        const mid = try scratch.alloc(u8, s[2] * s[1] * 4);
+        defer scratch.free(mid);
+        for (0..s[1]) |y| for (0..s[2]) |x| for (0..4) |c| {
+            mid[(y * s[2] + x) * 4 + c] = if (s[0] == s[2]) px[(y * s[0] + x) * 4 + c] else slow.at(across, x, px.ptr + y * s[0] * 4 + c, 4, s[0]);
+        };
+        for (0..s[3]) |y| for (0..s[2]) |x| for (0..4) |c| {
+            const want = if (s[1] == s[3]) mid[(y * s[2] + x) * 4 + c] else slow.at(down, y, mid.ptr + x * 4 + c, s[2] * 4, s[1]);
+            try std.testing.expectEqual(want, got[(y * s[2] + x) * 4 + c]);
+        };
+    }
+}
+
 test "a picture whose long side is past max_ratio times its short one is refused" {
     try std.testing.expectError(error.ImageTooThin, fit(1, max_ratio + 1, 32));
     try std.testing.expectError(error.ImageTooThin, fit(10 * max_ratio + 1, 10, 32));
     _ = try fit(1, max_ratio, 32);
+}
+
+test "a picture's rows are known from its header, as many as its pixels then make" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2]u32{ .{ 640, 480 }, .{ 90, 61 }, .{ 2000, 1500 }, .{ 3000, 40 } }) |size| {
+        const png = try testPng(a, size[0], size[1], 8, try zlibZeros(a, size[1] * (size[0] + 1)));
+        const image = try decode(png);
+        defer scratch.free(image.px);
+        const shown = try fitted(image, 32);
+        defer scratch.free(shown.px);
+        try std.testing.expectEqual(shown.w * shown.h / 1024, try declaredRows(png, 16));
+    }
+    try std.testing.expectError(error.ImageTooThin, declaredRows(try testPng(a, 1000, 1, 8, try zlibZeros(a, 1001)), 16));
+}
+
+test "the kernels of an image compile side by side, all of them before the first image" {
+    // The tower of the model, its weights by shape alone: nothing runs.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev = try metal.Device.init();
+    var ker = kernels.Kernels{ .gpa = a, .dev = dev, .dir = "kernels" };
+    const some = try dev.buffer(@sizeOf(model.Ctl));
+    defer some.deinit();
+    const dim = 1152;
+    var t = Tower{ .gpa = a, .dev = dev, .ker = &ker, .file = undefined, .params = some, .table = undefined, .side = 48, .ctl = some, .blocks = 27, .dim = dim, .heads = 16, .patch = 16, .out = 2048 };
+    for ([_]struct { []const u8, usize, usize }{
+        .{ "v.patch_embd", 768, dim },      .{ "v.blk.0.attn_qkv", dim, 3 * dim }, .{ "v.blk.0.attn_out", dim, dim }, .{ "v.blk.0.ffn_up", dim, 4304 },
+        .{ "v.blk.0.ffn_down", 4304, dim }, .{ "mm.0", 4 * dim, 4 * dim },         .{ "mm.2", 4 * dim, 2048 },
+    }) |w| {
+        try t.weights.put(a, try std.fmt.allocPrint(a, "{s}.weight", .{w[0]}), .{ .buf = some, .off = 0, .k = w[1], .n = w[2] });
+        try t.param_at.put(a, try std.fmt.allocPrint(a, "{s}.bias", .{w[0]}), 0);
+    }
+    for ([_][]const u8{ "v.blk.0.ln1", "v.blk.0.ln2", "v.post_ln" }) |n| for ([_][]const u8{ "weight", "bias" }) |part| try t.param_at.put(a, try std.fmt.allocPrint(a, "{s}.{s}", .{ n, part }), 0);
+    some.as(model.Ctl)[0].n = 64;
+    try t.compile();
+    // Seven linears, the norm, the rope and the attention.
+    try std.testing.expectEqual(@as(usize, 10), ker.compiled);
+    const none = Work{ .x = some, .h = some, .qkv = some, .heads = some, .hidden = some, .grid = .{ .rows = 256, .gw = 16 } };
+    ker.list();
+    for ([_]usize{ 0, 1, t.blocks + 1 }) |stage| try t.encode(null, stage, none);
+    try std.testing.expectEqual(@as(usize, 0), ker.listed.count());
+}
+
+test "a tower is taken only when it is one this code runs" {
+    const a = std.testing.allocator;
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(a) };
+    defer f.arena.deinit();
+    const m = f.arena.allocator();
+    const half = std.mem.asBytes(&[3]f32{ 0.5, 0.5, 0.5 });
+    try f.kv.put(m, "clip.projector_type", .{ .string = "qwen3vl_merger" });
+    for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| try f.kv.put(m, key, .{ .array = .{ .elem_type = .f32, .len = 3, .bytes = half } });
+    const numbers = [_]struct { []const u8, u64 }{
+        .{ "clip.vision.spatial_merge_size", 2 },  .{ "clip.vision.projection_dim", 2048 },     .{ "clip.vision.block_count", 2 },
+        .{ "clip.vision.embedding_length", 1152 }, .{ "clip.vision.attention.head_count", 16 }, .{ "clip.vision.patch_size", 16 },
+    };
+    for (numbers) |n| try f.kv.put(m, n[0], .{ .uint = n[1] });
+    const table = "v.position_embd.weight";
+    const ten = gguf.Tensor{ .dims = .{ 1152, 48 * 48, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} };
+    try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
+    try f.tensors.put(m, table, ten);
+    const linears = [_]struct { []const u8, u64, u64 }{
+        .{ "v.blk.0.attn_qkv", 1152, 3456 }, .{ "v.blk.0.attn_out", 1152, 1152 }, .{ "v.blk.0.ffn_up", 1152, 4304 }, .{ "v.blk.0.ffn_down", 4304, 1152 },
+        .{ "v.blk.1.attn_qkv", 1152, 3456 }, .{ "v.blk.1.attn_out", 1152, 1152 }, .{ "v.blk.1.ffn_up", 1152, 4304 }, .{ "v.blk.1.ffn_down", 4304, 1152 },
+        .{ "mm.0", 4608, 4608 },             .{ "mm.2", 4608, 2048 },
+    };
+    for (linears) |l| {
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.weight", .{l[0]}), .{ .dims = .{ l[1], l[2], 1, 1 }, .n_dims = 2, .ty = .f16, .data = &.{} });
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.bias", .{l[0]}), .{ .dims = .{ l[2], 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    }
+    for ([_][]const u8{ "v.blk.0.ln1", "v.blk.0.ln2", "v.blk.1.ln1", "v.blk.1.ln2", "v.post_ln" }) |n| for ([_][]const u8{ "weight", "bias" }) |part| {
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.{s}", .{ n, part }), .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    };
+    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |n| try f.tensors.put(m, n, .{ .dims = .{ 16, 16, 3, 1152 }, .n_dims = 4, .ty = .f16, .data = &.{} });
+    try f.tensors.put(m, "v.patch_embd.bias", .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    try std.testing.expectEqual(Shape{ .blocks = 2, .dim = 1152, .heads = 16, .patch = 16, .side = 48 }, try shapeOf(&f, 2048));
+    // Each tensor is needed, and at its size.
+    for (try m.dupe([]const u8, f.tensors.keys())) |name| {
+        const was = f.tensors.get(name).?;
+        _ = f.tensors.orderedRemove(name);
+        try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
+        var less = was;
+        less.dims[was.n_dims - 1] -= 1;
+        try f.tensors.put(m, name, less);
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+        try f.tensors.put(m, name, was);
+    }
+    // Another trunk's; no blocks, no heads, no patch; heads that do not divide the width; a table that is no square.
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 4096));
+    for ([_]struct { []const u8, u64 }{ .{ "block_count", 0 }, .{ "attention.head_count", 0 }, .{ "attention.head_count", 7 }, .{ "patch_size", 0 }, .{ "embedding_length", 1151 } }) |bad| {
+        const key = try std.fmt.allocPrint(m, "clip.vision.{s}", .{bad[0]});
+        const was = f.kv.get(key).?;
+        try f.kv.put(m, key, .{ .uint = bad[1] });
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+        try f.kv.put(m, key, was);
+    }
+    var odd = ten;
+    odd.dims[1] = 48 * 47;
+    try f.tensors.put(m, table, odd);
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+    try f.tensors.put(m, table, ten);
+    _ = try shapeOf(&f, 2048);
+    try f.tensors.put(m, "v.deepstack.8.fc1.weight", ten);
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+}
+
+test "the first stage's patches and positions are each patch's own, in merge order" {
+    const patch = 2;
+    const dim = 3;
+    const side = 5;
+    const gh = 6;
+    const gw = 4;
+    var prng = std.Random.DefaultPrng.init(9);
+    var px: [gh * patch * gw * patch * 4]u8 = undefined;
+    prng.random().bytes(&px);
+    var table: [side * side * dim]f32 = undefined;
+    for (&table) |*v| v.* = prng.random().float(f32);
+    var patches: [gh * gw * 3 * patch * patch]f16 = undefined;
+    var positions: [gh * gw * dim]f32 = undefined;
+    var prep = Prep{ .image = .{ .px = &px, .w = gw * patch, .h = gh * patch }, .gh = gh, .gw = gw, .patch = patch, .dim = dim, .table = &table, .side = side, .patches = &patches, .positions = &positions };
+    os.parallelFor(gh / 2, &prep, Prep.blocks);
+    var m: usize = 0;
+    for (0..gh / 2) |br| for (0..gw / 2) |bc| for (0..2) |r| for (0..2) |c| {
+        const row = 2 * br + r;
+        const col = 2 * bc + c;
+        for (0..3) |colour| for (0..patch) |y| for (0..patch) |x| {
+            const v: f32 = @floatFromInt(px[((row * patch + y) * gw * patch + col * patch + x) * 4 + colour]);
+            try std.testing.expectEqual(@as(f16, @floatCast(v / 127.5 - 1)), patches[(m * 3 * patch + colour * patch + y) * patch + x]);
+        };
+        // Bilinear between the four cells around, the corners on the corners.
+        const at = [2]f32{ @as(f32, @floatFromInt(row * (side - 1))) / (gh - 1), @as(f32, @floatFromInt(col * (side - 1))) / (gw - 1) };
+        for (0..dim) |d| {
+            var want: f32 = 0;
+            for (0..side) |ty| for (0..side) |tx| {
+                const near = @max(0, 1 - @abs(at[0] - @as(f32, @floatFromInt(ty)))) * @max(0, 1 - @abs(at[1] - @as(f32, @floatFromInt(tx))));
+                want += near * table[(ty * side + tx) * dim + d];
+            };
+            try std.testing.expectApproxEqAbs(want, positions[m * dim + d], 1e-5);
+        }
+        m += 1;
+    };
 }
 
 test "every picture becomes at least minRows rows" {
