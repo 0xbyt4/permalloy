@@ -2,6 +2,7 @@
 //! not a string template. Scaffolding is tokenized with control tokens recognized, message data without, and every
 //! segment boundary is a tokenizer boundary, exactly as the reference tokenizes its segment list.
 const std = @import("std");
+const os = @import("os.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const Value = std.json.Value;
 
@@ -17,6 +18,8 @@ pub const Renderer = struct {
     out: *std.ArrayList(u32),
     /// Every image part in prompt order (its `image_url` / `image` value), for the vision splice.
     images: ?*std.ArrayList(Value) = null,
+    /// The replies made here that a client's copy of them does not render back to (`Replies`).
+    replies: ?*Replies = null,
 
     /// Scaffolding: control tokens recognized.
     fn sp(r: Renderer, text: []const u8) Error!void {
@@ -48,6 +51,8 @@ pub const Renderer = struct {
         }
         try r.sp("<|im_end|>\n");
 
+        // Of the prompt up to the assistant turn at hand.
+        var before: Prefix = .{};
         for (order) |m| {
             const role = roleOf(m) orelse return error.BadMessage;
             const body = field(m, "content");
@@ -67,7 +72,14 @@ pub const Renderer = struct {
                     try r.content(arena.allocator(), body, null);
                     try r.sp("\n<|im_end|>\n");
                 },
-                .assistant => try r.assistant(arena.allocator(), m),
+                .assistant => {
+                    try r.sp("<|im_start|>assistant\n");
+                    const start = r.out.items.len;
+                    try r.turn(arena.allocator(), m);
+                    if (r.replies) |replies| try replies.put(r.gpa, r.out, start, before.upTo(r.out.items[0..start]));
+                    try r.sp("<|im_end|>");
+                    try r.sp("\n");
+                },
             }
         }
 
@@ -108,8 +120,8 @@ pub const Renderer = struct {
         if (special) try r.sp(text) else try r.dt(text);
     }
 
-    fn assistant(r: Renderer, a: std.mem.Allocator, m: Value) Error!void {
-        try r.sp("<|im_start|>assistant\n");
+    /// A past assistant turn's own tokens: what stands between `<|im_start|>assistant\n` and `<|im_end|>`.
+    fn turn(r: Renderer, a: std.mem.Allocator, m: Value) Error!void {
         var block: std.ArrayList(Seg) = .empty;
         try r.content(a, field(m, "content"), &block);
         // Only the outer data-text boundaries of the content are canonicalized, up to the first image: a turn
@@ -154,8 +166,6 @@ pub const Renderer = struct {
             try r.dt(body.items);
             try r.sp("</tool_call>");
         };
-        try r.sp("<|im_end|>");
-        try r.sp("\n");
     }
 
     fn toolsBlock(r: Renderer, a: std.mem.Allocator, tools: []const Value) Error!void {
@@ -183,10 +193,96 @@ pub const Renderer = struct {
     }
 };
 
+/// A running hash of a prompt's tokens.
+pub const Prefix = struct {
+    state: std.hash.Wyhash = .init(0),
+    seen: usize = 0,
+
+    /// The hash of `ids`, which begin with the tokens given last time.
+    pub fn upTo(p: *Prefix, ids: []const u32) u64 {
+        p.state.update(std.mem.sliceAsBytes(ids[p.seen..]));
+        p.seen = ids.len;
+        var end = p.state;
+        return end.final();
+    }
+};
+
+/// The tokens of replies made here whose message, sent back by a client, renders to others. The API's message does not
+/// say how the model wrote it: `[1,2]` in a call's arguments renders as `[1, 2]`, Python's `True` as `true`, and a word
+/// may be spelled by other tokens than the tokenizer's. The prompt of the next turn then parts from the conversation the
+/// slot holds inside the last reply, and the rest is read again. A reply is known by the prompt it answered and its
+/// message as rendered, so an edited one, or the same words elsewhere, renders as ever.
+pub const Replies = struct {
+    gpa: std.mem.Allocator,
+    lock: os.Mutex = .{},
+    /// The unused longest first. A conversation's replies are all used by each of its requests, so none of them goes
+    /// before those of older conversations: one gone would change the prompt far back.
+    made: std.AutoArrayHashMapUnmanaged(u64, []const u32) = .empty,
+    held: usize = 0,
+    /// The most tokens held: many whole contexts' (4 MB).
+    room: usize = 1 << 20,
+
+    fn key(before: u64, rendered: []const u32) u64 {
+        return std.hash.Wyhash.hash(before, std.mem.sliceAsBytes(rendered));
+    }
+
+    /// Puts the reply as it was made in the place of its rendered turn, `out` from `start` on, if it is known.
+    fn put(self: *Replies, gpa: std.mem.Allocator, out: *std.ArrayList(u32), start: usize, before: u64) !void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const k = key(before, out.items[start..]);
+        const ids = self.made.get(k) orelse return;
+        try out.replaceRange(gpa, start, out.items.len - start, ids);
+        _ = self.made.orderedRemove(k);
+        self.made.putAssumeCapacity(k, ids);
+    }
+
+    /// Takes in the reply `p` read, if its message renders to other tokens. `ids`: its turn from the generation prompt's
+    /// `<think>` on. `before`: the hash of the prompt ahead of that. Only a whole reply of which the client got
+    /// everything: not one cut by a limit or a stop sequence, or with a call that could not be read. `a` is an arena.
+    pub fn keep(self: *Replies, a: std.mem.Allocator, p: *const Parser, before: u64, ids: []const u32) !void {
+        if (p.stopped or p.mode != .content or std.mem.countScalar(u32, ids, p.call) != p.calls.items.len) return;
+        var calls: std.json.Array = .init(a);
+        for (p.calls.items) |c| {
+            var call: std.json.ObjectMap = .empty;
+            try call.put(a, "name", .{ .string = c.name });
+            try call.put(a, "arguments", .{ .string = c.arguments });
+            try calls.append(.{ .object = call });
+        }
+        var m: std.json.ObjectMap = .empty;
+        try m.put(a, "content", .{ .string = p.content.items });
+        try m.put(a, "reasoning_content", .{ .string = p.reasoning.items });
+        try m.put(a, "tool_calls", .{ .array = calls });
+        var rendered: std.ArrayList(u32) = .empty;
+        try (Renderer{ .gpa = a, .tok = p.tok, .out = &rendered }).turn(a, .{ .object = m });
+        if (std.mem.eql(u32, rendered.items, ids) or ids.len > self.room) return;
+
+        const k = key(before, rendered.items);
+        self.lock.lock();
+        defer self.lock.unlock();
+        try self.made.ensureUnusedCapacity(self.gpa, 1);
+        const own = try self.gpa.dupe(u32, ids);
+        // The same prompt answered again in the same words: the slot holds the later one.
+        if (self.made.fetchOrderedRemove(k)) |old| self.drop(old.value);
+        while (self.held + ids.len > self.room) {
+            const oldest = self.made.values()[0];
+            self.made.orderedRemoveAt(0);
+            self.drop(oldest);
+        }
+        self.made.putAssumeCapacity(k, own);
+        self.held += own.len;
+    }
+
+    fn drop(self: *Replies, ids: []const u32) void {
+        self.held -= ids.len;
+        self.gpa.free(ids);
+    }
+};
+
 /// A tool call as the API returns it: `arguments` is the text of a JSON object.
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
-/// A reply's tokens split into reasoning, content and tool calls: the inverse of `Renderer.assistant`. Text lands in
+/// A reply's tokens split into reasoning, content and tool calls: the inverse of `Renderer.turn`. Text lands in
 /// `reasoning` and `content` once it is final, so a stream can send whatever is new after each token: a segment's
 /// outer whitespace never is (the renderer strips it too), nor a tail that may yet turn into a stop sequence or
 /// complete a UTF-8 character.
@@ -729,4 +825,153 @@ test "render: a key that comes twice in a call's arguments counts as its last" {
         \\[{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"p\": \"a\", \"p\": \"b\", \"l\": [{\"x\": 1, \"x\": 2}]}"}}]}]
     , "[]", .high, null);
     try std.testing.expect(std.mem.indexOf(u8, got, "<function=f>\n<parameter=p>\nb\n</parameter>\n<parameter=l>\n[{\"x\": 2}]\n</parameter>\n</function>") != null);
+}
+
+/// A conversation held through the chat API: what a slot holds of it, and the messages its client has.
+const TestChat = struct {
+    a: std.mem.Allocator,
+    tok: *const Tokenizer,
+    replies: *Replies,
+    tools: []const Value,
+    messages: std.ArrayList(Value) = .empty,
+    /// The prompt of the last turn and the reply made to it.
+    slot: std.ArrayList(u32) = .empty,
+
+    fn init(a: std.mem.Allocator, replies: *Replies) !TestChat {
+        const tok = try a.create(Tokenizer);
+        tok.* = try Tokenizer.forTests(a, &.{ "he", "hel", "hell" }, &test_controls);
+        const tools = try std.json.parseFromSliceLeaky(Value, a,
+            \\[{"name": "f", "parameters": {"properties": {"s": {"type": "string"}, "n": {"type": "number"}, "l": {"type": "array"}, "b": {"type": "boolean"}, "any": {}}}}]
+        , .{});
+        return .{ .a = a, .tok = tok, .replies = replies, .tools = tools.array.items };
+    }
+
+    fn say(c: *TestChat, json: []const u8) !void {
+        try c.messages.append(c.a, try std.json.parseFromSliceLeaky(Value, c.a, json, .{}));
+    }
+
+    fn prompt(c: *TestChat, own: bool) ![]const u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        const r = Renderer{ .gpa = c.a, .tok = c.tok, .out = &ids, .replies = if (own) c.replies else null };
+        try r.render(c.messages.items, c.tools, .high);
+        return ids.items;
+    }
+
+    /// A turn: the model writes `made`, the client gets it as the API's message and sends that back from now on.
+    fn answer(c: *TestChat, made: []const u32) !void {
+        const ids = try c.prompt(true);
+        var p = try Parser.init(c.a, c.tok, c.tools, &.{}, true);
+        for (made) |id| try p.feed(id);
+        try p.finish();
+        c.slot = .empty;
+        try c.slot.appendSlice(c.a, ids);
+        try c.slot.appendSlice(c.a, made);
+        var before: Prefix = .{};
+        try c.replies.keep(c.a, &p, before.upTo(ids[0 .. ids.len - 1]), c.slot.items[ids.len - 1 ..]);
+        var m: std.ArrayList(u8) = .empty;
+        try m.appendSlice(c.a, "{\"role\": \"assistant\", \"content\": ");
+        try pyDumps(c.a, &m, .{ .string = p.content.items });
+        try m.appendSlice(c.a, ", \"reasoning_content\": ");
+        try pyDumps(c.a, &m, .{ .string = p.reasoning.items });
+        try m.appendSlice(c.a, ", \"tool_calls\": [");
+        for (p.calls.items, 0..) |call, i| {
+            try m.appendSlice(c.a, if (i > 0) ", {\"function\": {\"name\": " else "{\"function\": {\"name\": ");
+            try pyDumps(c.a, &m, .{ .string = call.name });
+            try m.appendSlice(c.a, ", \"arguments\": ");
+            try pyDumps(c.a, &m, .{ .string = call.arguments });
+            try m.appendSlice(c.a, "}}");
+        }
+        try m.appendSlice(c.a, "]}");
+        try c.say(m.items);
+    }
+
+    /// The slot's tokens that the next prompt does not begin with, and so reads again.
+    fn again(c: *TestChat, own: bool) !usize {
+        return c.slot.items.len - (std.mem.indexOfDiff(u32, c.slot.items, try c.prompt(own)) orelse c.slot.items.len);
+    }
+
+    fn deinit(replies: *Replies) void {
+        for (replies.made.values()) |ids| replies.gpa.free(ids);
+        replies.made.deinit(replies.gpa);
+    }
+};
+
+test "replies: a call whose values render otherwise than the model wrote them is read again, unless the reply is kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The parameter, its value as written, and whether its message renders back to that.
+    const values = [_]struct { []const u8, []const u8, bool }{
+        .{ "s", "a\n  b\n", true }, .{ "s", "", true },      .{ "s", "True", true },          .{ "l", "[1, 2]", true },
+        .{ "n", "7", true },        .{ "b", "true", true },  .{ "l", "[1,2]", false },        .{ "l", "[\n  {\"a\": 1}\n]", false },
+        .{ "n", "1.50", false },    .{ "b", "True", false }, .{ "any", "\"quoted\"", false }, .{ "l", "[\"\\u00e9\"]", false },
+    };
+    for (values) |v| {
+        var replies = Replies{ .gpa = std.testing.allocator };
+        defer TestChat.deinit(&replies);
+        var c = try TestChat.init(a, &replies);
+        try c.say("{\"role\": \"user\", \"content\": \"go\"}");
+        const text = try std.fmt.allocPrint(a, "plan</think>Hi<tool_call>\n<function=f>\n<parameter={s}>\n{s}\n</parameter>\n</function>\n</tool_call>", .{ v[0], v[1] });
+        var made: std.ArrayList(u32) = .empty;
+        try c.tok.encode(a, text, true, &made);
+        try c.answer(made.items);
+        try c.say("{\"role\": \"tool\", \"content\": \"done\"}");
+        try std.testing.expectEqual(v[2], try c.again(false) == 0);
+        try std.testing.expectEqual(@as(usize, 0), try c.again(true));
+        try std.testing.expectEqual(@as(usize, if (v[2]) 0 else 1), replies.made.count());
+    }
+}
+
+test "replies: words spelled by other tokens stay as made, turn after turn; an edited reply, or the same words elsewhere, render as ever" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var replies = Replies{ .gpa = std.testing.allocator };
+    defer TestChat.deinit(&replies);
+    var c = try TestChat.init(a, &replies);
+    const close = try c.tok.special("</think>");
+    try c.say("{\"role\": \"user\", \"content\": \"go\"}");
+    // "hello", one time as the tokenizer spells it and one time by letters.
+    try c.answer(&.{ 'k', close, 258, 'o' });
+    try std.testing.expectEqual(@as(usize, 0), replies.made.count());
+    try c.say("{\"role\": \"user\", \"content\": \"again\"}");
+    try c.answer(&.{ 'k', close, 'h', 'e', 'l', 'l', 'o' });
+    try std.testing.expectEqual(@as(usize, 1), replies.made.count());
+    try std.testing.expect(try c.again(false) > 0);
+    // The first reply, of the same words, keeps its tokens; so do both after more turns.
+    try std.testing.expectEqual(@as(usize, 0), try c.again(true));
+    try c.say("{\"role\": \"user\", \"content\": \"more\"}");
+    try c.answer(&.{ 'k', close, 256, 'l', 'l', 'o' });
+    try std.testing.expectEqual(@as(usize, 0), try c.again(true));
+    // The client changes the second reply: it and all after it are what the client says.
+    try c.messages.items[3].object.put(a, "content", .{ .string = "hello!" });
+    try std.testing.expectEqualSlices(u32, try c.prompt(false), try c.prompt(true));
+}
+
+test "replies: a reply the client did not get whole is not kept, and the replies unused longest go first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var replies = Replies{ .gpa = std.testing.allocator, .room = 20 };
+    defer TestChat.deinit(&replies);
+    var c = try TestChat.init(a, &replies);
+    const close = try c.tok.special("</think>");
+    const call = try c.tok.special("<tool_call>");
+    // Cut in its thought, and cut in a call.
+    try c.say("{\"role\": \"user\", \"content\": \"go\"}");
+    try c.answer(&.{ 'h', 'e' });
+    try c.answer(&.{ close, 'h', 'e', call, 'x' });
+    try std.testing.expectEqual(@as(usize, 0), replies.made.count());
+    // Three chats of 8 tokens a reply in a room of 20; the first is used again before the third.
+    var chats: [3]TestChat = undefined;
+    for (&chats, "xyz") |*chat, name| {
+        chat.* = try TestChat.init(a, &replies);
+        try chat.say(try std.fmt.allocPrint(a, "{{\"role\": \"user\", \"content\": \"{c}\"}}", .{name}));
+        if (name == 'z') _ = try chats[0].prompt(true);
+        try chat.answer(&.{ 'k', close, 'h', 'e', 'l', 'l', 'o' });
+    }
+    try std.testing.expectEqual(@as(usize, 16), replies.held);
+    try std.testing.expectEqual(@as(usize, 0), try chats[0].again(true));
+    try std.testing.expect(try chats[1].again(true) > 0);
+    try std.testing.expectEqual(@as(usize, 0), try chats[2].again(true));
 }

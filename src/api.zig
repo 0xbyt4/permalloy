@@ -206,6 +206,8 @@ pub const Server = struct {
     lock: os.Mutex = .{},
     requests: u64 = 0,
     gpu_failures: GpuFailures = .{},
+    /// OPENMX_REPLIES (bench): past replies go into a chat's prompt by the tokens they were made of (`chat.Replies`).
+    replies: ?chat.Replies = null,
 
     /// What pictures are checked against; null: no vision tower.
     fn sight(self: *const Server) ?Sight {
@@ -322,11 +324,17 @@ pub const Server = struct {
 
         var ids: std.ArrayList(u32) = .empty;
         var images: std.ArrayList(Value) = .empty;
-        const renderer = chat.Renderer{ .gpa = a, .tok = self.tok, .out = &ids, .images = &images };
+        const renderer = chat.Renderer{ .gpa = a, .tok = self.tok, .out = &ids, .images = &images, .replies = if (self.replies) |*kept| kept else null };
         renderer.render(messages.array.items, tools, effort) catch |e| return switch (e) {
             error.OutOfMemory => e,
             else => fail(conn, a, 400, null, @errorName(e)),
         };
+        // The reply's turn, for `replies`: from the `<think>` that ends the prompt on, with the `</think>` of level off.
+        var before: chat.Prefix = .{};
+        const opened: usize = if (effort == .off) 2 else 1;
+        var made: std.ArrayList(u32) = .empty;
+        const asked = if (self.replies != null) before.upTo(ids.items[0 .. ids.items.len - opened]) else 0;
+        if (self.replies != null) try made.appendSlice(a, ids.items[ids.items.len - opened ..]);
         // Pictures as /completion takes them: at most `images_kept`, and a prompt that fits with the smallest.
         if (images.items.len > 0) {
             const s = self.sight() orelse return fail(conn, a, 400, null, no_tower);
@@ -375,6 +383,7 @@ pub const Server = struct {
         while (run.made < limit) {
             const token = try run.next() orelse break;
             try parser.feed(token);
+            if (self.replies != null) try made.append(a, token);
             if (top_logprobs) |n| try self.logprob(a, &reply.logprobs, &run.cands, run.lse, run.pick, n);
             try reply.send(&parser);
             if (parser.stopped or (one_call and parser.calls.items.len > 0)) {
@@ -387,6 +396,7 @@ pub const Server = struct {
         conn.flush();
         conn.discard();
         try parser.finish();
+        if (self.replies) |*kept| if (run.ended) try kept.keep(a, &parser, asked, made.items);
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
         std.debug.print("request {d}: ", .{self.requests});
         run.log();
