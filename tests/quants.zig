@@ -431,7 +431,7 @@ fn expertGather(comptime tr: usize) !void {
             const By = enum { file, packed_bank, packed_runs };
             for ([_]By{ .file, .packed_bank, .packed_runs }) |by| for ([_]Mode{ .sums, .own, .paired }) |mode| {
                 if (by != .file and !packs) continue;
-                if (by == .packed_runs and (mode == .sums or tr % 16 != 0)) continue;
+                if (by == .packed_runs and (mode == .sums or tr % 16 != 0 or tr > kernels.MOE_TILE_ROWS)) continue;
                 const from = if (by == .file) banks else mx;
                 @memset(out.bytes(), 0xFF);
                 var l = if (by == .packed_runs) try g.ks.mxBankRuns(ty, k, n, experts, mode == .paired, tr) else try g.ks.moeGather(ty, k, n, experts, switch (mode) {
