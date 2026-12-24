@@ -287,6 +287,23 @@ pub const Server = struct {
         std.c._exit(GpuFailures.status);
     }
 
+    /// Takes the engine for a request, once those before it are done, and gives it its number; false: its client hung
+    /// up while it waited. The caller unlocks `lock` either way.
+    fn wait(self: *Server, conn: *http.Conn) bool {
+        const from = os.nowNs();
+        self.lock.lock();
+        const waited = os.msSince(from) / 1000;
+        if (conn.gone()) {
+            std.debug.print("a request's client hung up while it waited, after {d:.1} s\n", .{waited});
+            return false;
+        }
+        self.requests += 1;
+        if (waited >= 1) std.debug.print("request {d}: waited {d:.1} s for the requests before it\n", .{ self.requests, waited });
+        // The bench sends a short request ahead of each reply: a turn takes both.
+        self.md.takeTurn(self.requests / 2);
+        return true;
+    }
+
     fn chatCompletions(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
         const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
         if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
@@ -335,12 +352,9 @@ pub const Server = struct {
             if (least >= s.ctx) return fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is at least {d} tokens with its pictures, the context {d} (--ctx)", .{ least, s.ctx }));
         }
 
-        self.lock.lock();
+        const mine = self.wait(conn);
         defer self.lock.unlock();
-        if (conn.gone()) return;
-        self.requests += 1;
-        // The bench sends a short request ahead of each reply: a turn takes both.
-        self.md.takeTurn(self.requests / 2);
+        if (!mine) return;
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
         if (ids.items.len >= self.md.ctx) {
             const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
@@ -381,15 +395,17 @@ pub const Server = struct {
                 run.ended = true;
                 break;
             }
-            if (conn.gone()) return run.close();
+            if (conn.gone()) {
+                try run.close();
+                return run.log("the client hung up");
+            }
         }
         try run.close();
         conn.flush();
         conn.discard();
         try parser.finish();
         const finish = if (!run.ended) "length" else if (parser.calls.items.len > 0) "tool_calls" else "stop";
-        std.debug.print("request {d}: ", .{self.requests});
-        run.log();
+        run.log(finish);
 
         const usage = try usageOf(a, ids.items.len, &run);
         var timings: std.ArrayList(u8) = .empty;
@@ -473,12 +489,9 @@ pub const Server = struct {
             dry.close = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
         };
 
-        self.lock.lock();
+        const mine = self.wait(conn);
         defer self.lock.unlock();
-        if (conn.gone()) return;
-        self.requests += 1;
-        // The bench sends a short request ahead of each reply: a turn takes both.
-        self.md.takeTurn(self.requests / 2);
+        if (!mine) return;
         // Each picture's `<|image_pad|>` becomes its rows, as in /v1/chat/completions: the prompt's length, cached
         // part and `tokens_evaluated` count them.
         var prompt: []const u32 = ids;
@@ -522,7 +535,10 @@ pub const Server = struct {
                 try buf.print(a, "{{\"tokens\":[{d}],\"content\":\"\",\"stop\":false}}", .{token});
                 conn.event(buf.items);
             } else try made.append(a, token);
-            if (conn.gone()) return run.close();
+            if (conn.gone()) {
+                try run.close();
+                return run.log("the client hung up");
+            }
         }
         try run.close();
         conn.flush();
@@ -535,8 +551,7 @@ pub const Server = struct {
                 conn.event(buf.items);
             } else try made.append(a, token);
         }
-        std.debug.print("request {d}: ", .{self.requests});
-        run.log();
+        run.log(if (run.stop_token != null) "stop" else "length");
 
         buf.clearRetainingCapacity();
         try buf.appendSlice(a, "{\"tokens\":[");
@@ -613,6 +628,7 @@ pub const Server = struct {
         const cached = slot.st.ids.items.len;
         while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) {
             try self.md.confirm();
+            std.debug.print("request {d}: the client hung up while its prompt was read, {d} of {d} tokens in\n", .{ self.requests, slot.st.ids.items.len, ids.len });
             return null;
         };
         if (conn) |c| {
@@ -897,9 +913,10 @@ pub const Run = struct {
     }
 
     /// A line to stderr: what ran, and how fast.
-    pub fn log(r: *const Run) void {
-        std.debug.print("{d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text)\n", .{
-            r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats,
+    /// The request's line in the log; `end`: what ended the reply.
+    pub fn log(r: *const Run, end: []const u8) void {
+        std.debug.print("request {d}: {d} prompt tokens ({d} cached) at {d:.0} tok/s, {d} generated at {d:.1} tok/s, {d} of {d} drafts came ({d} of {d} that repeat the text), {d:.1} s in all, ended by: {s}\n", .{
+            r.server.requests, r.prompt, r.cached, r.prefill_rate, r.made, r.speed(), r.accepted, r.verified, r.repeats_came, r.repeats, (r.prompt_ms + os.msSince(r.clock)) / 1000, end,
         });
         if (model.clock.on) {
             const b = r.by_phase;
@@ -1103,7 +1120,7 @@ fn chainOf(a: std.mem.Allocator, root: Value) !union(enum) { ok: ?Chain, bad: []
             continue;
         }
         const stage = std.meta.stringToEnum(sample.Stage, name) orelse
-            return .{ .bad = try std.fmt.allocPrint(a, "sampler `{s}` is not supported here (supported: penalties first, then top_k, top_p, min_p, temperature)", .{name}) };
+            return .{ .bad = try std.fmt.allocPrint(a, "`samplers[{d}]` is not supported here (supported: penalties first, then top_k, top_p, min_p, temperature)", .{i}) };
         try order.append(a, stage);
     }
     return .{ .ok = .{ .order = order.items, .penalties = penalties } };
@@ -1316,7 +1333,8 @@ fn rate(tokens: usize, t0: u64) f64 {
     return @as(f64, @floatFromInt(tokens)) * 1000 / @max(os.msSince(t0), 1e-3);
 }
 
-/// An OpenAI-shaped error: the response, or an event when the reply is already streaming.
+/// An OpenAI-shaped error: the response, or an event when the reply is already streaming. `message` goes to the log
+/// too, so it holds nothing that the request said.
 fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, message: []const u8) void {
     var body: std.ArrayList(u8) = .empty;
     body.appendSlice(a, "{\"error\":{\"message\":") catch return;
@@ -1326,6 +1344,7 @@ fn fail(conn: *http.Conn, a: std.mem.Allocator, status: u16, code: ?[]const u8, 
     body.appendSlice(a, "}}") catch return;
     // Events still held came from forwards that may have failed.
     conn.discard();
+    std.debug.print("a request {s} ({d}): {s}\n", .{ if (status < 500) @as([]const u8, "was refused") else "failed", status, message });
     if (conn.streaming) conn.event(body.items) else conn.respond(status, "application/json", body.items);
 }
 
@@ -1801,12 +1820,37 @@ test "samplers: none is null, penalties count only first, an unknown stage is re
     try std.testing.expectEqualSlices(sample.Stage, &.{.top_k}, first.order);
     try std.testing.expect((try parse(a, "{\"samplers\":[\"top_k\",\"penalties\"]}")) == .bad);
     try std.testing.expect((try parse(a, "{\"samplers\":\"top_k\"}")) == .bad);
-    try std.testing.expect((try parse(a, "{\"samplers\":[\"xtc\"]}")) == .bad);
+    // Named by its place: a refusal goes to the log, which holds nothing a request said.
+    try std.testing.expect(std.mem.startsWith(u8, (try parse(a, "{\"samplers\":[\"top_k\",\"xtc\"]}")).bad, "`samplers[1]` is not supported"));
     const off = penaltyOf(try std.json.parseFromSliceLeaky(Value, a, "{\"presence_penalty\":1.5}", .{}), false, 4096);
     try std.testing.expectEqual(@as(usize, 0), off.last_n);
     const on = penaltyOf(try std.json.parseFromSliceLeaky(Value, a, "{\"presence_penalty\":1.5,\"repeat_last_n\":-1}", .{}), true, 4096);
     try std.testing.expectEqual(@as(usize, 4096), on.last_n);
     try std.testing.expectEqual(@as(f32, 1.5), on.presence);
+}
+
+test "a request takes its turn and number, and one whose client hung up while it waited takes neither" {
+    var md: model.Model = undefined;
+    var server: Server = undefined;
+    server.md = &md;
+    server.lock = .{};
+    server.requests = 0;
+    var here = try http.testPair();
+    defer _ = std.c.close(here.conn.fd);
+    defer _ = std.c.close(here.client);
+    try std.testing.expect(server.wait(&here.conn));
+    server.lock.unlock();
+    try std.testing.expectEqual(@as(u64, 1), server.requests);
+    var left = try http.testPair();
+    defer _ = std.c.close(left.conn.fd);
+    _ = std.c.close(left.client);
+    // Until the close is here.
+    var readable = [1]std.c.pollfd{.{ .fd = left.conn.fd, .events = std.c.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, std.c.poll(&readable, 1, 5000));
+    try std.testing.expect(!server.wait(&left.conn));
+    // The lock is the caller's to give back, either way.
+    server.lock.unlock();
+    try std.testing.expectEqual(@as(u64, 1), server.requests);
 }
 
 test "requests the server refuses get their status and message, before any model work" {

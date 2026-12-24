@@ -647,6 +647,14 @@ client drops it. **Not confirmed**: no OpenAI client library was run against the
 - `/v1/completions` (the OpenAI text completion endpoint), `/v1/embeddings`, `/v1/responses`.
 - Listening on any address other than `127.0.0.1`.
 
+## Exit status
+
+| Status | When |
+|---|---|
+| 1 | The server cannot start: a missing or unsuitable file, a port in use, not enough memory. The last lines on stderr say why. |
+| 2 | The command line is wrong. One line on stderr says what is wrong with it. |
+| 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). |
+
 ## What the server logs
 
 The server writes its log to stdout and stderr. It writes no log file.
@@ -659,6 +667,10 @@ At startup, the server writes these lines:
 
 - `loading <pack>`: the name of the model file, without its folder.
 - When a vision tower beside the model does not fit the model: the path of that file and the error name.
+- `no images: ...`: when it found no vision tower.
+- `little memory is left beside the model and its conversations, ...`: when the memory holds only small prompt chunks,
+  so prompts are read more slowly.
+- `<name> is set, but only the bench build reads it`: for an `OPENMX_*` variable that this build ignores.
 - When more than one file could be the one to load: the folder and the names of the files in it.
 - When the Metal kernels do not compile: the kernel folder, the kernel name and the compiler's message.
 - When the model file lacks a tensor or has a type the engine cannot read: the tensor name.
@@ -669,11 +681,21 @@ At startup, the server writes these lines:
 Thus a startup line can contain a file path that you gave on the command line, or a folder that the engine
 searched. These lines come from the command line and the disk, never from a request.
 
-For each request, the server writes one line with numbers only:
+For each request that got a reply, the server writes one line:
 
 ```
-request <n>: <prompt tokens> prompt tokens (<cached> cached) at <rate> tok/s, <generated> generated at <rate> tok/s, <a> of <b> drafts came (<c> of <d> that repeat the text)
+request <n>: <prompt tokens> prompt tokens (<cached> cached) at <rate> tok/s, <generated> generated at <rate> tok/s, <a> of <b> drafts came (<c> of <d> that repeat the text), <seconds> s in all, ended by: <end>
 ```
+
+`<end>` is `stop`, `length` or `tool_calls` (the finish reason), or `the client hung up`. The seconds count from when the
+server took up the request. These lines say more when they apply:
+
+- `request <n>: waited <seconds> s for the requests before it`: one second or more.
+- `a request's client hung up while it waited, after <seconds> s`: the request never ran.
+- `request <n>: the client hung up while its prompt was read, <a> of <b> tokens in`.
+- `a request was refused (<status>): <message>` and `a request failed (<status>): <message>`: the message is the one the
+  client got. It never repeats what the request said. The refusals of a server that is busy or still loading are not
+  in the log.
 
 For a request with an image, it also writes the image size, its token count and the time to read it.
 
