@@ -108,12 +108,7 @@ pub const Tower = struct {
     pub fn load(gpa: std.mem.Allocator, dev: metal.Device, ker: *kernels.Kernels, path: []const u8, width: usize) !*Tower {
         var file = try gguf.File.open(gpa, path);
         errdefer file.deinit();
-        const p = "clip.vision.";
-        const mean = file.getArray(p ++ "image_mean") orelse return error.UnsupportedTower;
-        const scale = file.getArray(p ++ "image_std") orelse return error.UnsupportedTower;
-        // What the code below assumes of it: Qwen's merger over 2 x 2 patches, and pixels scaled to -1..1.
-        if (!std.mem.eql(u8, file.getString("clip.projector_type") orelse "", "qwen3vl_merger") or file.getInt(p ++ "spatial_merge_size") != 2 or
-            file.getInt(p ++ "projection_dim") != @as(i64, @intCast(width)) or mean.float(0) != 0.5 or scale.float(0) != 0.5 or file.firstUnsupportedTensor() != null) return error.UnsupportedTower;
+        const shape = try shapeOf(&file, width);
         const t = try gpa.create(Tower);
         t.* = .{
             .gpa = gpa,
@@ -122,22 +117,35 @@ pub const Tower = struct {
             .file = file,
             .params = undefined,
             .table = undefined,
-            .side = undefined,
+            .side = shape.side,
             .ctl = try dev.buffer(@sizeOf(model.Ctl)),
-            .blocks = @intCast(file.getInt(p ++ "block_count") orelse return error.UnsupportedTower),
-            .dim = @intCast(file.getInt(p ++ "embedding_length") orelse return error.UnsupportedTower),
-            .heads = @intCast(file.getInt(p ++ "attention.head_count") orelse return error.UnsupportedTower),
-            .patch = @intCast(file.getInt(p ++ "patch_size") orelse return error.UnsupportedTower),
+            .blocks = shape.blocks,
+            .dim = shape.dim,
+            .heads = shape.heads,
+            .patch = shape.patch,
             .out = width,
         };
         try t.wrap();
-        // A first image now rather than in a request: the kernels compile on first use.
+        try t.compile();
+        // A first image now rather than in a request.
         const gray = try fit(64, 64, 2 * t.patch);
         const px = try scratch.alloc(u8, gray[0] * gray[1] * 4);
         defer scratch.free(px);
         @memset(px, 128);
         scratch.free((try t.run(scratch, .{ .px = px, .w = gray[1], .h = gray[0] })).rows);
         return t;
+    }
+
+    /// Compiles the kernels of an image, side by side.
+    fn compile(t: *Tower) !void {
+        const none = Work{ .x = t.ctl, .h = t.ctl, .qkv = t.ctl, .heads = t.ctl, .hidden = t.ctl, .grid = .{ .rows = 4, .gw = 2 } };
+        t.ker.list();
+        // The blocks are alike: the patch embedding, one of them and the merger ask for every kernel.
+        for ([_]usize{ 0, 1, t.blocks + 1 }) |stage| t.encode(null, stage, none) catch |e| {
+            t.ker.compileListed() catch {};
+            return e;
+        };
+        try t.ker.compileListed();
     }
 
     /// The file's tensors as the kernels take them.
@@ -167,7 +175,6 @@ pub const Tower = struct {
             } else if (std.mem.eql(u8, name, "v.position_embd.weight")) {
                 t.table = try gpa.alloc(f32, n);
                 try quants.dequantize(ten.ty, ten.data, t.table);
-                t.side = std.math.sqrt(n / t.dim);
             } else if (std.mem.startsWith(u8, name, stem)) {
                 if (n != t.dim * k) return error.UnsupportedTower;
                 try quants.dequantize(ten.ty, ten.data, kernel[@intFromBool(name.len > stem.len) * n ..][0..n]);
@@ -248,8 +255,9 @@ pub const Tower = struct {
         return .{ .gh = @intCast(gh / 2), .gw = @intCast(gw / 2), .rows = try a.dupe(f32, x.as(f32)[0 .. n / 4 * t.out]) };
     }
 
-    /// Stage 0: the patch embedding, onto the positions. The last: the merger. Between them, the blocks.
-    fn encode(t: *const Tower, cmds: metal.Commands, stage: usize, w: Work) !void {
+    /// Stage 0: the patch embedding, onto the positions. The last: the merger. Between them, the blocks. No `cmds`:
+    /// the stage only asks for its kernels.
+    fn encode(t: *const Tower, cmds: ?metal.Commands, stage: usize, w: Work) !void {
         if (stage == 0) return t.linear(cmds, "v.", "patch_embd", w.h, w.x, .bias_add, false, 4);
         if (stage > t.blocks) {
             // Four patches' rows in a line are one row of four times the width.
@@ -264,9 +272,9 @@ pub const Tower = struct {
         try t.linear(cmds, block, "attn_qkv", w.h, w.qkv, .bias, true, 4);
         const grid: metal.Arg = .{ .bytes = std.mem.asBytes(&w.grid) };
         const rope = try t.ker.get("vis_rope", &head);
-        try cmds.launch(kernels.Launch{ .pipeline = rope, .groups = .{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .group = .{ 64, 1, 1 } }, &.{ .of(w.qkv), .of(w.heads), grid });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = rope, .groups = .{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .group = .{ 64, 1, 1 } }, &.{ .of(w.qkv), .of(w.heads), grid });
         const attn = try t.ker.get("vis_attn", &(head ++ [_]kernels.Macro{ .{ .name = "TM", .value = attn_rows }, .{ .name = "TN", .value = attn_keys }, .{ .name = "SGS", .value = attn_simdgroups } }));
-        try cmds.launch(kernels.Launch{ .pipeline = attn, .groups = .{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .group = .{ 32 * attn_simdgroups, 1, 1 } }, &.{ .of(w.heads), .of(w.h), grid });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = attn, .groups = .{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .group = .{ 32 * attn_simdgroups, 1, 1 } }, &.{ .of(w.heads), .of(w.h), grid });
         try t.linear(cmds, block, "attn_out", w.h, w.x, .bias_add, false, 4);
         try t.norm(cmds, block, "ln2", w);
         try t.linear(cmds, block, "ffn_up", w.h, w.hidden, .gelu, true, 4);
@@ -285,19 +293,46 @@ pub const Tower = struct {
     }
 
     /// out = act(in w^T + b) for the linear `block``leaf`, `per` rows a token (kernels/gemm.metal).
-    fn linear(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
+    fn linear(t: *const Tower, cmds: ?metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
         const w = try t.weight(block, leaf);
         var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
         l.groups[1] = std.math.divCeil(usize, t.ctl.as(model.Ctl)[0].n * per, kernels.gemmRows(w.k)) catch unreachable;
-        try cmds.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
+        if (cmds) |c| try c.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
     }
 
     /// h = the layer norm `block``leaf` of the streams, as halfs (kernels/vis_norm.metal).
-    fn norm(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
+    fn norm(t: *const Tower, cmds: ?metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
         const p = try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }});
-        try cmds.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
+        if (cmds) |c| try c.launch(kernels.Launch{ .pipeline = p, .groups = .{ w.grid.rows, 1, 1 }, .group = .{ t.dim / 4, 1, 1 } }, &.{ .of(w.x), try t.param(block, leaf ++ ".weight"), try t.param(block, leaf ++ ".bias"), .of(w.h) });
     }
 };
+
+const Shape = struct { blocks: usize, dim: usize, heads: usize, patch: usize, side: usize };
+
+/// The tower in `file`, for a trunk `width` wide, where it is one that this code runs. Qwen's other models have
+/// mmproj files much like it: Qwen3-VL's tower feeds the trunk's first layers too (`deepstack`), which would be left out.
+fn shapeOf(file: *const gguf.File, width: usize) !Shape {
+    const p = "clip.vision.";
+    const mean = file.getArray(p ++ "image_mean") orelse return error.UnsupportedTower;
+    const scale = file.getArray(p ++ "image_std") orelse return error.UnsupportedTower;
+    // What the tower's code assumes: Qwen's merger over 2 x 2 patches, and pixels scaled to -1..1.
+    if (!std.mem.eql(u8, file.getString("clip.projector_type") orelse "", "qwen3vl_merger") or file.getInt(p ++ "spatial_merge_size") != 2 or
+        file.getInt(p ++ "projection_dim") != @as(i64, @intCast(width)) or file.firstUnsupportedTensor() != null) return error.UnsupportedTower;
+    for (0..3) |c| if (mean.float(c) != 0.5 or scale.float(c) != 0.5) return error.UnsupportedTower;
+    for (file.tensors.keys()) |name| if (std.mem.startsWith(u8, name, "v.deepstack.")) return error.UnsupportedTower;
+    var s: Shape = undefined;
+    inline for (.{ "blocks", "dim", "heads", "patch" }, .{ "block_count", "embedding_length", "attention.head_count", "patch_size" }) |to, key| {
+        const n = file.getInt(p ++ key) orelse return error.UnsupportedTower;
+        if (n <= 0 or n > 1 << 16) return error.UnsupportedTower;
+        @field(s, to) = @intCast(n);
+    }
+    // The attention's multiply (kernels/vis_attn.metal) makes columns in eights.
+    if (s.dim % s.heads != 0 or s.dim / s.heads % 8 != 0 or s.patch > 128) return error.UnsupportedTower;
+    const table = file.tensors.get("v.position_embd.weight") orelse return error.MissingTensor;
+    s.side = std.math.sqrt(table.elems() / s.dim);
+    if (s.side == 0 or table.elems() != s.side * s.side * s.dim) return error.UnsupportedTower;
+    return s;
+}
 
 /// What the tower's first stage reads of an image: its patches' pixels, scaled to -1..1, and their learned positions.
 const Prep = struct {
@@ -991,6 +1026,72 @@ test "a picture's rows are known from its header, as many as its pixels then mak
         try std.testing.expectEqual(shown.w * shown.h / 1024, try declaredRows(png, 16));
     }
     try std.testing.expectError(error.ImageTooThin, declaredRows(try testPng(a, 1000, 1, 8, try zlibZeros(a, 1001)), 16));
+}
+
+test "the kernels of an image compile side by side, all of them before the first image" {
+    // The tower of the model, its weights by shape alone: nothing runs.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev = try metal.Device.init();
+    var ker = kernels.Kernels{ .gpa = a, .dev = dev, .dir = "kernels" };
+    const some = try dev.buffer(@sizeOf(model.Ctl));
+    defer some.deinit();
+    const dim = 1152;
+    var t = Tower{ .gpa = a, .dev = dev, .ker = &ker, .file = undefined, .params = some, .table = undefined, .side = 48, .ctl = some, .blocks = 27, .dim = dim, .heads = 16, .patch = 16, .out = 2048 };
+    for ([_]struct { []const u8, usize, usize }{
+        .{ "v.patch_embd", 768, dim },      .{ "v.blk.0.attn_qkv", dim, 3 * dim }, .{ "v.blk.0.attn_out", dim, dim }, .{ "v.blk.0.ffn_up", dim, 4304 },
+        .{ "v.blk.0.ffn_down", 4304, dim }, .{ "mm.0", 4 * dim, 4 * dim },         .{ "mm.2", 4 * dim, 2048 },
+    }) |w| {
+        try t.weights.put(a, try std.fmt.allocPrint(a, "{s}.weight", .{w[0]}), .{ .buf = some, .off = 0, .k = w[1], .n = w[2] });
+        try t.param_at.put(a, try std.fmt.allocPrint(a, "{s}.bias", .{w[0]}), 0);
+    }
+    for ([_][]const u8{ "v.blk.0.ln1", "v.blk.0.ln2", "v.post_ln" }) |n| for ([_][]const u8{ "weight", "bias" }) |part| try t.param_at.put(a, try std.fmt.allocPrint(a, "{s}.{s}", .{ n, part }), 0);
+    some.as(model.Ctl)[0].n = 64;
+    try t.compile();
+    // Seven linears, the norm, the rope and the attention.
+    try std.testing.expectEqual(@as(usize, 10), ker.compiled);
+    const none = Work{ .x = some, .h = some, .qkv = some, .heads = some, .hidden = some, .grid = .{ .rows = 256, .gw = 16 } };
+    ker.list();
+    for ([_]usize{ 0, 1, t.blocks + 1 }) |stage| try t.encode(null, stage, none);
+    try std.testing.expectEqual(@as(usize, 0), ker.listed.count());
+}
+
+test "a tower is taken only when it is one this code runs" {
+    const a = std.testing.allocator;
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(a) };
+    defer f.arena.deinit();
+    const m = f.arena.allocator();
+    const half = std.mem.asBytes(&[3]f32{ 0.5, 0.5, 0.5 });
+    try f.kv.put(m, "clip.projector_type", .{ .string = "qwen3vl_merger" });
+    for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| try f.kv.put(m, key, .{ .array = .{ .elem_type = .f32, .len = 3, .bytes = half } });
+    const numbers = [_]struct { []const u8, u64 }{
+        .{ "clip.vision.spatial_merge_size", 2 },  .{ "clip.vision.projection_dim", 2048 },     .{ "clip.vision.block_count", 27 },
+        .{ "clip.vision.embedding_length", 1152 }, .{ "clip.vision.attention.head_count", 16 }, .{ "clip.vision.patch_size", 16 },
+    };
+    for (numbers) |n| try f.kv.put(m, n[0], .{ .uint = n[1] });
+    const table = "v.position_embd.weight";
+    const ten = gguf.Tensor{ .dims = .{ 1152, 48 * 48, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} };
+    try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
+    try f.tensors.put(m, table, ten);
+    try std.testing.expectEqual(Shape{ .blocks = 27, .dim = 1152, .heads = 16, .patch = 16, .side = 48 }, try shapeOf(&f, 2048));
+    // Another trunk's; no blocks, no heads, no patch; heads that do not divide the width; a table that is no square.
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 4096));
+    for ([_]struct { []const u8, u64 }{ .{ "block_count", 0 }, .{ "attention.head_count", 0 }, .{ "attention.head_count", 7 }, .{ "patch_size", 0 }, .{ "embedding_length", 1151 } }) |bad| {
+        const key = try std.fmt.allocPrint(m, "clip.vision.{s}", .{bad[0]});
+        const was = f.kv.get(key).?;
+        try f.kv.put(m, key, .{ .uint = bad[1] });
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+        try f.kv.put(m, key, was);
+    }
+    var odd = ten;
+    odd.dims[1] = 48 * 47;
+    try f.tensors.put(m, table, odd);
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+    try f.tensors.put(m, table, ten);
+    _ = try shapeOf(&f, 2048);
+    try f.tensors.put(m, "v.deepstack.8.fc1.weight", ten);
+    try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
 }
 
 test "the first stage's patches and positions are each patch's own, in merge order" {
