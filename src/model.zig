@@ -2760,6 +2760,10 @@ pub const Model = struct {
         var was: usize = 0;
         for (0..count) |_| {
             const w = try nextWeight(bytes, &from, &md.file.tensors);
+            if (!standsIn(w.name, md.file.tensors.get(w.name).?, md.banked.contains(w.name))) {
+                std.debug.print("weights file: {s} is read from the pack alone, the file's would never run\n", .{w.name});
+                return error.BadWeights;
+            }
             @memcpy(buf.bytes()[at..][0..w.data.len], w.data);
             try md.repacked.put(md.gpa, w.name, .{ .buf = buf, .off = at, .ty = w.ty });
             was += w.was;
@@ -2768,6 +2772,12 @@ pub const Model = struct {
         if (from != bytes.len) return error.BadWeights;
         md.dev.publish(buf, 0, at);
         std.debug.print("weights of {s}: {d:.1} MB for {d:.1} MB\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(at)) / 1e6, @as(f64, @floatFromInt(was)) / 1e6 });
+    }
+
+    /// Whether the forward reads a weights file's copy of this tensor. Not of those `loadParams` takes from the pack, of the
+    /// two tables whose rows the CPU copies from it, nor of a bank packed from it (`banked`).
+    fn standsIn(name: []const u8, t: gguf.Tensor, banked: bool) bool {
+        return !banked and !isParam(name, t) and !std.mem.eql(u8, name, "token_embd.weight") and !std.mem.eql(u8, name, "per_layer_token_embd.weight");
     }
 
     /// The weight at `from` of a weights file, which then stands at the next one; `name` is the pack's own copy of it.
@@ -5997,6 +6007,81 @@ test "a trained head's file may name the ids of its shortlist: whole groups of 3
     }
 }
 
+test "changed and cut files of a trained head and of weights are read or refused, whatever their lengths say" {
+    const gpa = std.testing.allocator;
+    var known: std.StringArrayHashMapUnmanaged(gguf.Tensor) = .empty;
+    defer known.deinit(gpa);
+    const own: [512]u8 = @splat(1);
+    const names = [_][]const u8{ "blk.40.attn_q.weight", "blk.40.nextn.enorm.weight" };
+    try known.put(gpa, names[0], .{ .dims = .{ 128, 2, 1, 1 }, .n_dims = 2, .ty = .f16, .data = &own });
+    try known.put(gpa, names[1], .{ .dims = .{ 32, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = own[0..128] });
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(gpa);
+    var weights: std.ArrayList(u8) = .empty;
+    defer weights.deinit(gpa);
+    try head.appendSlice(gpa, std.mem.asBytes(&TrainedHead.magic));
+    try head.appendSlice(gpa, &TrainedHead.fingerprint(&known, "blk.40."));
+    try head.appendSlice(gpa, std.mem.asBytes(&@as(u32, 3)));
+    for (names, [_]u32{ 256, 32 }) |name, n| {
+        const leaf = name["blk.40.".len..];
+        const len = n / 32 * 34;
+        try head.appendSlice(gpa, std.mem.asBytes(&@as(u32, @intCast(leaf.len))));
+        try head.appendSlice(gpa, leaf);
+        try head.appendSlice(gpa, std.mem.asBytes(&[2]u32{ @backingInt(quants.GgmlType.q8_0), n }));
+        try head.appendNTimes(gpa, 3, len);
+        try weights.appendSlice(gpa, std.mem.asBytes(&[4]u32{ @intCast(name.len), @backingInt(quants.GgmlType.q8_0), len, 0 }));
+        try weights.appendSlice(gpa, name);
+        try weights.appendNTimes(gpa, 3, len);
+    }
+    try head.appendSlice(gpa, std.mem.asBytes(&@as(u32, TrainedHead.ids_name.len)));
+    try head.appendSlice(gpa, TrainedHead.ids_name);
+    try head.appendSlice(gpa, std.mem.asBytes(&[2]u32{ TrainedHead.ids_type, 32 }));
+    for (0..32) |i| try head.appendSlice(gpa, std.mem.asBytes(&@as(u32, @intCast(5 * i))));
+
+    var prng = std.Random.DefaultPrng.init(0x4ead);
+    const rng = prng.random();
+    var read = [2]usize{ 0, 0 };
+    for (0..20000) |round| for ([_][]const u8{ head.items, weights.items }, 0..) |whole, kind| {
+        const bytes = try gpa.dupe(u8, whole);
+        defer gpa.free(bytes);
+        // The first round is the file as it was made.
+        for (0..if (round == 0) 0 else rng.uintLessThan(usize, 4)) |_| {
+            const at = rng.uintLessThan(usize, bytes.len);
+            // A length or a type is four bytes: often all of them.
+            if (rng.boolean() and at + 4 <= bytes.len) {
+                std.mem.writeInt(u32, bytes[at..][0..4], switch (rng.uintLessThan(u8, 3)) {
+                    0 => std.math.maxInt(u32),
+                    1 => rng.uintLessThan(u32, 1024),
+                    else => rng.int(u32),
+                }, .little);
+            } else bytes[at] = rng.int(u8);
+        }
+        const cut = bytes[0..if (round % 4 == 1) rng.uintAtMost(usize, bytes.len) else bytes.len];
+        if (kind == 0) {
+            var patch = TrainedHead.parse(gpa, cut, &known, "blk.40.") catch continue;
+            for (patch.names[0..patch.n], patch.tensors[0..patch.n]) |name, t| {
+                const pack = known.get(name).?;
+                try std.testing.expectEqualSlices(u64, &pack.dims, &t.dims);
+                var y: [256]f32 = undefined;
+                try quants.dequantize(t.ty, t.data, y[0..@intCast(pack.elems())]);
+            }
+            patch.bytes = &.{};
+            patch.deinit(gpa);
+        } else {
+            var from: usize = 0;
+            while (from != cut.len) {
+                const w = Model.nextWeight(cut, &from, &known) catch break;
+                var y: [256]f32 = undefined;
+                try quants.dequantize(w.ty, w.data, y[0..@intCast(known.get(w.name).?.elems())]);
+            } else read[kind] += 1;
+            continue;
+        }
+        read[kind] += 1;
+    };
+    // Many stay whole: the data is most of a file.
+    try std.testing.expect(read[0] > 1000 and read[1] > 1000);
+}
+
 test "the shortlist holds the ids its file names, else those below its size" {
     const gpa = std.testing.allocator;
     var md: Model = undefined;
@@ -6077,6 +6162,12 @@ test "a weights file gives the pack's own names and sizes, and a damaged one an 
     try std.testing.expectEqual(quants.GgmlType.i4s, w.ty);
     try std.testing.expectEqualSlices(u8, &data, w.data);
     try std.testing.expectEqual(bytes.len, from);
+    // Those the pack's copy of is read whatever the file says would be left out in silence.
+    try std.testing.expect(Model.standsIn(name, own, false) and !Model.standsIn(name, own, true));
+    try std.testing.expect(!Model.standsIn("token_embd.weight", own, false) and !Model.standsIn("blk.0.ssm_conv1d.weight", own, false));
+    var norm = own;
+    norm.n_dims = 1;
+    try std.testing.expect(!Model.standsIn("blk.0.attn_q_norm.weight", norm, false));
     // Cut short, a type it cannot be, a length that is not the weight's, a weight the pack does not have.
     for ([_]usize{ 0, 15, 20, bytes.len - 1 }) |n| {
         from = 0;
