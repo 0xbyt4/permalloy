@@ -26,9 +26,11 @@ pub fn writeAll(fd: c_int, bytes: []const u8) void {
     }
 }
 
+/// A clock that stands still while the Mac sleeps, as `metal.hostSeconds`: a reply the Mac slept through is not slower
+/// for it, and no time limit runs out in the sleep.
 pub fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -203,7 +205,10 @@ const max_span_readers = 8;
 
 /// Rows `picks` of `row` bytes each of the table at byte `base` of the file open as `fd`, one after another into `dst`,
 /// by up to `readers` threads. `seen` has a bit for each `seen_page` bytes of the table (`seenWords`): what was read
-/// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread.
+/// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread. The
+/// system lets go of cached pages as it needs the memory: where many of the rows taken from the mapping had to come from
+/// the disk again, `seen` is cleared, or in a server that runs for days every page would count as cached for good. The
+/// faults are the whole process's: too few rows from the mapping (`least_mapped`) say nothing about the table's pages.
 /// Threads that fault pages of one mapping in from the disk wait for each other in the kernel, but a pread costs its call
 /// (1 us, one at a time) for a cached row too. On an M5 Pro, 65536 random rows of a 40 GB table: from the disk 156-195
 /// ms by pread and 524-760 by faults, from the cache 70 ms by pread and 1-14 from the mapping.
@@ -217,6 +222,8 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
         row: usize,
         seen: []u32,
         next: std.atomic.Value(usize) = .init(0),
+        /// Rows taken from the mapping.
+        mapped: std.atomic.Value(usize) = .init(0),
 
         /// The rows a reader takes at a time.
         const share = 16;
@@ -238,11 +245,13 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
                         if (n == to.len) continue;
                     }
                     @memcpy(to, j.map[from..][0..j.row]);
+                    _ = j.mapped.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
     var job = Job{ .fd = fd, .base = base, .map = map, .dst = dst, .picks = picks, .row = row, .seen = seen };
+    const faults = diskFaults();
     var threads: [max_readers]std.Thread = undefined;
     const want = @min(readers, max_readers, (picks.len + Job.share - 1) / Job.share);
     var n: usize = 0;
@@ -250,6 +259,17 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
     while (n + 1 < want) : (n += 1) threads[n] = std.Thread.spawn(.{ .stack_size = 256 << 10 }, Job.run, .{&job}) catch break;
     job.run();
     for (threads[0..n]) |t| t.join();
+    // A fault costs some 8 us, a pread of a cached row 1: past one in eight, the preads are the faster.
+    const mapped = job.mapped.load(.monotonic);
+    if (mapped >= least_mapped and 8 * (diskFaults() - faults) > mapped) @memset(seen, 0);
+}
+
+/// Rows from the mapping in one `readRows` from which on its faults are judged: fewer cost under 10 ms if all fault.
+const least_mapped = 1024;
+
+/// The page faults of this process so far that went to the disk.
+fn diskFaults() usize {
+    return @intCast(std.posix.getrusage(std.posix.rusage.SELF).majflt);
 }
 
 pub const max_readers = 64;
@@ -340,6 +360,48 @@ test "a group's wait ends after all the work started since the last one" {
         group.wait();
         started += more;
         try std.testing.expectEqual(started, work.done.load(.acquire));
+    }
+}
+
+test "pages the system let go of are read with pread again" {
+    const c = struct {
+        extern "c" fn mincore(addr: *const anyopaque, len: usize, vec: [*]u8) c_int;
+    };
+    const pages = 2 * least_mapped;
+    const size = pages * seen_page;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const file = try dir.dir.createFile(io, "table", .{ .read = true });
+    defer file.close(io);
+    // Written past the file cache: none of its pages is in memory.
+    _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+    const data = try std.testing.allocator.alloc(u8, size);
+    defer std.testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i / seen_page * 7 + i % 251);
+    try file.writePositionalAll(io, data, 0);
+    _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 0));
+    const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    defer std.posix.munmap(map);
+    var there: [pages]u8 = undefined;
+    if (c.mincore(map.ptr, size, &there) != 0) return error.SkipZigTest;
+    for (there) |t| if (t & 1 != 0) return error.SkipZigTest;
+    const row = 256;
+    var picks: [pages]u64 = undefined;
+    for (&picks, 0..) |*p, i| p.* = i * 101 % pages * (seen_page / row);
+    var got: [pages * row]u8 = undefined;
+    var seen: [seenWords(size)]u32 = @splat(std.math.maxInt(u32));
+    // A few rows from the disk do not make the marks of all pages worthless.
+    readRows(file.handle, 0, map, &got, picks[0..64], row, 4, &seen);
+    for (seen) |w| try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), w);
+    readRows(file.handle, 0, map, &got, &picks, row, 4, &seen);
+    for (seen) |w| try std.testing.expectEqual(@as(u32, 0), w);
+    // Read once more: all of them count as cached, and are.
+    for (0..2) |_| readRows(file.handle, 0, map, &got, &picks, row, 4, &seen);
+    for (picks, 0..) |p, i| {
+        const at: usize = @intCast(p * row);
+        try std.testing.expectEqualSlices(u8, data[at..][0..row], got[i * row ..][0..row]);
+        try std.testing.expect(seen[at / seen_page / 32] >> @intCast(at / seen_page % 32) & 1 == 1);
     }
 }
 
