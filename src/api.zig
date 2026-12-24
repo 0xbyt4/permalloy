@@ -26,6 +26,10 @@ const too_large = std.fmt.comptimePrint("a picture may be at most {d} pixels on 
 const bad_format = "a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP";
 const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d} times its short side", .{vision.max_ratio});
 
+/// The 404: a client set up with the wrong base URL is the usual reason.
+const no_endpoint = "no such endpoint: there are GET /health, GET /v1/models, POST /v1/chat/completions, POST /completion, " ++
+    "POST /tokenize, POST /detokenize and POST /slots/N/erase (the base URL of an OpenAI client ends in /v1)";
+
 /// The 500 of a request whose slot could not grow (`state.Cache.acquire`): what the slots hold stays.
 const no_room = "not enough memory for this conversation's length; the server keeps what it holds";
 
@@ -268,7 +272,7 @@ pub const Server = struct {
             if (at >= self.cache.count) return fail(conn, a, 400, null, "no such slot");
             return self.erase(conn, at) catch |e| self.failed(conn, a, e);
         }
-        fail(conn, a, 404, null, "no such endpoint");
+        fail(conn, a, 404, null, no_endpoint);
     }
 
     /// Lets go of a slot's conversation and of the memory it took.
@@ -310,22 +314,30 @@ pub const Server = struct {
     }
 
     fn chatCompletions(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
-        if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
+        if (try mistyped(a, root, &chat_fields)) |text| return fail(conn, a, 400, null, text);
         const messages = field(root, "messages") orelse return fail(conn, a, 400, null, "`messages` is required");
-        if (messages != .array) return fail(conn, a, 400, null, "`messages` must be an array");
         // What openmx does not do is refused, not ignored: several choices, and output constrained to JSON.
-        if ((number(field(root, "n")) orelse 1) != 1) return fail(conn, a, 400, null, "`n` must be 1");
-        if (string(field(field(root, "response_format") orelse .null, "type"))) |format| {
-            if (!std.mem.eql(u8, format, "text")) return fail(conn, a, 400, null, "`response_format` is not supported");
+        if ((number(field(root, "n")) orelse 1) != 1) return fail(conn, a, 400, null, "`n` must be 1: a request gets one reply");
+        if (field(root, "response_format")) |format| {
+            if (!std.mem.eql(u8, string(field(format, "type")) orelse "", "text")) return fail(conn, a, 400, null, "`response_format` may only be {\"type\":\"text\"}: there is no JSON mode and no JSON schema");
         }
+        if (messages.array.items.len == 0) return fail(conn, a, 400, null, "`messages` must hold at least one message");
         const no_tools = std.mem.eql(u8, string(field(root, "tool_choice")) orelse "", "none");
         const one_call = !(boolean(field(root, "parallel_tool_calls")) orelse true);
-        const tools: []const Value = if (field(root, "tools")) |t| (if (t == .array and !no_tools) t.array.items else &.{}) else &.{};
+        const listed: []const Value = if (field(root, "tools")) |t| t.array.items else &.{};
+        for (listed, 0..) |tool, i| {
+            const name = string(field(field(tool, "function") orelse tool, "name")) orelse "";
+            if (name.len == 0) return fail(conn, a, 400, null, try std.fmt.allocPrint(a, "`tools[{d}]` must be a function tool with a name: {{\"type\":\"function\",\"function\":{{\"name\":...}}}}", .{i}));
+        }
+        const tools: []const Value = if (no_tools) &.{} else listed;
         const stream = boolean(field(root, "stream")) orelse false;
         const include_usage = boolean(field(field(root, "stream_options") orelse .null, "include_usage")) orelse false;
         const effort = effortOf(root);
-        const limit: usize = if (number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens"))) |n| whole(n, std.math.maxInt(usize)) else std.math.maxInt(usize);
+        const limit = limitOf(number(field(root, "max_completion_tokens")) orelse number(field(root, "max_tokens")));
         const top_logprobs: ?usize = if (boolean(field(root, "logprobs")) orelse false)
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
@@ -335,19 +347,21 @@ pub const Server = struct {
             .ok => |named| named,
             .bad => |text| return fail(conn, a, 400, null, text),
         };
+        if (chain) |named| if (penaltyFault(root, named.penalties)) |text| return fail(conn, a, 400, null, text);
         var stops: std.ArrayList([]const u8) = .empty;
         if (field(root, "stop")) |s| switch (s) {
             .string => |one| try stops.append(a, one),
-            .array => |many| for (many.items) |one| try stops.append(a, string(one) orelse continue),
-            else => {},
+            .array => |many| for (many.items, 0..) |one, i| try stops.append(a, string(one) orelse
+                return fail(conn, a, 400, null, try std.fmt.allocPrint(a, "`stop[{d}]` must be a string, not {s}", .{ i, typeOf(one) }))),
+            else => unreachable, // `chat_fields`
         };
 
         var ids: std.ArrayList(u32) = .empty;
         var images: std.ArrayList(Value) = .empty;
         const renderer = chat.Renderer{ .gpa = a, .tok = self.tok, .out = &ids, .images = &images };
         renderer.render(messages.array.items, tools, effort) catch |e| return switch (e) {
-            error.OutOfMemory => e,
-            else => fail(conn, a, 400, null, @errorName(e)),
+            error.BadMessage, error.UnsupportedContent, error.BadToolArguments => fail(conn, a, 400, null, try messageFault(a, self.tok, messages.array.items, e)),
+            else => e,
         };
         // Pictures as /completion takes them: at most `images_kept`, and a prompt that fits with the smallest.
         if (images.items.len > 0) {
@@ -355,15 +369,12 @@ pub const Server = struct {
             if (images.items.len > images_kept) return fail(conn, a, 400, null, too_many);
             const least = leastTokens(ids.items.len, images.items.len, s.least_rows);
             if (least >= s.ctx) return fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is at least {d} tokens with its pictures, the context {d} (--ctx)", .{ least, s.ctx }));
-        }
+        } else if (ids.items.len >= self.md.ctx) return chatTooLong(conn, a, ids.items.len, self.md.ctx); // Not after a wait for the engine.
 
         if (!self.wait(conn)) return;
         defer self.line.leave();
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
-        if (ids.items.len >= self.md.ctx) {
-            const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
-            return fail(conn, a, 400, "context_length_exceeded", text);
-        }
+        if (ids.items.len >= self.md.ctx) return chatTooLong(conn, a, ids.items.len, self.md.ctx);
         var head: std.ArrayList(u8) = .empty;
         try head.print(a, "\"id\":\"chatcmpl-{x:0>8}\",\"created\":{d},\"model\":", .{ self.requests, os.unixTime() });
         try http.jsonString(a, &head, self.model_name);
@@ -379,7 +390,7 @@ pub const Server = struct {
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = if (chain != null) @floatCast(number(field(root, "min_p")) orelse 0) else 0,
             .order = if (chain) |named| named.order else &sample.default_order,
-            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
+            .rng = .init(seedOf(root) orelse os.nowNs() % (1 << 52)),
         }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
@@ -422,11 +433,14 @@ pub const Server = struct {
     /// one id a chunk (`"tokens":[id]`, `"content":""`), and a last chunk with `stop_type` and `timings`. A reply that
     /// ends on a stop token sends that token in a chunk of its own first, as llama-server does.
     fn completion(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
-        if (root != .object) return fail(conn, a, 400, null, "request body must be a JSON object");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
+        if (try mistyped(a, root, &completion_fields)) |text| return fail(conn, a, 400, null, text);
         const vocab = self.md.hp.vocab;
         const listed = field(root, "prompt") orelse return fail(conn, a, 400, null, "`prompt` is required");
-        if (listed != .array or listed.array.items.len == 0) return fail(conn, a, 400, null, "`prompt` must be a non-empty list of token ids");
+        if (listed != .array or listed.array.items.len == 0) return fail(conn, a, 400, null, "`prompt` must be a non-empty list of token ids: POST /tokenize gives a text's");
         const ids = try a.alloc(u32, listed.array.items.len);
         // An id at or past the vocabulary would read past the embedding; bit 31 marks an image's rows.
         for (listed.array.items, ids, 0..) |v, *id, i| {
@@ -445,8 +459,7 @@ pub const Server = struct {
             .too_long => |least| return fail(conn, a, 400, "exceed_context_size_error", try std.fmt.allocPrint(a, "request (at least {d} tokens with its pictures) exceeds the available context size ({d} tokens), try increasing it", .{ least, self.md.ctx })),
         };
         const stream = boolean(field(root, "stream")) orelse false;
-        const n_predict = number(field(root, "n_predict")) orelse -1;
-        const limit: usize = if (n_predict < 0) std.math.maxInt(usize) else whole(n_predict, std.math.maxInt(usize));
+        const limit = limitOf(number(field(root, "n_predict")));
 
         // The sampler chain. Without `samplers`, llama-server's default one less what openmx has not.
         const chain = switch (try chainOf(a, root)) {
@@ -467,9 +480,12 @@ pub const Server = struct {
                     .float => |x| @floatCast(x),
                     else => return fail(conn, a, 400, null, bad),
                 };
+                // Past what a logit holds: below, it is a ban; above, no chance could be worked out.
+                if (std.math.isPositiveInf(by)) return fail(conn, a, 400, null, bad);
                 try bias.append(a, .{ .id = @intCast(id_v.integer), .by = by });
             }
         }
+        if (penaltyFault(root, chain.penalties)) |text| return fail(conn, a, 400, null, text);
         const penalty = penaltyOf(root, chain.penalties, self.md.ctx);
 
         // The DRY rule (llama.cpp's `dry_multiplier`, `dry_base`, `dry_allowed_length`), read over a thought's own
@@ -493,6 +509,8 @@ pub const Server = struct {
             dry.close = std.fmt.parseInt(u32, it.next() orelse "", 10) catch null;
         };
 
+        // Not after a wait for the engine.
+        if (pictures.len == 0 and ids.len >= self.md.ctx) return completionTooLong(conn, a, ids.len, self.md.ctx);
         if (!self.wait(conn)) return;
         defer self.line.leave();
         // Each picture's `<|image_pad|>` becomes its rows, as in /v1/chat/completions: the prompt's length, cached
@@ -503,10 +521,7 @@ pub const Server = struct {
             self.see(a, &seen, pictures) catch |e| return if (refusal(e)) |text| fail(conn, a, 400, null, text) else e;
             prompt = seen.items;
         }
-        if (prompt.len >= self.md.ctx) {
-            const text = try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ prompt.len, self.md.ctx });
-            return fail(conn, a, 400, "exceed_context_size_error", text);
-        }
+        if (prompt.len >= self.md.ctx) return completionTooLong(conn, a, prompt.len, self.md.ctx);
         if (stream) conn.sseStart();
         var run = try self.start(a, prompt, .{
             .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
@@ -514,7 +529,7 @@ pub const Server = struct {
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .min_p = @floatCast(number(field(root, "min_p")) orelse 0),
             .order = chain.order,
-            .rng = .init(whole(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))), std.math.maxInt(u64))),
+            .rng = .init(seedOf(root) orelse os.nowNs() % (1 << 52)),
         }, conn, slotOf(root), limit) orelse return;
         defer self.md.settled = null;
         errdefer run.slot.spoiled = true;
@@ -570,8 +585,12 @@ pub const Server = struct {
     /// llama-server's `POST /tokenize`: `content` as ids, control-token strings in it as their ids unless
     /// `parse_special` is false. Qwen4 adds no BOS, so `add_special` changes nothing.
     fn tokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         const content = string(field(root, "content")) orelse return fail(conn, a, 400, null, "`content` must be a string");
+        if (try mistyped(a, root, &.{.{ "parse_special", .boolean }})) |text| return fail(conn, a, 400, null, text);
         var ids: std.ArrayList(u32) = .empty;
         try self.tok.encode(a, content, boolean(field(root, "parse_special")) orelse true, &ids);
         var out: std.ArrayList(u8) = .empty;
@@ -584,7 +603,10 @@ pub const Server = struct {
     /// llama-server's `POST /detokenize`: `tokens`, a list of ids, as their text, control tokens written out. A client
     /// of `/completion`, which streams ids only, reads its reply with it.
     fn detokenize(self: *Server, conn: *http.Conn, a: std.mem.Allocator, body: []const u8) !void {
-        const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return fail(conn, a, 400, null, "request body is not valid JSON");
+        const root = switch (try parseBody(a, body)) {
+            .ok => |object| object,
+            .bad => |text| return fail(conn, a, 400, null, text),
+        };
         switch (try detokenized(a, root, self.tok.tokens)) {
             .ok => |out| conn.respond(200, "application/json", out),
             .bad => |text| fail(conn, a, 400, null, text),
@@ -1035,6 +1057,8 @@ fn adjustLogits(a_: ?std.mem.Allocator, logits: []f32, ids: []const u32, p: Pena
     // The DRY rule (`sample.Dry`): the tokens that go on with a long repeat of the thought's own text.
     var hits: [64]sample.Dry.Hit = undefined;
     for (hits[0..dry.hits(ids, &hits)]) |h| {
+        // A picture that followed the run earlier: its id indexes no logit.
+        if (model.isImage(h.id)) continue;
         const old = logits[h.id];
         logits[h.id] = old - h.by;
         try changes.append(a, .{ .old = old, .new = logits[h.id] });
@@ -1138,6 +1162,103 @@ fn penaltyOf(root: Value, on: bool, ctx: usize) Penalty {
         .frequency = @floatCast(number(field(root, "frequency_penalty")) orelse 0),
         .presence = @floatCast(number(field(root, "presence_penalty")) orelse 0),
     };
+}
+
+/// Why the penalties a request asks for, where its chain runs them (`on`), cannot be: a repeat penalty divides.
+fn penaltyFault(root: Value, on: bool) ?[]const u8 {
+    return if (on and (number(field(root, "repeat_penalty")) orelse 1) <= 0) "`repeat_penalty` must be above 0 (1: no penalty)" else null;
+}
+
+/// What a field of a request must be.
+const Kind = enum { boolean, number, whole, string, list, object, stop, choice };
+const Typed = struct { []const u8, Kind };
+
+/// The fields the endpoints read, `/v1/chat/completions` and `/completion`, but for the ones whose own check says more.
+const chat_fields = [_]Typed{
+    .{ "messages", .list },               .{ "stream", .boolean },          .{ "stream_options", .object },
+    .{ "max_completion_tokens", .whole }, .{ "max_tokens", .whole },        .{ "stop", .stop },
+    .{ "tools", .list },                  .{ "tool_choice", .choice },      .{ "parallel_tool_calls", .boolean },
+    .{ "reasoning_effort", .string },     .{ "enable_thinking", .boolean }, .{ "chat_template_kwargs", .object },
+    .{ "logprobs", .boolean },            .{ "top_logprobs", .whole },      .{ "n", .whole },
+    .{ "response_format", .object },
+} ++ sampling_fields;
+const completion_fields = [_]Typed{
+    .{ "stream", .boolean },        .{ "n_predict", .whole }, .{ "n_probs", .whole },
+    .{ "dry_multiplier", .number }, .{ "dry_base", .number }, .{ "dry_allowed_length", .whole },
+} ++ sampling_fields;
+const sampling_fields = [_]Typed{
+    .{ "temperature", .number },      .{ "top_k", .whole },           .{ "top_p", .number },
+    .{ "min_p", .number },            .{ "seed", .whole },            .{ "id_slot", .whole },
+    .{ "repeat_last_n", .whole },     .{ "repeat_penalty", .number }, .{ "frequency_penalty", .number },
+    .{ "presence_penalty", .number },
+};
+
+/// Why a field of `root` cannot be read, null when all can: a value of another type is refused, as passing over a
+/// `"max_tokens":"100"` would run a reply without a limit. The two fields inside another object that are read are
+/// checked with it.
+fn mistyped(a: std.mem.Allocator, root: Value, fields: []const Typed) !?[]const u8 {
+    for (fields) |f| {
+        const v = field(root, f[0]) orelse continue;
+        const fits, const wants = switch (f[1]) {
+            .boolean => .{ v == .bool, "true or false" },
+            .number => .{ number(v) != null, "a number" },
+            .whole => .{ if (number(v)) |x| x == @trunc(x) else false, "a whole number" },
+            .string => .{ v == .string, "a string" },
+            .list => .{ v == .array, "a list" },
+            .object => .{ v == .object, "an object" },
+            .stop => .{ v == .string or v == .array, "a string or a list of strings" },
+            .choice => .{ v == .string or v == .object, "a string or an object" },
+        };
+        if (!fits) return try std.fmt.allocPrint(a, "`{s}` must be {s}, not {s}", .{ f[0], wants, typeOf(v) });
+        if (f[1] == .number and @abs(number(v).?) > std.math.floatMax(f32)) return try std.fmt.allocPrint(a, "`{s}` is too large a number", .{f[0]});
+        for ([_][2][]const u8{ .{ "stream_options", "include_usage" }, .{ "chat_template_kwargs", "enable_thinking" } }) |in| {
+            if (!std.mem.eql(u8, f[0], in[0])) continue;
+            const inner = field(v, in[1]) orelse continue;
+            if (inner != .bool) return try std.fmt.allocPrint(a, "`{s}.{s}` must be true or false, not {s}", .{ in[0], in[1], typeOf(inner) });
+        }
+    }
+    return null;
+}
+
+/// What a JSON value is, for an error's text.
+fn typeOf(v: Value) []const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => "a boolean",
+        .integer, .number_string => "a number",
+        .float => |x| if (x == @trunc(x)) "a number" else "a fraction",
+        .string => "a string",
+        .array => "a list",
+        .object => "an object",
+    };
+}
+
+/// The text for the error `e` that the messages could not be rendered for: it names the message, found by rendering
+/// each alone.
+fn messageFault(a: std.mem.Allocator, tok: *const Tokenizer, messages: []const Value, e: anyerror) ![]const u8 {
+    var ids: std.ArrayList(u32) = .empty;
+    var images: std.ArrayList(Value) = .empty;
+    const alone = chat.Renderer{ .gpa = a, .tok = tok, .out = &ids, .images = &images };
+    const at = for (messages, 0..) |_, i| {
+        ids.clearRetainingCapacity();
+        alone.render(messages[i..][0..1], &.{}, .high) catch |own| {
+            if (own == e) break try std.fmt.allocPrint(a, "messages[{d}]", .{i});
+        };
+    } else "messages";
+    return switch (e) {
+        error.BadMessage => std.fmt.allocPrint(a, "`{s}.role` must be `system`, `developer`, `user`, `assistant` or `tool`", .{at}),
+        error.UnsupportedContent => std.fmt.allocPrint(a, "`{s}.content` must be a string, null or a list of `text`, `image_url` or `image` parts, each with the member its type names", .{at}),
+        else => std.fmt.allocPrint(a, "`{s}.tool_calls`: a call's `arguments` must be a JSON object, or a string that holds one, nested at most {d} levels deep", .{ at, chat.max_nesting }),
+    };
+}
+
+/// The 400 of a prompt of `n` tokens that the context has no room for.
+fn chatTooLong(conn: *http.Conn, a: std.mem.Allocator, n: usize, ctx: usize) !void {
+    fail(conn, a, 400, "context_length_exceeded", try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ n, ctx }));
+}
+
+fn completionTooLong(conn: *http.Conn, a: std.mem.Allocator, n: usize, ctx: usize) !void {
+    fail(conn, a, 400, "exceed_context_size_error", try std.fmt.allocPrint(a, "request ({d} tokens) exceeds the available context size ({d} tokens), try increasing it", .{ n, ctx }));
 }
 
 /// A JSON value that asks for something: not absent, not an empty string or list.
@@ -1272,6 +1393,90 @@ fn slotOf(root: Value) ?usize {
     return if (n >= 0 and n < state.max_slots) @intFromFloat(n) else null;
 }
 
+/// A request's body as a JSON object, or why it is none, with the place. A key that comes twice counts as its last,
+/// as in Python and JavaScript.
+fn parseBody(a: std.mem.Allocator, body: []const u8) !union(enum) { ok: Value, bad: []const u8 } {
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{ .bad = "the request body is empty: send a JSON object" };
+    var at: Place = .{};
+    const root = parseJson(a, body, &at) catch |e| again: {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (try mendSurrogates(a, body)) |mended| {
+            if (parseJson(a, mended, &at)) |v| break :again v else |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory;
+        }
+        return .{ .bad = try std.fmt.allocPrint(a, "request body is not valid JSON: line {d}, column {d} of its {d} bytes", .{ at.line, at.column, body.len }) };
+    };
+    return if (root == .object) .{ .ok = root } else .{ .bad = "request body must be a JSON object" };
+}
+
+fn parseJson(a: std.mem.Allocator, body: []const u8, at: *Place) !Value {
+    var scanner = std.json.Scanner.initCompleteInput(a, body);
+    var d: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&d);
+    errdefer at.* = .{ .line = d.getLine(), .column = d.getColumn() };
+    return std.json.parseFromTokenSourceLeaky(Value, a, &scanner, .{ .duplicate_field_behavior = .use_last });
+}
+
+/// Where a body stops being JSON, both from 1.
+const Place = struct { line: u64 = 1, column: u64 = 1 };
+
+/// `body` with every `\uXXXX` escape of half a surrogate pair as `\ufffd`; null when it has none. JavaScript and Python
+/// write such an escape for a text cut inside an emoji, and the JSON parser refuses it: one such tool result in a
+/// history would refuse every later turn of that chat.
+fn mendSurrogates(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    var out: ?[]u8 = null;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, i, '\\')) |at| {
+        const code = unitAt(body, at) orelse {
+            i = at + 2;
+            continue;
+        };
+        i = at + 6;
+        if (code < 0xD800 or code > 0xDFFF) continue;
+        if (code < 0xDC00) if (unitAt(body, i)) |low| if (low >= 0xDC00 and low <= 0xDFFF) {
+            i += 6;
+            continue;
+        };
+        if (out == null) out = try a.dupe(u8, body);
+        @memcpy(out.?[at + 2 ..][0..4], "fffd");
+    }
+    return out;
+}
+
+/// The code unit of the escape `\uXXXX` at `at`; null: something else is there.
+fn unitAt(body: []const u8, at: usize) ?u16 {
+    if (at + 6 > body.len or body[at] != '\\' or body[at + 1] != 'u') return null;
+    for (body[at + 2 ..][0..4]) |ch| if (!std.ascii.isHex(ch)) return null;
+    return std.fmt.parseInt(u16, body[at + 2 ..][0..4], 16) catch unreachable;
+}
+
+test "a text cut inside an emoji is read with U+FFFD in place of the half, whole pairs untouched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "\\ud83d\\ude00 ok \\ud83d", "\u{1F600} ok \u{FFFD}" }, // a high half at the end
+        .{ "\\ude00 \\uDC80x", "\u{FFFD} \u{FFFD}x" }, // low halves alone, as Python writes a byte of a file name
+        .{ "\\ud83d\\ud83d\\ude00", "\u{FFFD}\u{1F600}" }, // a half before a whole pair
+        .{ "\\\\ud83d \\ud83d\\n", "\\ud83d \u{FFFD}\n" }, // an escaped backslash before a u is text
+    };
+    for (cases) |case| {
+        const root = (try parseBody(a, try std.fmt.allocPrint(a, "{{\"t\":\"{s}\"}}", .{case[0]}))).ok;
+        try std.testing.expectEqualStrings(case[1], string(field(root, "t")).?);
+    }
+    try std.testing.expect(try mendSurrogates(a, "{\"t\":\"\\ud83d\\ude00 \\\\ud83d\"}") == null);
+}
+
+test "a body that is no JSON object is refused with the place; a key that comes twice counts as its last" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("request body is not valid JSON: line 2, column 7 of its 10 bytes", (try parseBody(a, "{\n \"a\": x}")).bad);
+    try std.testing.expectEqualStrings("the request body is empty: send a JSON object", (try parseBody(a, " \r\n")).bad);
+    for ([_][]const u8{ "{", "{\"a\":1}}", "{\"a\":NaN}", "{\"a\":\"\xff\"}", "{\"a\":\"\\ud83d\",}", "{\"a\":\"\\u12\"}" }) |body|
+        try std.testing.expect(std.mem.startsWith(u8, (try parseBody(a, body)).bad, "request body is not valid JSON: line 1, column "));
+    try std.testing.expectEqual(@as(f64, 2), number(field((try parseBody(a, "{\"n\":1,\"n\":2}")).ok, "n")).?);
+}
+
 pub fn field(v: Value, key: []const u8) ?Value {
     const x = if (v == .object) v.object.get(key) orelse return null else return null;
     return if (x == .null) null else x;
@@ -1287,6 +1492,22 @@ fn boolean(v: ?Value) ?bool {
     return if (x == .bool) x.bool else null;
 }
 
+/// The most tokens a reply may have. None asked for, or below 0 as llama-server's clients say it: no limit.
+fn limitOf(asked: ?f64) usize {
+    const n = asked orelse return std.math.maxInt(usize);
+    return if (n < 0) std.math.maxInt(usize) else whole(n, std.math.maxInt(usize));
+}
+
+/// The request's seed, its absolute value; null for none, or for -1, which asks llama-server for a random one.
+fn seedOf(root: Value) ?u64 {
+    return switch (field(root, "seed") orelse return null) {
+        .integer => |i| if (i == -1) null else @abs(i),
+        // Past 2^63: as it stands where it fits, a double would round it.
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch whole(@abs(number(field(root, "seed")).?), std.math.maxInt(u64)),
+        else => |v| if (number(v).? == -1) null else whole(@abs(number(v).?), std.math.maxInt(u64)),
+    };
+}
+
 /// A request's count as a whole number from 0 to `most`: a negative count is 0, a larger one `most`, a fraction
 /// its whole part. A JSON number may be any double (1e300), and converting one out of range is illegal behaviour.
 fn whole(x: f64, most: usize) usize {
@@ -1299,6 +1520,8 @@ pub fn number(v: ?Value) ?f64 {
     return switch (v orelse return null) {
         .integer => |i| @floatFromInt(i),
         .float => |f| f,
+        // An integer past 64 bits.
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => null,
     };
 }
@@ -1664,6 +1887,18 @@ test "the penalties of a prompt with pictures read its text tokens alone, as the
     try std.testing.expect(try adjustLogits(null, &lp, &with, .{ .last_n = 6 }, &.{}, .{}) == null);
 }
 
+test "the DRY rule takes nothing off for a picture that would go on with a repeat: its id is no token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pic: u32 = 1 << 31 | 12345;
+    // "1 2 3", a picture, "1 2 3" again, then "1 2 3 4" and "1 2 3": the picture and 4 both followed the run.
+    const ids = [_]u32{ 1, 2, 3, pic, pic, 1, 2, 3, 4, 1, 2, 3 };
+    var logits: [16]f32 = @splat(1);
+    const changes = (try adjustLogits(arena.allocator(), &logits, &ids, .{}, &.{}, .{ .multiplier = 1, .base = 2, .allowed = 2 })).?;
+    try std.testing.expectEqual(@as(usize, 1), changes.len);
+    try std.testing.expect(logits[4] < 1);
+}
+
 test "a request's counts come out whole and in range, however large or negative the JSON number" {
     const most = std.math.maxInt(usize);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1682,6 +1917,29 @@ test "a request's counts come out whole and in range, however large or negative 
     // The largest double under 2^64 still converts; 2^64 itself is `most`.
     try std.testing.expectEqual(@as(usize, most - 2047), whole(18446744073709549568.0, most));
     try std.testing.expectEqual(@as(usize, most), whole(18446744073709551616.0, most));
+}
+
+test "a limit below 0 is none, and a seed of -1 is no seed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = std.math.maxInt(usize);
+    for ([_]struct { ?f64, usize }{ .{ null, most }, .{ -1, most }, .{ -2, most }, .{ 0, 0 }, .{ 7, 7 }, .{ 1e30, most } }) |c|
+        try std.testing.expectEqual(c[1], limitOf(c[0]));
+    const cases = [_]struct { []const u8, ?u64 }{
+        .{ "{}", null },
+        .{ "{\"seed\":-1}", null },
+        .{ "{\"seed\":-1.0}", null },
+        .{ "{\"seed\":7}", 7 },
+        .{ "{\"seed\":7.0}", 7 },
+        .{ "{\"seed\":-7}", 7 },
+        // Neighbours past 2^53 stay apart, up to the last 64-bit one.
+        .{ "{\"seed\":9007199254740993}", 9007199254740993 },
+        .{ "{\"seed\":18446744073709551615}", most },
+        .{ "{\"seed\":18446744073709551614}", most - 1 },
+        .{ "{\"seed\":99999999999999999999}", most },
+    };
+    for (cases) |c| try std.testing.expectEqual(c[1], seedOf((try parseBody(a, c[0])).ok));
 }
 
 test "chat usage carries the draft counters only when the reply verified a draft" {
@@ -1830,33 +2088,69 @@ test "a request takes its turn and number, and one whose client hung up while it
 
 test "requests the server refuses get their status and message, before any model work" {
     const c = std.c;
-    // Only the refusals below run: none reaches the tokenizer or a forward, and /completion reads the vocabulary
-    // size alone.
+    // Only the refusals below run: none reaches a forward, and of the model they read the vocabulary's size and the
+    // context alone.
     var md: model.Model = undefined;
     md.hp.vocab = 1000;
+    md.ctx = 200;
+    var words = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer words.deinit();
+    const tok = try Tokenizer.forTests(words.allocator(), &.{}, &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
     var server: Server = undefined;
+    server.tok = &tok;
     server.md = &md;
+    server.line = .{ .taken = true };
     server.tower = null;
     const Case = struct { method: []const u8 = "POST", path: []const u8, body: []const u8 = "", status: []const u8, message: []const u8 };
     const cases = [_]Case{
-        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = "no such endpoint" },
+        .{ .method = "GET", .path = "/nowhere", .status = "404", .message = no_endpoint },
         .{ .method = "GET", .path = "/v1/chat/completions", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/completion", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/tokenize", .status = "405", .message = "use POST" },
-        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON" },
+        .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON: line 1, column 2 of its 1 bytes" },
+        .{ .path = "/tokenize", .status = "400", .message = "the request body is empty: send a JSON object" },
         .{ .path = "/v1/chat/completions", .body = "[]", .status = "400", .message = "request body must be a JSON object" },
         .{ .path = "/v1/chat/completions", .body = "{}", .status = "400", .message = "`messages` is required" },
-        .{ .path = "/v1/chat/completions", .body = "{\"messages\":{}}", .status = "400", .message = "`messages` must be an array" },
-        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"n\":2}", .status = "400", .message = "`n` must be 1" },
-        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"response_format\":{\"type\":\"json_object\"}}", .status = "400", .message = "`response_format` is not supported" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":{}}", .status = "400", .message = "`messages` must be a list, not an object" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"n\":2}", .status = "400", .message = "`n` must be 1: a request gets one reply" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"response_format\":{\"type\":\"json_object\"}}", .status = "400", .message = "`response_format` may only be {\"type\":\"text\"}: there is no JSON mode and no JSON schema" },
         .{ .path = "/completion", .body = "{\"n_predict\":1}", .status = "400", .message = "`prompt` is required" },
-        .{ .path = "/completion", .body = "{\"prompt\":[]}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
-        .{ .path = "/completion", .body = "{\"prompt\":\"text\"}", .status = "400", .message = "`prompt` must be a non-empty list of token ids" },
+        .{ .path = "/completion", .body = "{\"prompt\":[]}", .status = "400", .message = "`prompt` must be a non-empty list of token ids: POST /tokenize gives a text's" },
+        .{ .path = "/completion", .body = "{\"prompt\":\"text\"}", .status = "400", .message = "`prompt` must be a non-empty list of token ids: POST /tokenize gives a text's" },
         .{ .path = "/completion", .body = "{\"prompt\":[1,1000]}", .status = "400", .message = "`prompt[1]` is not a token id below 1000" },
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"grammar\":\"root ::= x\"}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"json_schema\":{}}", .status = "400", .message = "`json_schema` and `grammar` are not supported" },
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"stop\":[\"x\"]}", .status = "400", .message = "`stop` words are not supported" },
         .{ .path = "/completion", .body = "{\"prompt\":[1],\"n_probs\":3}", .status = "400", .message = "`n_probs` is not supported" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":\"100\"}", .status = "400", .message = "`max_tokens` must be a whole number, not a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0.5}", .status = "400", .message = "`max_tokens` must be a whole number, not a fraction" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":\"true\"}", .status = "400", .message = "`stream` must be true or false, not a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":\"0\"}", .status = "400", .message = "`temperature` must be a number, not a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":1e39}", .status = "400", .message = "`temperature` is too large a number" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":1e999}", .status = "400", .message = "`temperature` is too large a number" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{\"include_usage\":1}}", .status = "400", .message = "`stream_options.include_usage` must be true or false, not a number" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":\"false\"}}", .status = "400", .message = "`chat_template_kwargs.enable_thinking` must be true or false, not a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":false}", .status = "400", .message = "`reasoning_effort` must be a string, not a boolean" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":\"json_object\"}", .status = "400", .message = "`response_format` must be an object, not a string" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":5}", .status = "400", .message = "`stop` must be a string or a list of strings, not a number" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":[\"a\",null]}", .status = "400", .message = "`stop[1]` must be a string, not null" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":{}}", .status = "400", .message = "`tools` must be a list, not an object" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"web_search\"}]}", .status = "400", .message = "`tools[0]` must be a function tool with a name: {\"type\":\"function\",\"function\":{\"name\":...}}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"samplers\":[\"penalties\"],\"repeat_penalty\":0}", .status = "400", .message = "`repeat_penalty` must be above 0 (1: no penalty)" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[]}", .status = "400", .message = "`messages` must hold at least one message" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\"},{\"role\":\"robot\"}]}", .status = "400", .message = "`messages[1].role` must be `system`, `developer`, `user`, `assistant` or `tool`" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[\"hi\"]}", .status = "400", .message = "`messages[0].role` must be `system`, `developer`, `user`, `assistant` or `tool`" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"audio\"}]}]}", .status = "400", .message = "`messages[0].content` must be a string, null or a list of `text`, `image_url` or `image` parts, each with the member its type names" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\"}]}]}", .status = "400", .message = "`messages[0].content` must be a string, null or a list of `text`, `image_url` or `image` parts, each with the member its type names" },
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}]}]}", .status = "400", .message = "`messages[1].tool_calls`: a call's `arguments` must be a JSON object, or a string that holds one, nested at most 512 levels deep" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"n_predict\":\"9\"}", .status = "400", .message = "`n_predict` must be a whole number, not a string" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"repeat_penalty\":0}", .status = "400", .message = "`repeat_penalty` must be above 0 (1: no penalty)" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"dry_base\":[]}", .status = "400", .message = "`dry_base` must be a number, not a list" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1],\"logit_bias\":[[5,1e39]]}", .status = "400", .message = "`logit_bias` must be a list of [token id, bias or false]" },
+        .{ .path = "/tokenize", .body = "{\"content\":\"a\",\"parse_special\":0}", .status = "400", .message = "`parse_special` must be true or false, not a number" },
+        // Past the context: refused without a wait for the engine (another request has this server's engine).
+        .{ .path = "/v1/chat/completions", .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" ++ @as([200]u8, @splat('a')) ++ "\"}]}", .status = "400", .message = "the prompt is 262 tokens, the context 200 (--ctx)" },
+        .{ .path = "/completion", .body = "{\"prompt\":[1" ++ @as(*const [400]u8, @ptrCast(&@as([200][2]u8, @splat(",1".*)))) ++ "]}", .status = "400", .message = "request (201 tokens) exceeds the available context size (200 tokens), try increasing it" },
         .{ .path = "/tokenize", .body = "{\"content\":7}", .status = "400", .message = "`content` must be a string" },
         .{ .path = "/v1/chat/completions", .body = "{\"messages\":[],\"tools\":" ++ testNest(600) ++ "}", .status = "400", .message = "request body nests deeper than 512 levels" },
     };
