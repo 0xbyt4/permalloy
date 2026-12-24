@@ -28,7 +28,13 @@ fn now() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// On a thread of its own: a Debug build keeps every copy of a slot on the stack, more than the main thread's 8 MB holds.
 pub fn run(build: []const u8, init: std.process.Init.Minimal) void {
+    const thread = std.Thread.spawn(.{ .stack_size = 256 << 20 }, tests, .{ build, init }) catch @panic("no thread for the tests");
+    thread.join();
+}
+
+fn tests(build: []const u8, init: std.process.Init.Minimal) void {
     const all = builtin.test_functions;
     const args = init.args.toSlice(std.heap.page_allocator) catch @panic("no memory for the arguments");
     for (args[1..]) |want| {
