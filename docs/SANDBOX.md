@@ -13,7 +13,12 @@ The `sandbox/` folder has two profiles for macOS `sandbox-exec`. They limit what
 
 Without a profile, these are the defaults:
 
-- The engine runs the API server only. It has no mode that runs commands or writes files.
+- The server writes no file, runs no other program and connects to no other computer. It opens the model's files, the
+  files beside them (see `MODEL_DIR` below) and its kernels. Pictures come in the request: it fetches no URL and opens no path
+  that a request names. Its log has counts, sizes and speeds, and no text of a prompt or a reply.
+- Two things outside the server do more. The download of a pack, which asks on a terminal first, runs `/usr/bin/curl`
+  (https only) and writes to `~/.openmx/models`. It compares the size of each file, not a checksum. The `tower` tool writes
+  the output file you name.
 - The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
 
 These defaults do not stop the programs on this Mac. Any local process can call the API. A web page in a browser
@@ -30,7 +35,7 @@ symlinks, except for `KERNELS_LINK`.
 | `BINARY` | the binary, for example `out/openmx` |
 | `KERNELS` | the real path of the `kernels` folder beside the binary |
 | `KERNELS_LINK` | `<the binary's folder>/kernels`. `./build.sh` makes this path a symlink to the repository's `kernels` folder. The engine opens its kernels through it. If it is a real folder, give the same path as `KERNELS`. |
-| `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`) and the n-gram table (`ngram/`) |
+| `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`), the n-gram table (`ngram/`), and, where there are any, the trained draft head (`.head`) and the file for `--weights` |
 | `USER_CACHE` | the real path of the user's cache folder: `realpath "$(getconf DARWIN_USER_CACHE_DIR)"`. `getconf` gives a path under `/var`, which is a symlink to `/private/var`. With that path the profile does not match, Metal cannot build its header modules, and every kernel fails with `KernelCompileFailed`. |
 
 1. Build the engine with `./build.sh`.
@@ -61,6 +66,9 @@ In this profile:
 
 A rule in a profile cannot name 127.0.0.1 alone: `localhost` in a rule means every address of this Mac. The profile
 allows connections to all addresses of this Mac. The server itself binds to 127.0.0.1 only.
+
+`python3 -I -B tests/test_sandbox.py` runs small system programs under the profile and checks these limits. It needs no
+model and no GPU.
 
 ## Build in the sandbox
 
