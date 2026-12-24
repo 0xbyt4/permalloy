@@ -579,6 +579,9 @@ test "a body past what the budget has left is refused as busy, and dropped befor
     // The body is gone from the socket: nothing is left to reset the connection on close.
     _ = c.shutdown(p.client, c.SHUT.WR);
     p.conn.settle();
+    // Until the client's end of stream is here: `settle` waits for nothing where the whole body came with the head.
+    var readable = [1]c.pollfd{.{ .fd = p.conn.fd, .events = c.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, c.poll(&readable, 1, 5000));
     var byte: u8 = 0;
     try std.testing.expectEqual(0, c.recv(p.conn.fd, &byte, 1, c.MSG.DONTWAIT));
 }
