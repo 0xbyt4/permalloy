@@ -228,7 +228,7 @@ pub const File = struct {
         var suffix_buf: [32]u8 = undefined;
         const suffix = std.fmt.bufPrint(&suffix_buf, "-00001-of-{d:0>5}.gguf", .{count}) catch return error.BadSplit;
         if (!std.mem.endsWith(u8, path, suffix)) {
-            if (say) std.debug.print("{s} is one part of {d}: name the first, whose name ends in {s}\n", .{ path, count, suffix });
+            if (say) std.debug.print("{s} belongs to a pack of {d} files: name the first of them, under its own name, which ends in {s}\n", .{ path, count, suffix });
             return error.BadSplit;
         }
         const stem = path[0 .. path.len - suffix.len];

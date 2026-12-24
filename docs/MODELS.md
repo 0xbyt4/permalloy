@@ -182,6 +182,7 @@ unsupported model: architecture 'qwen3moe'; this engine runs Qwen4-35B-A3B ('qwe
 unsupported tensor type 39 in blk.0.ffn_down_exps.weight
 missing model metadata: qwen4exp.expert_count
 unsupported tokenizer 'llama' (pre 'default'); this engine reads 'gpt2' with pre 'qwen4'
+cannot read <model dir>/<name>-00001-of-00002.gguf (Truncated): the file is damaged or did not arrive whole; download it again
 cannot open <model dir>/<name>-00002-of-00002.gguf (FileNotFound), and no n-gram table (ngram/*.gguf) beside it or one directory up; name the table with --ple
 ```
 
