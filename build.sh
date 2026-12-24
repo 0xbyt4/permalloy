@@ -140,8 +140,15 @@ test)
         "$ZIG" test src/tests.zig --test-runner "tests/${build}_runner.zig" $FW $MODE --test-no-exec -femit-bin="$OUT/tests-$build"
         "$OUT/tests-$build" "$@" || failed="$failed $build"
     done
+    # The one test of tests/quants.zig that runs on the CPU: src/quants.zig against ggml's own output.
+    if [ $# = 0 ]; then
+        echo "== tests/quants.zig (its CPU reference)"
+        # shellcheck disable=SC2086
+        "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig --test-runner tests/bench_runner.zig --test-filter "CPU reference matches ggml" $FW $MODE --test-no-exec -femit-bin="$OUT/tests-quants"
+        "$OUT/tests-quants" "CPU reference matches ggml" || failed="$failed quants"
+    fi
     if [ -n "$failed" ]; then
-        echo "test: FAILED in the build:$failed" >&2
+        echo "test: FAILED:$failed" >&2
         exit 1
     fi
     ;;

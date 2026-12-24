@@ -54,6 +54,9 @@ What the files test:
 | `units.zig` | The comparison in the trial of the matrix units. |
 | `vision.zig` | Picture size limits. |
 
+Last comes the one test of `tests/quants.zig` that needs no GPU: every quantization type of `quants.zig` against ggml's
+own output, from `tests/fixtures/*.bin`.
+
 To run some of the tests, give words of their names. This takes a Debug build, so it starts after seconds:
 
 ```sh
