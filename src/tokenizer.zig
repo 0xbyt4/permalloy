@@ -12,6 +12,8 @@ pub const Tokenizer = struct {
     ranks: std.StringHashMapUnmanaged(u32) = .empty,
     /// Control token text -> id. Every one reads `<...>` with no inner `>` (checked at load).
     specials: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The bytes of the longest control token: what starts at a `<` and is longer is none.
+    longest_special: usize = 0,
 
     /// `a` must outlive the tokenizer (an arena: nothing is freed piecemeal).
     pub fn init(a: std.mem.Allocator, f: *const gguf.File) !Tokenizer {
@@ -44,23 +46,35 @@ pub const Tokenizer = struct {
                 t.tokens[id] = text;
                 if (ty != 3) continue; // control tokens only; unused pad slots never match
                 if (text.len < 2 or text[0] != '<' or std.mem.indexOfScalar(u8, text, '>') != text.len - 1) return error.BadToken;
-                try t.specials.put(a, text, id);
+                try t.addSpecial(a, text, id);
             }
         }
         return t;
     }
 
+    fn addSpecial(t: *Tokenizer, a: std.mem.Allocator, text: []const u8, id: u32) !void {
+        try t.specials.put(a, text, id);
+        t.longest_special = @max(t.longest_special, text.len);
+    }
+
     /// GPT-2's bytes_to_unicode, inverted: printable Latin-1 stands for itself, the other 68 bytes for U+0100...
     fn unescapeByte(cp: u21) ?u8 {
-        if (cp < 256) return if (printable(@intCast(cp))) @intCast(cp) else null;
-        var n: u21 = 256;
-        for (0..256) |b| {
-            if (printable(@intCast(b))) continue;
-            if (n == cp) return @intCast(b);
-            n += 1;
-        }
-        return null;
+        return if (cp < unescaped.len) unescaped[cp] else null;
     }
+
+    const unescaped = blk: {
+        var t: [256 + 68]?u8 = @splat(null);
+        var n: usize = 256;
+        for (0..256) |b| {
+            if (printable(b)) {
+                t[b] = b;
+            } else {
+                t[n] = b;
+                n += 1;
+            }
+        }
+        break :blk t;
+    };
 
     fn printable(b: u8) bool {
         return (b >= '!' and b <= '~') or (b >= 0xA1 and b <= 0xAC) or b >= 0xAE;
@@ -76,13 +90,15 @@ pub const Tokenizer = struct {
         var start: usize = 0;
         var i: usize = 0;
         while (std.mem.indexOfScalarPos(u8, text, i, '<')) |lt| {
-            const gt = std.mem.indexOfScalarPos(u8, text, lt, '>') orelse break;
+            i = lt + 1;
+            // No further than a control token can reach: each `<` of a long text would read on to a far `>`.
+            const gt = std.mem.indexOfScalarPos(u8, text[0..@min(text.len, lt + self.longest_special)], lt, '>') orelse continue;
             if (self.specials.get(text[lt .. gt + 1])) |id| {
                 try self.encodeOrdinary(gpa, text[start..lt], out);
                 try out.append(gpa, id);
                 start = gt + 1;
                 i = start;
-            } else i = lt + 1;
+            }
         }
         try self.encodeOrdinary(gpa, text[start..], out);
     }
@@ -134,7 +150,7 @@ pub const Tokenizer = struct {
         for (t.tokens[0 .. 256 + merges.len], 0..) |text, id| try t.ranks.put(a, text, @intCast(id));
         for (controls, 256 + merges.len..) |c, id| {
             t.tokens[id] = c;
-            try t.specials.put(a, c, @intCast(id));
+            try t.addSpecial(a, c, @intCast(id));
         }
         return t;
     }
@@ -301,6 +317,18 @@ fn pieceEnd(text: []const u8, pos: usize) usize {
     return p;
 }
 
+test "GPT-2's printable spelling gives every byte back" {
+    var seen: [256]bool = @splat(false);
+    for (0..0x200) |cp| if (Tokenizer.unescapeByte(@intCast(cp))) |b| {
+        try std.testing.expect(!seen[b]);
+        seen[b] = true;
+    };
+    for (seen) |s| try std.testing.expect(s);
+    // As the release's vocabularies spell them: a space, a newline, DEL, a no-break space, a soft hyphen.
+    for ([_]u21{ 0x120, 0x10A, 0x121, 0x142, 0x143, 'a', 0xE9 }, " \n\x7f\xa0\xada\xe9") |cp, b| try std.testing.expectEqual(@as(?u8, b), Tokenizer.unescapeByte(cp));
+    for ([_]u21{ ' ', '\n', 0xAD, 0x144, 0x1F600 }) |cp| try std.testing.expectEqual(@as(?u8, null), Tokenizer.unescapeByte(cp));
+}
+
 test "a vocabulary or token types of the wrong value type are refused, not read" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -405,6 +433,17 @@ test "encode: control tokens only where allowed, merges by rank, long pieces the
     out.clearRetainingCapacity();
     try t.encode(a, "<<|im_end|>><think", true, &out);
     try std.testing.expectEqualSlices(u32, &.{ '<', 260, '>', '<', 't', 'h', 'i', 'n', 'k' }, out.items);
+
+    // A control token's text that is cut off, at the very end, longer than any control token, or behind many a `<`.
+    for ([_][]const u8{ "<think", "<", "<|im_end|x>", "<think>" }, [_]bool{ false, false, false, true }) |text, is| {
+        out.clearRetainingCapacity();
+        try t.encode(a, text, true, &out);
+        try std.testing.expectEqual(if (is) 1 else text.len, out.items.len);
+    }
+    out.clearRetainingCapacity();
+    try t.encode(a, try std.mem.concat(a, u8, &.{ try repeat(a, "x < ", 50_000), "<think>" }), true, &out);
+    try std.testing.expectEqual(@as(usize, 200_001), out.items.len);
+    try std.testing.expectEqual(@as(u32, 261), out.items[200_000]);
 
     // The heap path (128 bytes and more) gives the merges the scan gives.
     for ([_]usize{ 63, 64, 65, 300 }) |pairs| {
