@@ -3,13 +3,20 @@
 // rows by TN outputs and applies the activation to its sums in registers. Macros: K, N, TM, TN, SGS, HC, LOW, ACT
 // as matvec.metal's, HOUT: out as halfs, and PER: rows a token. ACT from 4 on is the vision tower's: the sums plus
 // the bias `aux[n]`, as they are (4), through GELU in its tanh form (5) or its exact one (6), or added to what
-// `out` holds (7).
+// `out` holds (7). BLOCK: 0, or the row tiles that go over the whole weight together: the grid's threadgroups, in the
+// order x fastest, then take the tiles of BLOCK rows of them one weight column after another, so the weight streams from
+// memory once per BLOCK row tiles, not once per row tile. Metal promises no order of threadgroups: only the speed
+// rests on it, each threadgroup has a tile of its own either way.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "model.h"
 using namespace mpp::tensor_ops;
 
 #ifndef SK
 #define SK 1
+#endif
+
+#ifndef BLOCK
+#define BLOCK 0
 #endif
 
 #if HOUT && SK == 1
@@ -30,7 +37,16 @@ kernel void gemm(const device half *a [[buffer(0)]], const device half *b [[buff
 #if SK == 1 && (ACT == 2 || ACT >= 4)
                  const device float *aux [[buffer(3)]],
 #endif
-                 const device Ctl *ctl [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]]) {
+                 const device Ctl *ctl [[buffer(4)]],
+#if BLOCK
+                 uint3 groups [[threadgroups_per_grid]], uint3 place [[threadgroup_position_in_grid]]) {
+    const uint first = place.y / BLOCK * BLOCK;
+    const uint high = min(uint(BLOCK), groups.y - first);
+    const uint nth = (place.y - first) * groups.x + place.x;
+    const uint3 group = uint3(nth / high, first + nth % high, 0);
+#else
+                 uint3 group [[threadgroup_position_in_grid]]) {
+#endif
     const int rows = int(ctl->n) * PER;
 #if SK > 1
     constexpr int KSLICE = K / SK;

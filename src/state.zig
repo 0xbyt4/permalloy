@@ -219,6 +219,8 @@ pub const Slot = struct {
         }
         // Not the last reply's: which logits this one reads is not known here.
         if (comptime @TypeOf(md) == *model.Model) md.whole_head = true;
+        md.to_come = .{ .past = prompt[0..end], .ids = prompt[end..@min(end + md.chunk_rows, prompt.len)] };
+        defer md.to_come = .{};
         try md.forward(&self.st, prompt[at..end], keep, end == prompt.len);
         if (keep != 0) try self.mark(md, false, at + keep, md.kept());
         if (end == last or end == stop or end % interval == 0) {
@@ -2866,6 +2868,7 @@ const Reader = struct {
     chunk_rows: usize = 8192,
     slots: usize = model.slots,
     whole_head: bool = false,
+    to_come: @FieldType(model.Model, "to_come") = .{},
     pub fn forward(_: *Reader, st: *model.State, ids: []const u32, _: usize, _: bool) !void {
         try st.ids.appendSlice(gpa, ids);
         st.cur = @intCast(@min(ids.len, model.slots) - 1);

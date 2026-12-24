@@ -1530,11 +1530,18 @@ fn conflict(a: *const Step, b: *const Step) bool {
 /// Moves each step from `from` on up behind the last step it conflicts with, to wait with the steps there, not
 /// after them: the MTP head's first steps then run beside the readout's matvec.
 fn hoist(steps: []Step, from: usize) void {
-    for (from..steps.len) |i| {
-        var at = i;
-        while (at > 0 and !conflict(&steps[at - 1], &steps[i])) at -= 1;
-        std.mem.rotate(Step, steps[at .. i + 1], i - at);
-    }
+    for (from..steps.len) |i| moveUp(steps, i);
+}
+
+fn moveUp(steps: []Step, i: usize) void {
+    var at = i;
+    while (at > 0 and !conflict(&steps[at - 1], &steps[i])) at -= 1;
+    std.mem.rotate(Step, steps[at .. i + 1], i - at);
+}
+
+/// Moves the steps `name` up as `hoist` does, and leaves the others in their order.
+fn hoistNamed(steps: []Step, name: []const u8) void {
+    for (0..steps.len) |i| if (std.mem.eql(u8, steps[i].name, name)) moveUp(steps, i);
 }
 
 /// Puts each step into the first group it can stand in, behind the groups of all the steps before it that it conflicts
@@ -1594,6 +1601,11 @@ fn layerPicks(layer: usize, most: usize) usize {
         return std.math.clamp(std.fmt.parseInt(usize, p[colon + 1 ..], 10) catch continue, 1, most);
     }
     return most;
+}
+
+/// OPENMX_CHUNK_OVERLAP.
+fn overlaps() bool {
+    return knob("OPENMX_CHUNK_OVERLAP") != null and !turnedOff("OPENMX_CHUNK_OVERLAP");
 }
 
 /// Whether a knob is set to 0.
@@ -2209,6 +2221,9 @@ pub const Model = struct {
     scratch: Scratch,
     /// What the MTP head's rows of a decode forward work in when they run beside the output's readout (OPENMX_ASIDE).
     aside: ?Scratch = null,
+    /// OPENMX_CHUNK_OVERLAP (bench): a second buffer beside `Scratch.wh`, for a chunk's next weight to be decoded while
+    /// the one before it is multiplied (`Builder.halfsOf`). Made with the first program that asks for it.
+    wh_other: ?Buf = null,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
     ctl: Buf,
     head_ctl: Buf,
@@ -2238,6 +2253,13 @@ pub const Model = struct {
     ahead: [slots]u32 = undefined,
     ahead_n: usize = 0,
     stage_serial: bool = false,
+    /// The tokens a prompt goes on with behind the chunk forward to come: the pages of their n-gram rows are read from
+    /// the disk while the GPU runs that chunk (`readAhead`), not once it is done. OPENMX_NGRAM_AHEAD=0 (bench): not.
+    to_come: struct { past: []const u32 = &.{}, ids: []const u32 = &.{} } = .{},
+    reading: os.Group = .{},
+    /// Its rows' places in the table, made with the first prompt of more than one chunk.
+    ahead_rows: []u64 = &.{},
+    ahead_count: usize = 0,
     /// OPENMX_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
     /// buffer of its own, and the forwards counted.
     profile: ?[Program.count]std.StringArrayHashMapUnmanaged(Timing) = null,
@@ -3480,6 +3502,8 @@ pub const Model = struct {
         steps: std.ArrayList(Step) = .empty,
         /// OPENMX_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
         halved: ?usize = null,
+        /// The buffer the next weight is decoded into (`halfsOf`), by turns `Scratch.wh` and `Model.wh_other`.
+        other_turn: bool = false,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
         /// Experts a row's block runs, the best by the router (OPENMX_HEAD_PICKS; else all it picks).
@@ -3663,6 +3687,15 @@ pub const Model = struct {
             try b.linear(up, x, out, .{ .act = .swiglu, .gate = mid, .picks = picks });
         }
 
+        /// Decodes `wt` to halfs, for the next step to multiply, and says where.
+        fn halfsOf(b: *Builder, wt: Weight) !Buf {
+            const md = b.md;
+            const to = if (b.other_turn) md.wh_other.? else md.scratch.wh;
+            if (md.wh_other != null and overlaps()) b.other_turn = !b.other_turn;
+            try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, to) });
+            return to;
+        }
+
         /// `linear` over a chunk: the weight decoded to halfs once, then the matrix units over the rows as halfs,
         /// which `x` holds if `o.halfs`; `out` gets halfs if `o.half_out`. A short chunk without matrix units runs
         /// `qgemm` straight off the weight's blocks instead: its multiply is slower, but it skips the dequant pass.
@@ -3671,8 +3704,7 @@ pub const Model = struct {
             const s = &md.scratch;
             const direct = b.small and !md.nax and wt.k % 64 == 0;
             const halfs = if (direct) null else try md.halfOf(wt);
-            const wh = halfs orelse s.wh;
-            if (!direct and halfs == null) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
+            const wh = if (direct) s.wh else halfs orelse try b.halfsOf(wt);
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
             if (!o.halfs and a.id == s.ah.id) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, a), fx(2, b.ctl) });
@@ -3714,7 +3746,7 @@ pub const Model = struct {
                     return;
                 };
             }
-            try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), binds[0 .. nb + 1]);
+            try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per, if (b.small) 0 else kernels.gemmBlock(wt.k)), binds[0 .. nb + 1]);
             b.last().rows = .{ .axis = 1, .per = kernels.gemmRows(wt.k), .mul = o.per };
         }
 
@@ -3729,11 +3761,10 @@ pub const Model = struct {
             try b.linear(dn, s.hn, s.low, .{ .act = .hc });
             const u = try b.w(up);
             if (b.m > max_rows) {
-                const halfs = try md.halfOf(u);
-                if (halfs == null) try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
+                const wh = try md.halfOf(u) orelse try b.halfsOf(u);
                 try b.kernel("to_half", &.{ mac("K", hp.low), mac("XS", dn.rows) }, .{ (hp.low / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.low), fx(1, s.ah), fx(2, b.ctl) });
                 try b.kernel("hc_tile", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("LOW", hp.low), md.ker.run() }, .{ hp.dim / 64, 0, 1 }, .{ 128, 1, 1 }, &.{
-                    fx(0, s.ah), fx(1, halfs orelse s.wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
+                    fx(0, s.ah), fx(1, wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
                 });
                 b.last().rows.?.per = 64;
                 return;
@@ -4787,9 +4818,10 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
-        const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) kernels.MOE_TILE_ROWS else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) (if (small) kernels.MOE_TILE_ROWS else kernels.moeLongRows()) else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         const packed_before = md.mx_bytes;
         defer md.packReport(packed_before);
+        if (which.chunked() and overlaps() and md.wh_other == null) md.wh_other = try md.dev.buffer(s.wh.len());
         var b = Builder{ .md = md, .picks = md.hp.picks, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
@@ -4864,6 +4896,7 @@ pub const Model = struct {
             b.own = null;
             if (aside) try inGroups(md.gpa, b.steps.items[readout_from..]) else hoist(b.steps.items, head_from);
         }
+        if (which.chunked() and overlaps()) hoistNamed(b.steps.items, "dequant");
         if (which == .wide) {
             const from = b.steps.items.len;
             md.wide_readout_at = from;
@@ -4954,7 +4987,7 @@ pub const Model = struct {
         md.ahead_of = null;
         // Copies of rows this forward does not have must not land on top of its own.
         if (ready == 0) md.staging.wait();
-        md.ngramRows(st.ids.items, ids, ready);
+        md.ngramRows(st.ids.items, ids, ready, md.ngram_rows);
         if (md.stage_serial) md.copyNgrams(ready, ids.len) else if (ready < ids.len) md.startNgrams(ready, ids.len);
         const t_em = os.nowNs();
         md.stageEmbd(ids, false);
@@ -5547,6 +5580,7 @@ pub const Model = struct {
         };
         try md.behind.add(cmds, fault == .fail, gpu_limit);
         const t_commit = os.nowNs();
+        if (which.chunked()) try md.readAhead();
         // While the GPU works: how the forwards before this one went, whose status came after their results.
         if (!which.drafting()) {
             try md.settleOld(before, gpu_limit);
@@ -5782,10 +5816,10 @@ pub const Model = struct {
         md.putState(st, 0, from);
     }
 
-    /// The n-gram table rows of `ids` (which follow `past`) from its `from`-th on, a row per hash head, into `ngram_rows`: head h of order n
+    /// The n-gram table rows of `ids` (which follow `past`) from its `from`-th on, a row per hash head, into `to`: head h of order n
     /// hashes the token with its n - 1 predecessors. Predecessors stop at the sequence start and behind an
     /// end-of-text, reading as end-of-text from there back. `copyNgrams` or `startNgrams` then stages them.
-    fn ngramRows(md: *Model, past: []const u32, ids: []const u32, from: usize) void {
+    fn ngramRows(md: *const Model, past: []const u32, ids: []const u32, from: usize, to: []u64) void {
         const hp = md.hp;
         const per_order = hp.ple_heads / (hp.ngram - 1);
         for (ids[from..], from..) |id, m| {
@@ -5798,7 +5832,7 @@ pub const Model = struct {
                 cut = cut or prev == hp.eos;
                 mixed ^= @as(u64, prev) *% @as(u64, @intCast(hp.mults.int(back).?));
                 for ((back - 1) * per_order..back * per_order) |head| {
-                    md.ngram_rows[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head).?)) + @as(u64, @intCast(hp.offsets.int(head).?));
+                    to[m * hp.ple_heads + head] = mixed % @as(u64, @intCast(hp.sizes.int(head).?)) + @as(u64, @intCast(hp.offsets.int(head).?));
                 }
             }
         }
@@ -5869,6 +5903,25 @@ pub const Model = struct {
         }.work);
     }
 
+    /// Starts to read the pages of the n-gram rows of `to_come`, which the file cache then has when their forward copies
+    /// them. Rows that were not in it kept the GPU idle for 180 to 220 ms a chunk of 4100 to 6100 tokens on an M5 Pro.
+    fn readAhead(md: *Model) !void {
+        const ids = md.to_come.ids;
+        if (ids.len == 0 or md.table_fd < 0 or md.readers == 0 or md.stage_serial or turnedOff("OPENMX_NGRAM_AHEAD")) return;
+        // The last one's rows are read by now, as a rule: they were the rows of the chunk that runs.
+        md.reading.wait();
+        const heads = md.hp.ple_heads;
+        if (md.ahead_rows.len == 0) md.ahead_rows = try md.gpa.alloc(u64, md.chunk_rows * heads);
+        md.ngramRows(md.to_come.past, ids, 0, md.ahead_rows);
+        md.ahead_count = ids.len * heads;
+        md.reading.start(md, struct {
+            fn work(p: ?*anyopaque) callconv(.c) void {
+                const m: *const Model = @ptrCast(@alignCast(p));
+                os.readPages(m.table_fd, m.table.offset, m.ahead_rows[0..m.ahead_count], kernels.rowBytes(m.table.ty, m.hp.ple_row), m.readers, m.table_seen);
+            }
+        }.work);
+    }
+
     /// `token`, the next of the forward to come on `st`: its n-gram rows are copied from now on.
     fn stageAhead(md: *Model, st: *const State, token: u32) void {
         if (md.stage_serial) return;
@@ -5880,7 +5933,7 @@ pub const Model = struct {
         const m = md.ahead_n;
         md.ahead[m] = token;
         md.ahead_n += 1;
-        md.ngramRows(st.ids.items, md.ahead[0..md.ahead_n], m);
+        md.ngramRows(st.ids.items, md.ahead[0..md.ahead_n], m, md.ngram_rows);
         md.startNgrams(m, md.ahead_n);
     }
 
@@ -6438,6 +6491,44 @@ test "steps in groups: as many waits as the longest chain of them has, and every
         }
     }
     try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 0, 1, 1, 2 }, &group);
+}
+
+test "a chunk's dequants that take turns in two buffers run beside the product before them, and each product after its own" {
+    const Case = struct {
+        /// Three weights, each decoded to halfs, then multiplied by what the product before it left.
+        fn steps(binds: *[6][3]Bind, two: bool) [6]Step {
+            var out: [6]Step = undefined;
+            for (0..3) |i| {
+                const halfs: usize = if (two) 10 + i % 2 else 10;
+                binds[2 * i] = .{ at(0, 1 + i), at(1, halfs), at(1, halfs) };
+                binds[2 * i + 1] = .{ at(0, 20 + i), at(2, halfs), at(1, 21 + i) };
+                out[2 * i] = .{ .name = "dequant", .launch = launch, .binds = binds[2 * i][0..2] };
+                out[2 * i + 1] = .{ .name = "gemm", .launch = launch, .binds = &binds[2 * i + 1] };
+            }
+            return out;
+        }
+        const launch = kernels.Launch{ .pipeline = .{ .id = null, .writes = 2 }, .groups = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+        fn at(index: u8, n: usize) Bind {
+            return .{ .index = index, .src = .{ .fixed = .{ .id = @ptrFromInt(n * 4096) } } };
+        }
+        fn waits(list: []const Step) usize {
+            var n: usize = 0;
+            for (list) |s| n += @intFromBool(s.wait);
+            return n;
+        }
+    };
+    var binds: [6][3]Bind = undefined;
+    var one = Case.steps(&binds, false);
+    hoistNamed(&one, "dequant");
+    markWaits(&one);
+    try std.testing.expectEqual(5, Case.waits(&one));
+    var two = Case.steps(&binds, true);
+    hoistNamed(&two, "dequant");
+    markWaits(&two);
+    // Both first dequants together, then a product, then the third weight, whose buffer that product read, beside the
+    // second product, then the third.
+    for (two, [_][]const u8{ "dequant", "dequant", "gemm", "dequant", "gemm", "gemm" }) |s, name| try std.testing.expectEqualStrings(name, s.name);
+    for (two, [_]bool{ false, false, true, true, false, true }) |s, wait| try std.testing.expectEqual(wait, s.wait);
 }
 
 test "OPENMX_MX: which weights run packed, by leaf and rows" {

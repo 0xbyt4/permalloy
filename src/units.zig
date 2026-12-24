@@ -172,7 +172,7 @@ fn build(t: *Trial, ker: *kernels.Kernels, cmds: ?metal.Commands, weights: []con
     const ctl = try t.buffer(@sizeOf(model.Ctl));
     ctl.as(model.Ctl)[0].n = made_rows;
     const chunk = try t.buffer(2 * made_rows * made_rows * 4);
-    var gemm = try ker.gemm(k, made_rows, .none, 1, 0, false, 1);
+    var gemm = try ker.gemm(k, made_rows, .none, 1, 0, false, 1, 0);
     gemm.groups[1] = 1;
     try run(cmds, gemm, &.{ .of(halfs), .of(made_halfs), .of(chunk), .none, .of(ctl) });
     try t.pairs.append(t.gpa, .{ .name = "a chunk's product", .got = chunk, .want = want, .got_rows = made_rows, .n = made_rows });

@@ -204,20 +204,31 @@ pub fn readSpan(path: [:0]const u8, offset: u64, dst: []u8, readers: usize) !voi
 const max_span_readers = 8;
 
 /// Rows `picks` of `row` bytes each of the table at byte `base` of the file open as `fd`, one after another into `dst`,
-/// by up to `readers` threads. `seen` has a bit for each `seen_page` bytes of the table (`seenWords`): what was read
-/// before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread. The
-/// system lets go of cached pages as it needs the memory: where many of the rows taken from the mapping had to come from
-/// the disk again, `seen` is cleared, or in a server that runs for days every page would count as cached for good. The
-/// faults are the whole process's: too few rows from the mapping (`least_mapped`) say nothing about the table's pages.
+/// by up to `readers` threads. `seen` has a bit for each page of the file that the table is on (`seenWords`): what was
+/// read before is likely still in the file cache and comes from `map`, the table's mapping; the rest is read with pread.
+/// The system lets go of cached pages as it needs the memory: where many of the rows taken from the mapping had to come
+/// from the disk again, `seen` is cleared, or in a server that runs for days every page would count as cached for good.
+/// The faults are the whole process's: too few rows from the mapping (`least_mapped`) say nothing about the table's pages.
 /// Threads that fault pages of one mapping in from the disk wait for each other in the kernel, but a pread costs its call
 /// (1 us, one at a time) for a cached row too. On an M5 Pro, 65536 random rows of a 40 GB table: from the disk 156-195
 /// ms by pread and 524-760 by faults, from the cache 70 ms by pread and 1-14 from the mapping.
 pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []const u64, row: usize, readers: usize, seen: []u32) void {
+    runReaders(fd, base, map, dst, picks, row, readers, seen);
+}
+
+/// Reads the pages of `readRows`'s rows that `seen` lacks into the file cache, and marks them there: `readRows` then
+/// copies the rows from the mapping.
+pub fn readPages(fd: std.c.fd_t, base: u64, picks: []const u64, row: usize, readers: usize, seen: []u32) void {
+    runReaders(fd, base, &.{}, null, picks, row, readers, seen);
+}
+
+fn runReaders(fd: std.c.fd_t, base: u64, map: []const u8, dst: ?[]u8, picks: []const u64, row: usize, readers: usize, seen: []u32) void {
     const Job = struct {
         fd: std.c.fd_t,
         base: u64,
         map: []const u8,
-        dst: []u8,
+        /// Null: only the pages are wanted.
+        dst: ?[]u8,
         picks: []const u64,
         row: usize,
         seen: []u32,
@@ -234,11 +245,22 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
                 const first = j.next.fetchAdd(share, .monotonic);
                 if (first >= j.picks.len) return;
                 for (j.picks[first..@min(first + share, j.picks.len)], first..) |pick, i| {
-                    const to = j.dst[i * j.row ..][0..j.row];
                     const from: usize = @intCast(pick * j.row);
-                    const page = from / seen_page;
+                    // Of the file's pages: the table may start inside one.
+                    const page = (@as(usize, @intCast(j.base % seen_page)) + from) / seen_page;
                     const bit = @as(u32, 1) << @intCast(page % 32);
                     const before = @atomicLoad(u32, &j.seen[page / 32], .monotonic) & bit != 0;
+                    const to = if (j.dst) |d| d[i * j.row ..][0..j.row] else {
+                        // A byte brings its page in; a row's last may be on the next one.
+                        var byte: [1]u8 = undefined;
+                        if (before) continue;
+                        const ends = [_]usize{ from, from + j.row - 1 };
+                        const read = for (ends) |at| {
+                            if (std.c.pread(j.fd, &byte, 1, @intCast(j.base + at)) != 1) break false;
+                        } else true;
+                        if (read) _ = @atomicRmw(u32, &j.seen[page / 32], .Or, bit, .monotonic);
+                        continue;
+                    };
                     if (!before) {
                         const n = std.c.pread(j.fd, to.ptr, to.len, @intCast(j.base + from));
                         _ = @atomicRmw(u32, &j.seen[page / 32], .Or, bit, .monotonic);
@@ -261,7 +283,10 @@ pub fn readRows(fd: std.c.fd_t, base: u64, map: []const u8, dst: []u8, picks: []
     for (threads[0..n]) |t| t.join();
     // A fault costs some 8 us, a pread of a cached row 1: past one in eight, the preads are the faster.
     const mapped = job.mapped.load(.monotonic);
-    if (mapped >= least_mapped and 8 * (diskFaults() - faults) > mapped) @memset(seen, 0);
+    if (mapped >= least_mapped and 8 * (diskFaults() - faults) > mapped) {
+        // The readers of `readPages` may be marking pages.
+        for (seen) |*word| @atomicStore(u32, word, 0, .monotonic);
+    }
 }
 
 /// Rows from the mapping in one `readRows` from which on its faults are judged: fewer cost under 10 ms if all fault.
@@ -277,7 +302,7 @@ const seen_page = 16 << 10;
 
 /// The words of `readRows`'s `seen` for a table of `bytes`.
 pub fn seenWords(bytes: usize) usize {
-    return bytes / seen_page / 32 + 1;
+    return (bytes / seen_page + 1) / 32 + 1;
 }
 
 /// Work started on GCD's shared queue and waited for later: `start` it, `wait` before reading what it wrote.
@@ -403,6 +428,32 @@ test "pages the system let go of are read with pread again" {
         try std.testing.expectEqualSlices(u8, data[at..][0..row], got[i * row ..][0..row]);
         try std.testing.expect(seen[at / seen_page / 32] >> @intCast(at / seen_page % 32) & 1 == 1);
     }
+}
+
+test "readPages marks the pages of rows the file has, for readRows to take them from the mapping" {
+    const row = 256;
+    const rows = 300;
+    const in_file = 290;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const file = try dir.dir.createFile(io, "table", .{ .read = true });
+    defer file.close(io);
+    const text: [in_file * row]u8 = @splat(0x11);
+    // The table starts in the middle of a page.
+    const base = seen_page / 2;
+    try file.writePositionalAll(io, &text, base);
+    // Another text than the file's, to tell where a row came from.
+    const map: [rows * row]u8 = @splat(0x22);
+    var seen: [seenWords(map.len)]u32 = @splat(0);
+    const picks = [_]u64{ 0, 1, 40, in_file + 5 };
+    readPages(file.handle, base, &picks, row, 4, &seen);
+    // 64 rows a page, 32 on the first: pages 0 and 1, and not that of the row behind the file's end.
+    try std.testing.expectEqual(0b11, seen[0]);
+    var got: [2 * row]u8 = undefined;
+    readRows(file.handle, base, &map, &got, &.{ 90, 200 }, row, 1, &seen);
+    try std.testing.expect(std.mem.allEqual(u8, got[0..row], 0x22));
+    try std.testing.expect(std.mem.allEqual(u8, got[row..], 0x11));
 }
 
 test "onlyFile takes the one match, none, or refuses to choose among several" {

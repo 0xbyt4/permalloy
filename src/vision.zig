@@ -295,7 +295,7 @@ pub const Tower = struct {
     /// out = act(in w^T + b) for the linear `block``leaf`, `per` rows a token (kernels/gemm.metal).
     fn linear(t: *const Tower, cmds: ?metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
         const w = try t.weight(block, leaf);
-        var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
+        var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per, 0);
         l.groups[1] = std.math.divCeil(usize, t.ctl.as(model.Ctl)[0].n * per, kernels.gemmRows(w.k)) catch unreachable;
         if (cmds) |c| try c.launch(l, &.{ .of(in), .{ .buf = .{ w.buf, w.off } }, .of(out), try t.param(block, leaf ++ ".bias"), .of(t.ctl) });
     }

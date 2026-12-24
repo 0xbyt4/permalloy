@@ -344,6 +344,8 @@ test "the expert gather equals a CPU dot product: every type, ragged runs, each 
     try expertGather(kernels.MOE_SMALL_TILE_ROWS);
     // OPENMX_MOE_SMALL_TILE's other value.
     try expertGather(16);
+    // OPENMX_MOE_LONG_TILE's.
+    try expertGather(2 * kernels.MOE_TILE_ROWS);
 }
 
 fn expertGather(comptime tr: usize) !void {
@@ -782,8 +784,8 @@ test "gemm and its split-K equal a CPU dot product of the same halfs: ragged row
             defer part.deinit();
             for ([_]usize{ 1, 7, 64, 70, most }) |rows| {
                 ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
-                const Way = struct { act: kernels.Act, half: bool, split: bool };
-                const ways = [_]Way{ .{ .act = .none, .half = false, .split = false }, .{ .act = .none, .half = true, .split = false }, .{ .act = .swiglu, .half = false, .split = false }, .{ .act = .none, .half = false, .split = true }, .{ .act = .swiglu, .half = true, .split = true } };
+                const Way = struct { act: kernels.Act, half: bool, split: bool, block: usize = 0 };
+                const ways = [_]Way{ .{ .act = .none, .half = false, .split = false, .block = 2 }, .{ .act = .swiglu, .half = true, .split = false, .block = 8 }, .{ .act = .none, .half = false, .split = false }, .{ .act = .none, .half = true, .split = false }, .{ .act = .swiglu, .half = false, .split = false }, .{ .act = .none, .half = false, .split = true }, .{ .act = .swiglu, .half = true, .split = true } };
                 for (ways) |way| {
                     if (way.split and n % 4 != 0) continue;
                     @memset(out.bytes()[0 .. most * n * 4], 0xff);
@@ -795,7 +797,7 @@ test "gemm and its split-K equal a CPU dot product of the same halfs: ragged row
                         r.groups[1] = rows;
                         try g.run(r, &.{ part, out, gate, ctl }, &.{ 0, 0, 0, 0 });
                     } else {
-                        var l = try g.ks.gemm(k, n, way.act, 0, 0, way.half, 1);
+                        var l = try g.ks.gemm(k, n, way.act, 0, 0, way.half, 1, way.block);
                         l.groups[1] = (rows + kernels.gemmRows(k) - 1) / kernels.gemmRows(k);
                         try g.run(l, &.{ a, b, out, gate, ctl }, &.{ 0, 0, 0, 0, 0 });
                     }
@@ -817,7 +819,7 @@ test "gemm and its split-K equal a CPU dot product of the same halfs: ragged row
                         // A half's rounding: relative, and below 6e-5, where halfs are 2^-24 apart, half of that.
                         if (way.half) tol += @abs(want) * 1e-3 + 0x1p-25;
                         if (!(@abs(want - got) <= tol + 1e-30)) {
-                            std.debug.print("gemm n={d} rows={d} {s} half={} split={}: row {d} out {d}: gpu {d} cpu {d}\n", .{ n, rows, @tagName(way.act), way.half, way.split, m, c, got, want });
+                            std.debug.print("gemm n={d} rows={d} {s} half={} split={} block={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ n, rows, @tagName(way.act), way.half, way.split, way.block, m, c, got, want });
                             return error.TestUnexpectedResult;
                         }
                     };

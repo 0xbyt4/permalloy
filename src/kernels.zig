@@ -68,13 +68,55 @@ pub const GEMM_ROWS = 64;
 /// The rows a `gemm` tile takes of a weight of `k` values a row: twice as many where the weight's own rows are long. A
 /// tile reads its 64 weight rows whole, and those of 4096 values and more no longer stay in the caches between a large
 /// chunk's tiles: 4096 rows by 4096 x 2048 take 2.37 ms so and 2.87 by 64, by 8192 x 260 0.80 and 1.15 ms, on an M5 Pro.
-/// The sums are the same. OPENMX_GEMM_LONG=0 (bench): 64 for all.
+/// The sums are the same. OPENMX_GEMM_LONG (bench): the values from which on it is 128, 0: 64 for all.
 pub fn gemmRows(k: usize) usize {
-    if (k < 4096) return GEMM_ROWS;
-    return if (model.knob("OPENMX_GEMM_LONG")) |v| (if (v[0] == '0') GEMM_ROWS else 2 * GEMM_ROWS) else 2 * GEMM_ROWS;
+    const long = if (model.knob("OPENMX_GEMM_LONG")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096 else 4096;
+    return if (long != 0 and k >= long) 2 * GEMM_ROWS else GEMM_ROWS;
+}
+
+/// OPENMX_GEMM_BLOCK (bench): the rows of a long chunk that go over a weight of `k` values a row together, in tiles
+/// (kernels/gemm.metal BLOCK). 0, the default: the grid's own order, in which every tile's rows read the whole weight
+/// anew: 50 MB of halfs 128 times for 8192 rows by 2048 x 12288.
+pub fn gemmBlock(k: usize) usize {
+    const rows = if (model.knob("OPENMX_GEMM_BLOCK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
+    return rows / gemmRows(k);
+}
+
+/// The tile (output column, row tile) that threadgroup (x, y) of a `gx` by `gy` grid takes under BLOCK, as
+/// kernels/gemm.metal has it.
+fn blockTile(x: usize, y: usize, gx: usize, gy: usize, block: usize) [2]usize {
+    const first = y / block * block;
+    const high = @min(block, gy - first);
+    const nth = (y - first) * gx + x;
+    return .{ nth / high, first + nth % high };
+}
+
+test "a gemm's threadgroups take every tile once under any block, and a column's tiles of a block one after another" {
+    var seen: [40 * 130]bool = undefined;
+    for ([_]usize{ 1, 5, 40 }) |gx| for ([_]usize{ 1, 2, 7, 8, 9, 128, 130 }) |gy| for ([_]usize{ 1, 2, 8, 16, 200 }) |block| {
+        @memset(&seen, false);
+        // The weight's columns read, a column read for the tile before not counted again.
+        var reads: usize = 0;
+        var before: ?usize = null;
+        for (0..gy) |y| for (0..gx) |x| {
+            const at = blockTile(x, y, gx, gy, block);
+            try std.testing.expect(at[0] < gx and at[1] < gy and !seen[at[1] * gx + at[0]]);
+            seen[at[1] * gx + at[0]] = true;
+            if (before != at[0]) reads += 1;
+            before = at[0];
+        };
+        const blocks = std.math.divCeil(usize, gy, block) catch unreachable;
+        // A weight of one column is read once in all.
+        try std.testing.expectEqual(if (gx == 1) 1 else blocks * gx, reads);
+    };
 }
 /// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
 pub const MOE_TILE_ROWS = 64;
+/// A long chunk's: OPENMX_MOE_LONG_TILE=128 (bench) decodes the weights of an expert with more than 64 rows half as often.
+pub fn moeLongRows() usize {
+    const v = model.knob("OPENMX_MOE_LONG_TILE") orelse return MOE_TILE_ROWS;
+    return if (std.mem.eql(u8, std.mem.span(v), "128")) 2 * MOE_TILE_ROWS else MOE_TILE_ROWS;
+}
 /// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
 /// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
 pub const MOE_SIMD_TILE_ROWS = 32;
@@ -574,7 +616,8 @@ pub const Kernels = struct {
     /// out[rows, n] = act(a[rows, k] b[n, k]^T) on the matrix units, a and b halfs, out floats or, `half_out`, halfs
     /// (kernels/gemm.metal), `per` rows a token. Buffers:
     /// 0 a, 1 b, 2 out, 3 what the activation reads, 4 the control block. The grid's y counts `gemmRows(k)` rows.
-    pub fn gemm(self: *Kernels, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
+    /// `block`: row tiles that go over the weight together (`gemmBlock`; 0: none).
+    pub fn gemm(self: *Kernels, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize, block: usize) !Launch {
         // Half as wide a tile where that leaves fewer idle columns: the hyper-connections' 260 outputs.
         const cols: usize = if ((n - 1) % GEMM_COLS < GEMM_COLS / 2) GEMM_COLS / 2 else GEMM_COLS;
         const simdgroups = GEMM_SIMDGROUPS * cols / GEMM_COLS;
@@ -584,7 +627,7 @@ pub const Kernels = struct {
             .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "TM", .value = @intCast(gemmRows(k)) },
             .{ .name = "TN", .value = @intCast(cols) },     .{ .name = "SGS", .value = @intCast(simdgroups) },
             .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
-            self.run(),
+            self.run(),                                      .{ .name = "BLOCK", .value = @intCast(block) },
         });
         return .{ .pipeline = p, .groups = .{ (n + cols - 1) / cols, 1, 1 }, .group = .{ SIMD_WIDTH * simdgroups, 1, 1 } };
     }
