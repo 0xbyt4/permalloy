@@ -278,14 +278,14 @@ program takes the first model that the server lists.
 ### With the files that make it faster, 2026-12-23
 
 Bench build, `fast` profile, with a trained draft head and `screen.proj` ([Files that make it
-faster](#files-that-make-it-faster)). These are 16 other prompts (English questions, questions that are not in English, code,
+faster](#files-that-make-it-faster)). These are 16 other prompts (two sets of chat questions, code,
 prose), up to 450 tokens each, with the same sampling. The rate is all tokens over all decode time. Do not compare a row
 of this table with a row of the first.
 
 | What | Tokens a second |
 |---|---|
 | Replies | 159.6 (two runs: 158.9 and 160.3) |
-| of these: prose, not English, English, code | 143, 148, 153 and 205 |
+| of these: prose, the two sets of chat questions, code | 143, 148 and 153, 205 |
 | Replies with `--weights` | 167.1 (two runs: 164.6 and 169.5) |
 | Replies with `--weights` and `--bend 4` | 177.3 (one run) |
 
@@ -361,6 +361,25 @@ sandbox/   profiles for `sandbox-exec`
 docs/      guides: build, models, API, tuning, hardware, sandbox and testing
 bench/     a measurement tool for any OpenAI-compatible server
 ```
+
+## Credits
+
+permalloy stands on the work of others:
+
+- **[mote](https://github.com/ddalcu/mote) and [mlx-serve](https://github.com/ddalcu/mlx-serve)**, by David Dalcu: the engine that
+  permalloy grew from, and the origin of its GGUF reader and many of its kernels.
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**, by the Qwen team: the model, its chat format and its tokenizer.
+- **[The GSQ-RCO model files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)**, by the Deep Algorithms and Systems Lab at
+  ISTA: the 3-bit weights that everything here was measured with.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)**, by the ggml authors: the GGUF format, the quant types and their tables.
+- **[MLX](https://github.com/ml-explore/mlx)**, by Apple, and **[oMLX](https://github.com/jundot/omlx)**, by jundot: the attention kernel
+  for the matrix units.
+- **[Transformers](https://github.com/huggingface/transformers)**, by Hugging Face and the Qwen team: the reference for the model's math.
+- **[ds4.c](https://github.com/antirez/ds4)**, by its authors, **[regex](https://github.com/mrabarnett/mrab-regex)**, by Matthew Barnett, and the Unicode
+  Character Database: the character classes of the tokenizer. **[Pillow](https://github.com/python-pillow/Pillow)**: the way pictures are resized.
+
+[NOTICE](NOTICE) says which file owes what to whom, and under which license. The authors named here have not reviewed or endorsed
+permalloy.
 
 ## License
 
