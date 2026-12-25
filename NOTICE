@@ -9,7 +9,11 @@ incorporates third-party work that remains under its own license, listed below.
 Those licenses continue to apply to those portions. A copy of the Apache
 License, Version 2.0 ships with this distribution as LICENSE-APACHE-2.0.
 
-The source comments at each site name their upstream too.
+The source comments at each site name their upstream too. Where an entry below
+says "Licensed under the MIT License", the terms are the permission notice and
+the disclaimer in LICENSE, under the copyright lines of that entry.
+
+The authors named here have not reviewed or endorsed openmx.
 
 --------------------------------------------------------------------------------
 Mote
@@ -18,8 +22,8 @@ Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
 openmx is built on Mote: the engine, the Metal kernels, the server and the
-tests come from Mote, and the attributions below are carried over from Mote's
-NOTICE.
+tests come from Mote. The attributions in Mote's NOTICE are carried over below,
+but for that of its agent mode, which openmx removed; others are added.
 
 --------------------------------------------------------------------------------
 mlx-serve
@@ -31,7 +35,8 @@ The GGUF reader (`src/gguf.zig`), the CPU decoders (`src/quants.zig`), the block
 decoders (`kernels/quant.h`, `kernels/blocks/*.h`) and the matvec kernels
 (`kernels/matvec.h`) are lifted or ported from mlx-serve's GGUF backend, as are
 the pieces listed under llama.cpp and oMLX below. `kernels/moe_gather.metal`
-follows its gather kernels.
+follows its gather kernels. Most conversations in `tests/fixtures/oracle.json`
+are those of its chat template fixture.
 
 --------------------------------------------------------------------------------
 llama.cpp
@@ -47,19 +52,149 @@ own dequant output. `kernels/simd_mm.h` follows llama.cpp's `mul_mm` kernel.
 --------------------------------------------------------------------------------
 oMLX, by jundot
 https://github.com/jundot/omlx
-Copyright oMLX contributors
+Copyright 2025 oMLX contributors
 Licensed under the Apache License, Version 2.0.
 
 `kernels/attn_tile.metal` is ported, by way of mlx-serve, from oMLX's
 occupancy-tuned QSA kernel (`omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/
 mlx_vlm/models/qwen4_exp/qsa_nax.py` at d6b2b92), which adapts MLX's
-`steel/attn/nax.h` (Copyright (c) 2025 Apple Inc., MIT License).
+`steel/attn/nax.h` (listed under MLX below). The file is modified: mlx-serve
+and Mote rewrote it for their engines.
 
 --------------------------------------------------------------------------------
-ds4.c and the regex module
-https://github.com/antirez/ds4
-https://github.com/mrabarnett/mrab-regex
+MLX
+https://github.com/ml-explore/mlx
+Copyright (c) 2025 Apple Inc.
+Licensed under the MIT License.
 
-`src/unicode_tables.zig` is generated from ds4.c's Qwen4 Unicode tables (MIT
-License), themselves the Unicode classes of the `regex` module (Apache License,
-Version 2.0).
+`kernels/attn_tile.metal` reaches back to MLX's `steel/attn/nax.h`, by way of
+oMLX.
+
+--------------------------------------------------------------------------------
+Qwen4-35B-A3B
+https://huggingface.co/Qwen/Qwen4-35B-A3B
+Copyright 2026 Alibaba Cloud
+Licensed under the Apache License, Version 2.0.
+
+`src/chat.zig` is a port of the release's `encoding_qwen4.py` to Zig, with its
+prompt texts, and is modified: it writes token ids and also parses replies.
+`src/tokenizer.zig` and `tests/gen_oracle.py` follow `tokenization_qwen4.py` and
+carry its split pattern. The token ids in `tests/fixtures/oracle.json` are the
+output of the release's encoder and vocabulary. No model weights are included.
+
+--------------------------------------------------------------------------------
+Transformers
+https://github.com/huggingface/transformers
+Copyright 2026 The Qwen Team and The HuggingFace Inc. team
+Licensed under the Apache License, Version 2.0.
+
+The model's math in `src/model.zig`, `src/vision.zig` and the kernels follows
+`models/qwen4_exp/modeling_qwen4_exp.py`, written anew in Zig and Metal.
+`tests/vision.py` runs the original to compare; it is not included.
+
+--------------------------------------------------------------------------------
+Pillow
+https://github.com/python-pillow/Pillow
+
+The bicubic resize in `src/vision.zig` follows Pillow's and gives the same
+bytes, written anew in Zig. Pillow's license:
+
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+--------------------------------------------------------------------------------
+ds4.c
+https://github.com/antirez/ds4
+Copyright (c) 2026 The ds4.c authors
+Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2023 DeepSeek
+Licensed under the MIT License.
+
+`src/unicode_tables.zig` holds the ranges of ds4.c's `ds4_qwen4_unicode.inc`,
+taken by way of mlx-serve and written as Zig tables. ds4.c generated them from
+the `regex` module.
+
+--------------------------------------------------------------------------------
+regex, by Matthew Barnett
+https://github.com/mrabarnett/mrab-regex
+Licensed under the Apache License, Version 2.0, and, for what derives from
+CPython's `re` module (copyright (c) 1998-2001 by Secret Labs AB), under CNRI's
+Python 1.6 license.
+
+The classes in `src/unicode_tables.zig` are those of its Unicode tables (release
+2026.9.3). No code of the module is included.
+
+--------------------------------------------------------------------------------
+Unicode Character Database
+https://www.unicode.org/Public/17.0.0/
+
+The classes in `src/unicode_tables.zig` derive from it, by way of the projects
+above. Its license:
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.

@@ -10,7 +10,8 @@
 // 8 contiguous dims feed two fragments.
 // q and out are halfs [row][head][HD], the gate the second half of a head's `qg` row. Macros: HEADS, KV, HD, KVS, BUDGET, RATIO.
 // Ported from mlx-serve (src/plugins/qwen4_exp/kernels/qsa_nax.metal), itself from oMLX (jundot/omlx)
-// omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py @ d6b2b92.
+// omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py @ d6b2b92 (Apache-2.0),
+// after MLX's steel/attn/nax.h (MIT). Modified: rewritten for this engine's buffers and macros. See NOTICE.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "model.h"
 

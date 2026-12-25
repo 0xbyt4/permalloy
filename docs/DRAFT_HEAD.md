@@ -135,5 +135,9 @@ the head's and the model's probabilities on the 11 held-out replies is:
 | Trained from the pack's head | 0.753 | 0.649 | 0.590 | 0.550 | 0.520 |
 | Trained from the head at 8 bits | 0.754 | 0.652 | 0.593 | 0.555 | 0.527 |
 
+To share a head that you trained, read
+[If you share a file made from the weights](DENSE_WEIGHTS.md#if-you-share-a-file-made-from-the-weights) first. The measured head
+comes from two works: the pack, and the 8-bit quantization by `mlx-community`, made with oMLX.
+
 Do not leave out the second `train` command of step 6. Rounded to 4 bits without it, the head trained from the pack's own
 falls from 0.753 to 0.740 at draft 1, more than half of what the training gave.

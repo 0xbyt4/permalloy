@@ -1,6 +1,7 @@
 //! The Qwen4 chat protocol, straight to token ids: a port of the release's encoding_qwen4.py (`Qwen4ChatEncoder`),
 //! not a string template. Scaffolding is tokenized with control tokens recognized, message data without, and every
 //! segment boundary is a tokenizer boundary, exactly as the reference tokenizes its segment list.
+//! The release is Qwen's (Copyright 2026 Alibaba Cloud, Apache-2.0); this port is modified. See NOTICE.
 const std = @import("std");
 const os = @import("os.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;

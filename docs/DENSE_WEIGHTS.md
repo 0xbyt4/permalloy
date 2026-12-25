@@ -72,3 +72,37 @@ Rounding to the nearest value, with a scale for 128 weights, made the pack unusa
 
 `up` and `down` of a hyper-connection, and the three matrices of the shared expert, belong together: never take one from
 the file and the other from the pack.
+
+## If you share a file made from the weights
+
+This holds for the three files that the tools make: the dense weights (`*.owt`), the
+[trained draft head](DRAFT_HEAD.md) (`*.head`) and the output head's projection (`screen.proj`). openmx's MIT licence covers
+the tools, not these files: their numbers come from the model's weights. This is a reading of the licence, not legal advice.
+
+Qwen4-35B-A3B, the GSQ-RCO pack and the 8-bit head that the measured draft head started from are all under the Apache License
+2.0. The licence allows changed versions to be shared. Its section 4 asks for these things:
+
+1. A copy of the licence. The formats of the three files have no field for one, so put it beside them as `LICENSE`.
+2. A clear statement that you changed the work: what the file was made from, with the revision, and what was done to it.
+3. The copyright, patent, trademark and attribution notices of the source that concern your file. The model's `LICENSE` has
+   "Copyright 2026 Alibaba Cloud". Neither the model, the pack nor the 8-bit head has a `NOTICE` file (seen 2026-12-25). Look
+   again at the revision that you used.
+
+The simplest terms for such a file are the Apache License 2.0 again. For your own changes the licence lets you choose
+other terms, if you keep to the conditions above for the rest.
+
+Text for the page beside the file, to be filled in:
+
+> Made from Qwen4-35B-A3B by the Qwen team (Copyright 2026 Alibaba Cloud), in the quantized pack
+> `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision ..., by ISTA's Deep Algorithms and Systems Lab. Both are under the
+> Apache License 2.0, and so is this file. Changed: ... Not made, reviewed or endorsed by the authors of the model or the pack.
+
+- `*.owt`: the change is that the dense weights are rounded again to 4 bits. Say that this is lossy, and which kinds of
+  texts the rounding was fitted to.
+- `*.head`: the change is that the MTP head's dense weights were trained further on the model's own replies and rounded to
+  4 bits. If the training started from another file than the pack, name that file, its makers and its revision too.
+- `screen.proj`: it holds a projection fitted to the output head and the head's rows in fewer dimensions at 2 bits. Whether that is a changed
+  version of the weights in the licence's sense is open. The same steps answer it either way.
+
+The licence gives no right to the names of the model or its makers, except to say where the work comes from. Do not name a file so that it looks
+like a release of theirs.
