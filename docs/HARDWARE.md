@@ -119,8 +119,8 @@ the head again to q4_1 on all of them.
 
 - **Known:** a forward of one row reads about 2.35 GB of weights in all (counted from the tensor sizes, 8 of 256 experts a
   layer, without the drafts). So q4_1 saves 4% of the bytes, and that is about the most it can save where the memory sets the
-  pace. On an M5 Pro, with an older build, keeping the file's head cost about 1% of the speed. On M1 to M4 it was the only
-  part of `fast` that changed the output.
+  pace. On an M5 Pro that ran the paths of an M3 (`PERMALLOY_GPU_GEN=15`, `fast`), prose came at 52 tokens a second with either
+  head, and code was not slower with the file's. On M1 to M4 the q4_1 head was the only part of `fast` that changed the output.
 - **Not known:** the speed of either head on an M1 to M4. The Q6_K kernel does more work a weight than the q4_1 kernel, so a
   GPU whose arithmetic sets the pace could lose more than the bytes say. Nobody has timed it there. The two stages have no
   kernel without matrix units.
