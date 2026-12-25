@@ -48,15 +48,15 @@ struct GgDotRegs {
     }
 };
 
-// One 32-weight unit against activations already in registers (`gather_body`).
+// One 32-weight unit against activations already in registers.
 struct GgDotR {
     float4 x[8];
     float4 acc;
     void emit(uint i, float4 v) { acc += v * x[i]; }
 };
 
-// Weights of one row into its row of a threadgroup tile, four at a store: the right operand `gather_nax`'s matrix
-// units read transposed.
+// Weights of one row into its row of a threadgroup tile, four at a store: the right operand that the
+// matrix units read transposed (kernels/moe_gather.metal).
 template <typename T>
 struct GgRow {
     threadgroup T *row;

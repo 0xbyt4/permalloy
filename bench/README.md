@@ -297,7 +297,7 @@ the server's options. A number without these conditions cannot be compared.
 `sweep.py` starts openmx itself, once per configuration and launch, and runs `bench.py` against each start:
 
 ```sh
-python3 -I bench/sweep.py plan.json --out-dir results/tonight
+python3 -I bench/sweep.py plan.json --out-dir results/first
 ```
 
 The plan is a JSON file. The top of `sweep.py` shows its fields. In short:

@@ -116,8 +116,8 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 | Script | What it checks | What it needs besides the model |
 |---|---|---|
 | `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, and the chat API end to end (`tests/api.py`) | `curl` and `python3`. Port 8794 must be free. |
-| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve, and a Python with `numpy`, `torch`, `transformers` and `pillow` for the vision part |
-| `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | llmprobe and mlx-serve (`LLMPROBE`, `MLX_SERVE` name them) |
+| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve: `~/code/mlx-serve/zig-out/bin/mlx-serve`, or the second argument. For the vision part, `numpy`, `torch`, `transformers` and `pillow` in the `venv/` folder of that mlx-serve checkout. Port 8793 must be free. |
+| `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | `node`, llmprobe and mlx-serve. `LLMPROBE` and `MLX_SERVE` give their paths; without them the script looks in `~/code/llmprobe` and `~/code/mlx-serve`. Port 8795 must be free. |
 
 `tests/faults.py` checks what a client gets when the GPU fails. It uses the bench build, whose `OPENMX_FAIL`
 setting makes named forwards count as failed and overwrites the state of the conversation. It covers a failure

@@ -1,4 +1,4 @@
-"""Mega test 2: openmx against mlx-serve serving the same GGUF, under teacher forcing.
+"""openmx against mlx-serve serving the same GGUF, under teacher forcing.
 
     python3 -I tests/model.py <openmx binary> <model.gguf> <mlx-serve port> <text file>
 

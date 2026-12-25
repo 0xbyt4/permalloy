@@ -1,4 +1,4 @@
-//! Mega test 1: every ggml type through every shape kernel against the CPU reference, on the ggml-checked fixtures
+//! Every ggml type through every shape kernel against the CPU reference, on the ggml-checked fixtures
 //! and (OPENMX_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
 //! Run with `./build.sh kernels`.
 const std = @import("std");

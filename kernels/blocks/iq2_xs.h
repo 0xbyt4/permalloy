@@ -17,7 +17,7 @@ inline void deq_iq2_xs(const device uint8_t *b, uint ib, thread O &o, G grid_tab
     }
 }
 
-// The same against the grid staged as two half4 an entry (`stagedGrid`).
+// The same against the grid staged as two half4 an entry (kernels/quant.h).
 template <typename O>
 inline void deq_iq2_xs_h(const device uint8_t *b, uint ib, thread O &o, threadgroup const half4 *gh) {
     const device ushort *h = (const device ushort *)b;
