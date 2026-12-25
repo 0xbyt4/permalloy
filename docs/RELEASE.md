@@ -77,7 +77,7 @@ What is in the commits goes public with them, and only a rewrite of the history 
 1. Measure with the product build and no `PERMALLOY_*` variable set, 5 runs or more:
 
    ```sh
-   python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --out release.json
+   python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --temperature 1 --top-p 0.95 --top-k 20 --out release.json
    ```
 
 2. Read the memory footprint and the load time in the same session.
@@ -90,10 +90,9 @@ What is in the commits goes public with them, and only a rewrite of the history 
 In a new user account, follow [BUILD.md](BUILD.md), the README's quick start and [MODELS.md](MODELS.md) word for word. Send
 one chat request and one with a picture. Each gap that you find is a fix to the page.
 
-## Open when this page was written (2026-12-24)
+## Open on 2026-12-25
 
-- One Mac was measured. Apple's headers give macOS 26 as the oldest that can work; it was not tried, and no GPU without matrix units has run the kernels
-  ([HARDWARE.md](HARDWARE.md)).
+- One Mac was measured. Apple's headers give macOS 26 as the oldest that can work; it was not tried, and no GPU without
+  matrix units has run the kernels ([HARDWARE.md](HARDWARE.md)).
 - The Q8_0 n-gram table, which the engine prefers and the downloader fetches, was not measured.
-- No OpenAI client library was run against the server ([API.md](API.md#using-openai-client-libraries)).
 - The files that make the `fast` profile faster are not published, and `screen.proj` has no documented way to make its input.

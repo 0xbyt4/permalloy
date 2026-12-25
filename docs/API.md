@@ -29,7 +29,8 @@ The examples use port 8080, the default. Change it with `--port N`.
 
 Set the base URL to `http://127.0.0.1:8080/v1` and any API key. The server does not read the
 `Authorization` header. `reasoning_content` is not an OpenAI field; read it from the raw response if your
-client drops it. **Not confirmed**: no OpenAI client library was run against the server for this page.
+client drops it. The `openai` package for Python, version 2.54.0, was run against the server on 2026-12-25: the model list, a chat
+with and without thinking, streaming, a tool call and its answer, a picture and a refused request all work.
 
 ## Not supported
 

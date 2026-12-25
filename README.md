@@ -5,8 +5,8 @@ and runs it fast. It is a local server with an OpenAI-compatible chat completion
 API can use the model without a cloud service. The model reads text and pictures, reasons and calls tools.
 
 - **Speed.** Speculative decoding, copied drafts for text that the model gives back, and kernels for the matrix units of
-  the M5. On an M5 Pro, replies came at about 160 tokens a second, with two extra files that this repository does not
-  hold; without them it is slower. See [Measurements](#measurements) for the conditions.
+  the M5. On an M5 Pro, a story came at 148 tokens a second, code at 190 and the turns of a coding agent at 225, with what
+  you build and download here. See [Measurements](#measurements) for the conditions.
 - **Small.** Zig and Metal on the system frameworks only: no Python, MLX or llama.cpp at run time. The engine reads GGUF
   files directly.
 - **Local.** The server listens on 127.0.0.1 only. It connects to no other computer; only the optional model download does.
@@ -27,7 +27,7 @@ and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the ot
 |---|---|---|
 | Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths, which come from mote and were not run since. |
 | macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). permalloy was not run on it, and some of the speed work needs macOS 27. |
-| Memory | 48 GB is tested | The server used 24.4 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
+| Memory | 48 GB is tested | The server used 23 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
 | Disk | 57.4 GB for the measured files | 38.2 GB with the smaller n-gram table, which was not measured. |
 | Tools | Zig 0.17.1 exactly, and the Xcode Command Line Tools | [docs/BUILD.md](docs/BUILD.md) tells how to install both. |
 
@@ -75,7 +75,8 @@ Run all commands from the folder of this repository.
    ./out/permalloy ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
    ```
 
-   Wait for the line `permalloy: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds.
+   Wait for the line `permalloy: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds,
+   and 3 to 4 when macOS still had the files in memory.
    Until then, the API answers 503. Ctrl-C stops the server.
 
 5. Send a request from another terminal window:
@@ -120,8 +121,8 @@ Select a profile with `--profile`:
 | `exact` | that of the model file, with no speed shortcut | you compare outputs, or want no change to them |
 
 "Lossy" means that `fast` changes the probabilities of the next token a little.
-[What the fast profile changes](#what-the-fast-profile-changes) lists each change with its measured size. The speed of
-`exact` was not measured.
+[What the fast profile changes](#what-the-fast-profile-changes) lists each change with its measured size. `exact` is
+slower: see [Measurements](#measurements).
 
 Both profiles use drafts, and both accept a draft by the exact rule, so drafts do not change the output distribution.
 Three options trade more of it for speed, and are off unless you give them: `--accept` below 1, `--bend` and `--weights`.
@@ -155,46 +156,47 @@ tells which folders and which files.
 ## Measurements
 
 All numbers come from one machine, an M5 Pro with 20 GPU cores and 48 GB, on macOS 27, with the model
-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, the BF16 n-gram table and the `fast` profile. They are true only under the conditions given.
-Expect less than the first table from what you build here: it has neither the trained draft head nor `screen.proj`
-([Files that make it faster](#files-that-make-it-faster)). Its speed without them was not measured on its own.
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS and the BF16 n-gram table. They are true only under the conditions given.
 
-### 2026-12-23, exact draft acceptance (the default)
+### What you build here, 2026-12-25
 
-Bench build, with the trained draft head and `screen.proj`. The replies: 16 fixed prompts (English questions, questions
-that are not in English, code, prose), up to 450 tokens each, at temperature 1, `top_p` 0.95 and `top_k` 20. The rate is all
-tokens over all decode time.
+The product build and the three files of the quick start, nothing else. Tokens a second, measured with
+[bench/bench.py](bench/) at temperature 1, `top_p` 0.95 and `top_k` 20, with thinking on (the default): the median of the runs,
+and the lowest and highest.
 
-| What | Result |
+| What the model writes | `fast` (default), 5 runs | `exact`, 3 runs |
+|---|---|---|
+| A short story, the first 512 tokens of the reply | 148 (145 to 160) | 108 (108 to 111) |
+| A Python class with tests, the first 768 tokens | 190 (181 to 239) | 112 (110 to 124) |
+| A bug found, explained and the file written again | 266 (257 to 273) | 131 (129 to 138) |
+| Three turns of a coding agent, at 11,000 tokens of context | 225 (183 to 229) | 107 (105 to 108) |
+| A file of 50 lines written again with one name changed | 424 (388 to 480) | 158 (155 to 160) |
+| Prompt read, 13,706 tokens | 2,274 (2,214 to 2,280) | 2,192 (2,178 to 2,207) |
+
+Text that repeats what is in the conversation comes faster, because the engine drafts it by copying. The memory footprint was
+23 GB with `fast` and 22 GB with `exact`, as macOS's `footprint` prints it, with the default context (115,712 and 122,880
+tokens) and 4 conversations. To repeat it, start the server and run:
+
+```sh
+python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --temperature 1 --top-p 0.95 --top-k 20 --out result.json
+```
+
+### With the files that make it faster, 2026-12-23
+
+Bench build, `fast` profile, with a trained draft head and `screen.proj` ([Files that make it
+faster](#files-that-make-it-faster)). These are 16 other prompts (English questions, questions that are not in English, code,
+prose), up to 450 tokens each, with the same sampling. The rate is all tokens over all decode time. Do not compare a row
+of this table with a row of the first.
+
+| What | Tokens a second |
 |---|---|
-| Replies | 159.6 tok/s (two runs: 158.9 and 160.3) |
-| of these: prose, not English, English, code | 143, 148, 153 and 205 tok/s |
-| Replies with `--weights` | 167.1 tok/s (two runs: 164.6 and 169.5) |
-| Replies with `--weights` and `--bend 4` | 177.3 tok/s (one run) |
-| Prompt read, 13,707 tokens | 2,377 to 2,391 tok/s (two runs, earlier build of the same day) |
-| Model load, with `--no-warm` | 14.2 to 24.7 s (12 starts) |
+| Replies | 159.6 (two runs: 158.9 and 160.3) |
+| of these: prose, not English, English, code | 143, 148, 153 and 205 |
+| Replies with `--weights` | 167.1 (two runs: 164.6 and 169.5) |
+| Replies with `--weights` and `--bend 4` | 177.3 (one run) |
 
-### 2026-12-20, `--accept 0.5`
-
-An older build with the lenient rule, which was the default at that time.
-
-| What | Result |
-|---|---|
-| Thinking text | 119 to 123 tok/s |
-| Answers | 111 to 114 tok/s |
-| API chat requests with tool calls | 122 to 150 tok/s |
-| An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
-| Memory footprint | 24.4 GB (context size and slot count not recorded) |
-
-We did not measure any other Mac or memory size, the Q8_0 n-gram table, any other model or quant, or the speed of
-the `exact` profile.
-
-To measure your own machine, use the tool in [bench/](bench/). It reports prompt read speed and generation
-speed for six public workloads: prose, code, a tool call that copies a file, a long context, a turn that
-thinks, explains and calls a tool, and three turns of a coding agent. The tables
-above were not made with this tool but with other prompts. Thus a result of
-`bench/bench.py` and a row of the tables are not directly comparable. To compare two machines or two builds,
-run `bench/bench.py` on each with the same options.
+We did not measure any other Mac or memory size, the Q8_0 n-gram table, or any other model or quant. To compare two
+machines or two builds, run `bench/bench.py` on each with the same options.
 
 ## What the fast profile changes
 
