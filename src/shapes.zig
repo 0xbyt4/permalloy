@@ -38,6 +38,12 @@ const ranges = [_]Range{
     .{ .key = "ple.eos_token_id", .least = 0, .most = std.math.maxInt(u32) },
 };
 
+/// The fewest tokens a vocabulary may have: past every id that `state.Cache.warm` runs at the longest chunk.
+const least_vocab = 1 << 16;
+comptime {
+    if (1000 + 7 * model.max_chunk_rows >= least_vocab) @compileError("the first forwards run ids past the smallest vocabulary");
+}
+
 /// Refuses metadata out of range, with a line that names the key. A key the file does not have is `Hparams.read`'s to name.
 pub fn metadata(f: *const gguf.File) !void {
     const p = "qwen4exp.";
@@ -68,6 +74,8 @@ const Want = struct { leaf: []const u8, dims: Shape };
 /// n-gram table is not among them: `Model.load` holds it to the rows its hashes reach.
 pub fn tensors(f: *const gguf.File, hp: model.Hparams) !void {
     if (hp.ple_layer >= hp.layers) return bad("qwen4exp.ple.layers");
+    // The first forwards run ids of their own (`state.Cache.warm`), and an id's top bit marks a picture.
+    if (hp.vocab < least_vocab or hp.vocab > 1 << 24) return bad("tokenizer.ggml.tokens");
     const streams = hp.hc * hp.dim;
     try expect(f, "", &.{
         .{ .leaf = "token_embd.weight", .dims = .{ hp.dim, hp.vocab, 0 } },
@@ -297,6 +305,16 @@ test "a tensor missing, or of any other shape, is refused: each of the forward's
         t.* = own;
     }
     try tensors(&f, hp);
+}
+
+test "a vocabulary smaller than the ids of the first forwards is refused, its tensors of its size too" {
+    var f = try testPack();
+    defer f.deinit();
+    for ([_]u64{ 1, 1000, least_vocab - 1, (1 << 24) + 1 }) |n| {
+        f.kv.getPtr("tokenizer.ggml.tokens").?.array.len = @intCast(n);
+        for ([_][]const u8{ "token_embd.weight", "output.weight" }) |name| f.tensors.getPtr(name).?.dims[1] = n;
+        try std.testing.expectError(error.BadMetadata, tensors(&f, try model.Hparams.read(&f)));
+    }
 }
 
 test "a block's tensor without a name, or a bank of another name, is refused" {
