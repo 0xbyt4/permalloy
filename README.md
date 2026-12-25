@@ -181,6 +181,56 @@ tokens) and 4 conversations. To repeat it, start the server and run:
 python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --temperature 1 --top-p 0.95 --top-k 20 --out result.json
 ```
 
+### Against other engines, 2026-12-25
+
+The same requests to four engines on the same Mac on one day, one after the other. Tokens a second: all tokens over all time of 4
+replies (2 where the engine makes no drafts), and the slowest and the fastest reply.
+
+| | Story | Code | Bug found, file written again | File copied with one change | Coding agent | Prompt read |
+|---|---|---|---|---|---|---|
+| mlx-vlm 0.8.6, MLX 4-bit file | 52 (52 to 53) | 52 (52 to 53) | 52 (52 to 53) | 52 (52 to 52) | not run | not run |
+| the same, n-gram table on disk | 47 (46 to 48) | not run | not run | not run | 48 (46 to 50) | 1,303 |
+| llama.cpp b13710, no drafts | 67 (67 to 67) | 67 (67 to 67) | 68 (67 to 68) | 68 (68 to 68) | 67 (66 to 69) | 1,202 |
+| llama.cpp b13710, its fastest drafts | 70 (67 to 75) | 84 (80 to 88) | 128 (123 to 140) | 233 (186 to 280) | 91 (87 to 95) | 1,116 |
+| mote e1a6e36 | 80 (79 to 81) | 89 (81 to 95) | 126 (120 to 131) | 160 (160 to 160) | 95 (90 to 100) | 2,289 |
+| permalloy `--profile exact` | 108 (108 to 109) | 122 (120 to 124) | 149 (143 to 152) | 168 (163 to 173) | 121 (119 to 124) | 2,321 |
+| permalloy `fast` (default, lossy) | 148 (141 to 153) | 185 (168 to 198) | 268 (260 to 275) | 429 (393 to 446) | 231 (219 to 245) | 2,337 |
+
+**Compare `exact` with llama.cpp and mote.** All three read the same two GGUF files, and none of them takes a shortcut that changes the
+output on purpose. `fast` does ([Profiles](#profiles)), so a part of its lead is bought with a small change of the output. In the
+copied file llama.cpp is faster than `exact`.
+
+How they were set: every request asked for thinking, temperature 1, `top_p` 0.95 and `top_k` 20, without `min_p`; one request at a
+time; a context of 32,768 tokens. For llama.cpp, six draft settings and two batch sizes were tried first, with other requests,
+and the fastest taken. mote and permalloy ran with their defaults, without pictures. Every engine ran twice, the
+second time in the opposite order, after the same pause.
+
+What is not the same:
+
+- The MLX file is another quantization: 4 bits and more a weight, against about 3 in the GGUF file. More bytes a token make it slower, and it
+  may answer better. It holds no draft head, so mlx-vlm made no drafts. The row says what you get with that file, not
+  which engine is better written.
+- permalloy was tuned on this GGUF file, on this chip and with these prompts in view. Other files, other chips and contexts
+  over 14,000 tokens were not compared.
+- llama.cpp keeps the text for copies across requests. Its first replies in the copied file came at 186 and 217, the second ones at 280.
+- At temperature 1 every engine writes its own text. The requests are the same bytes, the replies are not.
+
+To repeat it, start one server at a time and send it the same requests:
+
+```sh
+llama-server -m WEIGHTS.gguf --ple NGRAM.gguf -ngl 99 -np 1 -c 32768 -fa on --jinja --cache-ram 0 --min-p 0 \
+    -b 2048 -ub 2048 --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --port 8080
+mote WEIGHTS.gguf --no-agent --no-vision --ctx 32768 --port 8080
+./out/permalloy WEIGHTS.gguf --profile exact --no-vision --ctx 32768 --port 8080
+python3 -m mlx_vlm.server --model MLX_FOLDER --enable-thinking --port 8080
+
+python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 4 --temperature 1 --top-p 0.95 --top-k 20 --thinking on \
+    --tag compare --out ENGINE.json
+```
+
+With one `--tag`, every engine gets the same bytes. For mlx-vlm add `--model MLX_FOLDER` to the last command: without it the
+program takes the first model that the server lists.
+
 ### With the files that make it faster, 2026-12-23
 
 Bench build, `fast` profile, with a trained draft head and `screen.proj` ([Files that make it
