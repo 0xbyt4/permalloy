@@ -108,18 +108,23 @@ a restart it reads the whole prompt again. With a folder of its own, it does not
 ./out/permalloy <model.gguf> --conversations ~/Library/Caches/permalloy/conversations
 ```
 
-- When you stop the server (Ctrl-C, `kill`, a logout), it cuts off the reply that runs, writes each conversation to the
-  folder and ends. A second Ctrl-C ends it at once; the files of the save before stay. `POST /slots/N/save` saves one at
-  any time ([docs/API.md](docs/API.md#conversations-on-disk)). After a crash you have what was saved last.
+- When you stop the server (Ctrl-C, `kill`, a logout, closing its terminal window), it cuts off the reply that runs,
+  writes each conversation to the folder and ends. Another Ctrl-C, more than a second later, ends it at once; the files of
+  the save before stay. `POST /slots/N/save` saves one at any time ([docs/API.md](docs/API.md#conversations-on-disk)).
+  After a crash you have what was saved last.
 - The next start with the same build, macOS, model files, context and options takes the conversations up. Any other
-  start says that it does not, reads prompts as if there were no files, and replaces the files when it ends.
+  start says that it does not, and leaves the files where they are.
+- There is one file for each of the 4 conversation slots, so files of old builds do not pile up. **A file that was not
+  taken up stays until its slot has a new conversation to save, which then takes its place.** The log says so. To try other
+  options and keep your conversations, start without `--conversations` or with another folder.
 - **The files hold your conversations**: the text as token ids, which anyone with the model file can read back, and what
   the model saw of the pictures. They are not encrypted. Only your account can read them (and an administrator). Time
   Machine leaves out a folder in `~/Library/Caches`, and macOS may empty it when the disk is short of space; one
-  elsewhere can end up in your backups.
-- They are large: 0.25 GB for every 8,192 tokens, and 0.07 GB for each of up to 21 saved states a conversation. There is
-  one file a slot, so at most 4. A save that would leave less than 5 GB free on the disk is not made.
-- To delete a conversation, call `POST /slots/N/erase`, or stop the server and delete the folder.
+  elsewhere can end up in your backups. A folder that is emptied while the server runs is written again by the next save.
+- They are large: 0.25 GB for every 8,192 tokens, and 0.07 GB for each of up to 21 saved states a conversation. A save
+  that would leave less than 5 GB free on the disk is not made.
+- To delete a conversation, call `POST /slots/N/erase`, which deletes the slot's file whoever wrote it, or stop the
+  server and delete the folder.
 
 Without the option the server writes nothing to disk.
 

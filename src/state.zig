@@ -1349,15 +1349,13 @@ pub const Cache = struct {
         };
     }
 
-    /// Writes what slot `at` holds to `folder`, or takes its file away where it holds nothing: the bytes of the file. Null: the
-    /// file is there already, no request having run in the slot since. What the slot holds stays as it is, whatever comes of
-    /// it. Nothing may run on the GPU.
-    pub fn save(self: *Cache, at: usize, folder: *const disk.Folder) !?u64 {
+    /// Writes what slot `at` holds to `folder`: the bytes of the file. 0: there is nothing to write. Its file is there already,
+    /// no request having run in the slot since; or the slot is empty, and a file under its name stays: it may be one that was
+    /// not taken up, or the last good one of a slot that a failed request emptied. What the slot holds stays as it is, whatever
+    /// comes of it. Nothing may run on the GPU.
+    pub fn save(self: *Cache, at: usize, folder: *disk.Folder) !u64 {
         const md = self.md;
-        const slot = if (at < self.count and self.slots[at] != null) &self.slots[at].? else {
-            try folder.remove(at);
-            return 0;
-        };
+        const slot = if (self.slots[at]) |*s| s else return 0;
         // As the next request would: the tokens past a wide round's saved state have none of their own.
         slot.dropPending(md);
         if (md.dev.copyFailed()) {
@@ -1366,12 +1364,9 @@ pub const Cache = struct {
         }
         const st = &slot.st;
         const ids = st.ids.items;
-        if (ids.len == 0 or slot.spoiled) {
-            try folder.remove(at);
-            return 0;
-        }
+        if (ids.len == 0 or slot.spoiled) return 0;
         const now = [2]u64{ slot.used, ids.len };
-        if (slot.kept) |then| if (std.mem.eql(u64, &then, &now)) return null;
+        if (slot.kept) |then| if (std.mem.eql(u64, &then, &now) and try folder.has(at)) return 0;
 
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -3353,8 +3348,11 @@ test "a copied draft looks back only as far as the window" {
 
 /// A model with what `Cache.save` and `restore` reach, in plain memory: 40 bytes of recurrent state, 16 of the n-gram conv's, a
 /// block of 4 tokens, an 8-slot state whose updates wait in the log.
-fn diskModel() !model.Model {
+pub fn diskModel() !model.Model {
     var md = try forgetModel();
+    md.staging = .{};
+    md.behind = .{};
+    md.faults = .{};
     md.gpa = std.testing.allocator;
     md.ctx = 64;
     md.slots = 8;
@@ -3373,7 +3371,7 @@ fn diskModel() !model.Model {
     return md;
 }
 
-fn freeDisk(md: *model.Model, cache: *Cache) void {
+pub fn freeDisk(md: *model.Model, cache: *Cache) void {
     for (&cache.slots) |*s| if (s.*) |*slot| {
         for (slot.marks.items) |m| m.state.deinit();
         slot.marks.deinit(gpa);
@@ -3386,10 +3384,10 @@ fn freeDisk(md: *model.Model, cache: *Cache) void {
 
 const disk_x: u32 = 1 << 31 | 77;
 /// Text, a picture of 2 x 3, text.
-const disk_talk = [_]u32{ 1, 2, 3, 4, 5, disk_x, disk_x, disk_x, disk_x, disk_x, disk_x, 6, 7, 8, 9, 10, 11, 12, 13 };
+pub const disk_talk = [_]u32{ 1, 2, 3, 4, 5, disk_x, disk_x, disk_x, disk_x, disk_x, disk_x, 6, 7, 8, 9, 10, 11, 12, 13 };
 
 /// Slot 1 of `cache` with `ids`, every byte of its buffers its own, marks of every kind, and updates that wait.
-fn diskSlot(md: *model.Model, cache: *Cache, ids: []const u32) !*Slot {
+pub fn diskSlot(md: *model.Model, cache: *Cache, ids: []const u32) !*Slot {
     if (std.mem.indexOfScalar(u32, ids, disk_x) != null and md.images.items.len == 0) {
         const rows = try std.heap.c_allocator.alloc(f32, 6 * md.hp.dim);
         for (rows, 0..) |*r, i| r.* = @floatFromInt(i);
@@ -3450,7 +3448,7 @@ fn expectSameSlot(md: *const model.Model, want: *const Slot, got: *const Slot) !
 }
 
 /// The folder `sub` of a test's own.
-fn diskFolder(dir: *const std.testing.TmpDir) !disk.Folder {
+pub fn diskFolder(dir: *const std.testing.TmpDir) !disk.Folder {
     var buf: [128]u8 = undefined;
     var f = try disk.Folder.open(try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/kept", .{dir.sub_path}));
     f.spare = 0;
@@ -3460,7 +3458,7 @@ fn diskFolder(dir: *const std.testing.TmpDir) !disk.Folder {
 test "a slot comes back from disk as it was: tokens, picture, marks, histories, waiting updates and what it learned" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const folder = try diskFolder(&dir);
+    var folder = try diskFolder(&dir);
     defer folder.close();
     var md = try diskModel();
     var cache: Cache = .{ .md = &md, .interval = 8192 };
@@ -3470,8 +3468,11 @@ test "a slot comes back from disk as it was: tokens, picture, marks, histories, 
     defer freeDisk(&again, &other);
 
     const slot = try diskSlot(&md, &cache, &disk_talk);
-    try std.testing.expect((try cache.save(1, &folder)).? > 0);
-    try std.testing.expectEqual(null, try cache.save(1, &folder));
+    try std.testing.expect(try cache.save(1, &folder) > 0);
+    try std.testing.expectEqual(0, try cache.save(1, &folder));
+    // The file gone, it is written again.
+    try std.testing.expect(try folder.remove(1));
+    try std.testing.expect(try cache.save(1, &folder) > 0);
     try std.testing.expectEqual(0, try other.restore(0, &folder, true));
     // Without a vision tower the picture's slot is not taken, and leaves nothing behind.
     try std.testing.expectError(error.NoVisionTower, other.restore(1, &folder, false));
@@ -3484,7 +3485,7 @@ test "a slot comes back from disk as it was: tokens, picture, marks, histories, 
     try std.testing.expectEqualSlices(f32, md.images.items[0].rows, again.images.items[0].rows);
     try std.testing.expectEqual(md.images.items[0].digest, again.images.items[0].digest);
     // The file is still the slot's: nothing to write.
-    try std.testing.expectEqual(null, try other.save(1, &folder));
+    try std.testing.expectEqual(0, try other.save(1, &folder));
 
     // A prompt that branches off goes on from the same mark in both.
     slot.rewind(&md, 10);
@@ -3493,28 +3494,31 @@ test "a slot comes back from disk as it was: tokens, picture, marks, histories, 
     try std.testing.expectEqual(0, back.st.cur);
     try expectSameSlot(&md, slot, back);
     // Cut since the save, it is written again; with no updates waiting, and the slot the state stands in is the base.
-    try std.testing.expect((try other.save(1, &folder)).? > 0);
+    try std.testing.expect(try other.save(1, &folder) > 0);
     try other.erase(1);
     try std.testing.expectEqual(8, try other.restore(1, &folder, true));
     slot.kept = back.kept;
     try expectSameSlot(&md, slot, back);
 
-    // Its picture's rows gone, the slot holds none of it. An empty slot has no file.
+    // Its picture's rows gone, the slot holds none of it. An empty slot leaves the file that is there.
     again.images.items.len = 0;
     std.heap.c_allocator.free(again.images.items.ptr[0].rows);
     other.forget(disk_x);
-    try std.testing.expect((try other.save(1, &folder)).? > 0);
+    try std.testing.expect(try other.save(1, &folder) > 0);
     try other.erase(1);
     try std.testing.expectEqual(2, try other.restore(1, &folder, false));
     try other.erase(1);
     try std.testing.expectEqual(0, try other.save(1, &folder));
-    try std.testing.expectEqual(0, try other.restore(1, &folder, true));
+    back.spoiled = true;
+    try std.testing.expectEqual(0, try other.save(1, &folder));
+    try other.mend();
+    try std.testing.expectEqual(2, try other.restore(1, &folder, true));
 }
 
 test "a picture on disk under the id of another one the model has is refused, and one it has already is not kept twice" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const folder = try diskFolder(&dir);
+    var folder = try diskFolder(&dir);
     defer folder.close();
     var md = try diskModel();
     var cache: Cache = .{ .md = &md, .interval = 8192 };
@@ -3533,7 +3537,7 @@ test "a picture on disk under the id of another one the model has is refused, an
 test "a slot's file that lies about its counts, places or numbers is refused, its sums right, and the slot goes on empty" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    const folder = try diskFolder(&dir);
+    var folder = try diskFolder(&dir);
     defer folder.close();
     var md = try diskModel();
     var cache: Cache = .{ .md = &md, .interval = 8192 };

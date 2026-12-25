@@ -227,7 +227,7 @@ pub const Conn = struct {
 };
 
 /// The server ends: every client counts as gone, so the reply that runs stops at its next token.
-var ending: std.atomic.Value(bool) = .init(false);
+pub var ending: std.atomic.Value(bool) = .init(false);
 
 pub fn ends() bool {
     return ending.load(.acquire);

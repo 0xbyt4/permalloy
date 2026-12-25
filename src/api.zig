@@ -228,7 +228,10 @@ pub const Server = struct {
     tower: ?*vision.Tower = null,
     cache: state.Cache,
     /// Where conversations outlive the server (`--conversations`); null: nowhere, nothing is written.
-    folder: ?*const disk.Folder = null,
+    folder: ?*disk.Folder = null,
+    /// The slots whose file in `folder` this server found and did not take up. It stays until the slot has a conversation of
+    /// its own to save.
+    left: [state.max_slots]bool = @splat(false),
     model_name: []const u8,
     /// Sampling where a request does not say: the model's own (GGUF `general.sampling.*`).
     temperature: f32,
@@ -303,30 +306,45 @@ pub const Server = struct {
     }
 
     /// Writes a slot's conversation to disk now.
-    fn save(self: *Server, conn: *http.Conn, a: std.mem.Allocator, folder: *const disk.Folder, at: usize) !void {
+    fn save(self: *Server, conn: *http.Conn, a: std.mem.Allocator, folder: *disk.Folder, at: usize) !void {
         if (!self.line.enter(conn)) return;
         defer self.line.leave();
         self.md.faults.begin();
         try self.md.drain();
         try self.cache.mend();
         const clock = os.nowNs();
-        // `written` is 0 for a file that already was as the slot is.
-        const written = (self.cache.save(at, folder) catch |e| return if (e == error.NoSpaceLeft) error.NoDiskSpace else e) orelse 0;
+        const written = self.keep(folder, at) catch |e| return if (e == error.NoSpaceLeft) error.NoDiskSpace else e;
         const held = if (self.cache.slots[at]) |s| s.st.ids.items.len else 0;
         const ms = os.msSince(clock);
-        std.debug.print("conversation {d}: {d} tokens saved, {d:.2} GB written in {d:.0} ms\n", .{ at, held, @as(f64, @floatFromInt(written)) / 1e9, ms });
         conn.respond(200, "application/json", try std.fmt.allocPrint(a, "{{\"saved\":true,\"tokens\":{d},\"bytes_written\":{d},\"ms\":{d:.3}}}", .{ held, written, ms }));
     }
 
-    /// Takes up the conversations in the folder, at the start: nobody else has the engine yet.
-    pub fn restore(self: *Server, folder: *const disk.Folder) void {
+    /// `state.Cache.save`, with a line in the log for a file it wrote.
+    fn keep(self: *Server, folder: *disk.Folder, at: usize) !u64 {
+        const clock = os.nowNs();
+        const written = try self.cache.save(at, folder);
+        if (written == 0) return 0;
+        const held = self.cache.slots[at].?.st.ids.items.len;
+        const gb = @as(f64, @floatFromInt(written)) / 1e9;
+        const over = if (self.left[at]) ", in the place of the file that was not taken up" else "";
+        std.debug.print("conversation {d}: {d} tokens saved, {d:.2} GB written in {d:.0} ms{s}\n", .{ at, held, gb, os.msSince(clock), over });
+        self.left[at] = false;
+        return written;
+    }
+
+    /// Takes up the conversations in the folder, at the start: nobody else has the engine yet. A file that is not taken up stays.
+    pub fn restore(self: *Server, folder: *disk.Folder) void {
+        for (self.cache.count..disk.files) |at| {
+            if (folder.has(at) catch false) std.debug.print("conversation {d}: its file stays on disk, this server keeps {d} (--slots)\n", .{ at, self.cache.count });
+        }
         for (0..self.cache.count) |at| {
             const clock = os.nowNs();
             const held = self.cache.restore(at, folder, self.tower != null) catch |e| {
-                std.debug.print("conversation {d}: not taken up from disk, {s}\n", .{ at, switch (e) {
+                self.left[at] = true;
+                std.debug.print("conversation {d}: not taken up from disk, {s}; the file stays until this slot has a conversation to save\n", .{ at, switch (e) {
                     error.OtherServer => "another build, model file, context or set of options saved it",
                     error.Damaged => "its file is damaged",
-                    error.NotPrivate => "its file is another account's, or others may write to it",
+                    error.NotPrivate => "its file is another account's, or others have rights to it",
                     error.NoVisionTower => "it has a picture and this server no vision tower",
                     error.OutOfMemory => "there is not enough memory",
                     else => @errorName(e),
@@ -338,8 +356,8 @@ pub const Server = struct {
     }
 
     /// The server ends: cuts the reply that runs, takes the engine for good, and writes what the slots hold to the folder, the
-    /// one used last first. The folder then has their files alone.
-    pub fn end(self: *Server, folder: *const disk.Folder) void {
+    /// one used last first. The file of an empty slot stays.
+    pub fn end(self: *Server, folder: *disk.Folder) void {
         self.line.close();
         self.md.drain() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
         self.cache.mend() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
@@ -354,12 +372,9 @@ pub const Server = struct {
             }
         }.before);
         for (order) |at| {
-            const clock = os.nowNs();
-            const written = self.cache.save(at, folder) catch |e| {
+            _ = self.keep(folder, at) catch |e| {
                 std.debug.print("conversation {d}: not saved, {s}\n", .{ at, if (e == error.NoSpaceLeft) "not enough free disk space" else @errorName(e) });
-                continue;
-            } orelse continue;
-            if (written > 0) std.debug.print("conversation {d}: {d} tokens saved, {d:.2} GB written in {d:.0} ms\n", .{ at, self.cache.slots[at].?.st.ids.items.len, @as(f64, @floatFromInt(written)) / 1e9, os.msSince(clock) });
+            };
         }
     }
 
@@ -370,7 +385,10 @@ pub const Server = struct {
         self.md.faults.begin();
         try self.md.drain();
         try self.cache.mend();
-        if (self.folder) |folder| try folder.remove(at);
+        if (self.folder) |folder| {
+            if (try folder.remove(at)) std.debug.print("conversation {d}: erased, its file deleted\n", .{at});
+            self.left[at] = false;
+        }
         try self.cache.erase(at);
         conn.respond(200, "application/json", "{\"erased\":true}");
     }
@@ -2342,6 +2360,124 @@ test "requests the server refuses get their status and message, before any model
         try std.testing.expectEqualStrings(case.message, string(field(err, "message")).?);
         try std.testing.expectEqualStrings("invalid_request_error", string(field(err, "type")).?);
     }
+}
+
+/// The status line and the body of the server's answer to a POST of `{}` to `path`.
+fn testAsk(server: *Server, path: []const u8, to: []u8) ![]const u8 {
+    const c = std.c;
+    var p = try http.testPair();
+    defer _ = c.close(p.client);
+    try http.testPost(p.client, p.port, path, 2, "{}");
+    server.handle(&p.conn);
+    p.conn.release();
+    _ = c.close(p.conn.fd);
+    var got: usize = 0;
+    while (got < to.len) {
+        const n = c.recv(p.client, to[got..].ptr, to.len - got, 0);
+        if (n <= 0) break;
+        got += @intCast(n);
+    }
+    return to[0..got];
+}
+
+test "conversations on disk: saved on request and at the end, erased on request, and no file lost that was not taken up" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var folder = try state.diskFolder(&dir);
+    defer folder.close();
+    var buf: [2048]u8 = undefined;
+    const talk = state.disk_talk.len;
+    const Life = struct {
+        md: model.Model,
+        server: Server,
+
+        /// A server on `folder` with `count` slots, as its start leaves it.
+        fn start(r: *@This(), in: *disk.Folder, count: usize) !void {
+            r.md = try state.diskModel();
+            r.server = .{ .tok = undefined, .md = &r.md, .cache = .{ .md = &r.md, .interval = 8192, .count = count }, .folder = in, .model_name = "", .temperature = 0, .top_k = 0, .top_p = 1, .eos = undefined };
+            // A picture is taken up only where there is a tower; nothing here looks into it.
+            r.server.tower = @ptrFromInt(@alignOf(vision.Tower));
+            r.server.restore(in);
+        }
+
+        fn stop(r: *@This()) void {
+            r.server.end(r.server.folder.?);
+            http.ending.store(false, .release);
+            r.free();
+        }
+
+        fn free(r: *@This()) void {
+            state.freeDisk(&r.md, &r.server.cache);
+        }
+
+        fn held(r: *@This()) usize {
+            return if (r.server.cache.slots[1]) |s| s.st.ids.items.len else 0;
+        }
+    };
+    var r: Life = undefined;
+
+    // Saved by request, once; then again, as the file went away.
+    try r.start(&folder, 4);
+    _ = try state.diskSlot(&r.md, &r.server.cache, &state.disk_talk);
+    for ([_]bool{ true, false, true }) |writes| {
+        const answer = try testAsk(&r.server, "/slots/1/save", &buf);
+        try t.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+        try t.expect(std.mem.indexOf(u8, answer, "{\"saved\":true,\"tokens\":19,") != null);
+        try t.expectEqual(!writes, std.mem.indexOf(u8, answer, "\"bytes_written\":0,") != null);
+        try t.expect(try folder.has(1));
+        if (!writes) _ = try folder.remove(1);
+    }
+    // At the end too, and there for the next start.
+    _ = try folder.remove(1);
+    r.stop();
+    try r.start(&folder, 4);
+    try t.expectEqual(talk, r.held());
+
+    // The GPU failed in a request and the slot is emptied: the last good file stays.
+    r.server.cache.slots[1].?.spoiled = true;
+    r.stop();
+    try t.expect(try folder.has(1));
+
+    // A server of other options, and one of fewer slots, that end with nothing of their own.
+    folder.identity[0] ^= 1;
+    try r.start(&folder, 4);
+    try t.expectEqual(0, r.held());
+    r.stop();
+    folder.identity[0] ^= 1;
+    try r.start(&folder, 1);
+    r.stop();
+    try r.start(&folder, 4);
+    try t.expectEqual(talk, r.held());
+    r.stop();
+
+    // Another server's own conversation takes the slot's file.
+    folder.identity[0] ^= 1;
+    try r.start(&folder, 4);
+    try t.expect(r.server.left[1]);
+    _ = try state.diskSlot(&r.md, &r.server.cache, &.{ 1, 2, 3 });
+    r.stop();
+    try r.start(&folder, 4);
+    try t.expect(!r.server.left[1]);
+    try t.expectEqual(3, r.held());
+
+    // Erased, it is gone from the disk, and stays gone; so is a file that was not taken up.
+    for (0..2) |_| {
+        try t.expect(try folder.has(1));
+        const answer = try testAsk(&r.server, "/slots/1/erase", &buf);
+        try t.expect(std.mem.endsWith(u8, answer, "{\"erased\":true}"));
+        try t.expectEqual(0, r.held());
+        try t.expect(!try folder.has(1));
+        r.stop();
+        try t.expect(!try folder.has(1));
+        try r.start(&folder, 4);
+        _ = try state.diskSlot(&r.md, &r.server.cache, &.{ 1, 2, 3 });
+        r.stop();
+        folder.identity[0] ^= 1;
+        try r.start(&folder, 4);
+        try t.expectEqual(0, r.held());
+    }
+    r.free();
 }
 
 /// `n` arrays, one inside the next.

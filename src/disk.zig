@@ -7,9 +7,10 @@
 //! as long as they make it. The sums find a file that was cut or changed by accident. They keep nobody out who may write to
 //! the folder: that is what its owner and its rights are looked at for (`Folder.open`), and the caller checks what the meta says.
 //!
-//! A file is written under another name and gets its own once it is whole, so a save that ends early leaves the file before
-//! it, or none.
+//! A file is written under another name and gets its own once it is whole and on the disk, so a save that ends early, also in
+//! a power cut, leaves the file before it, or none.
 const std = @import("std");
+const builtin = @import("builtin");
 const os = @import("os.zig");
 const c = std.c;
 const Sum = std.hash.XxHash3;
@@ -42,12 +43,14 @@ pub const Folder = struct {
     /// What this server is: a file of another is refused. Set before the first `write` or `read`.
     identity: [32]u8 = @splat(0),
     spare: u64 = default_spare,
+    /// Where it is, for `stay`.
+    path: [std.fs.max_path_bytes:0]u8,
 
     /// The folder at `path`, made for its owner alone where there is none. error.NotPrivate: it is another account's, or others
-    /// may write to it. error.InUse: another server has it.
+    /// may write to it, or an access control list gives somebody a right to it. error.InUse: another server has it.
     pub fn open(path: []const u8) !Folder {
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
+        var f = Folder{ .fd = -1, .path = undefined };
+        const z = std.fmt.bufPrintSentinel(&f.path, "{s}", .{path}, 0) catch return error.NameTooLong;
         os.makeDirs(z);
         _ = c.mkdir(z, 0o700);
         const fd = c.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
@@ -55,7 +58,7 @@ pub const Folder = struct {
         errdefer _ = c.close(fd);
         _ = try private(fd);
         if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) != 0) return if (c.errno(-1) == .AGAIN) error.InUse else error.CannotLock;
-        const f = Folder{ .fd = fd };
+        f.fd = fd;
         // What a save left that did not come to its end.
         for (0..files) |slot| _ = c.unlinkat(fd, &name(slot, ".part"), 0);
         return f;
@@ -65,8 +68,28 @@ pub const Folder = struct {
         _ = c.close(f.fd);
     }
 
+    /// Makes the folder again where it is gone from its path: macOS may empty a caches folder, and what is written to a folder
+    /// that was removed is lost.
+    fn stay(f: *Folder) !void {
+        const path = std.mem.sliceTo(&f.path, 0);
+        var there: c.Stat = undefined;
+        var ours: c.Stat = undefined;
+        if (c.fstatat(c.AT.FDCWD, path, &there, 0) == 0 and c.fstat(f.fd, &ours) == 0 and there.dev == ours.dev and there.ino == ours.ino) return;
+        const new = try open(path);
+        f.close();
+        f.fd = new.fd;
+    }
+
+    /// Whether slot `slot` has a file.
+    pub fn has(f: *Folder, slot: usize) !bool {
+        try f.stay();
+        var st: c.Stat = undefined;
+        return c.fstatat(f.fd, &name(slot, ""), &st, c.AT.SYMLINK_NOFOLLOW) == 0;
+    }
+
     /// Writes slot `slot`'s file in the place of the one before, and gives its bytes. On an error that one stays as it is.
-    pub fn write(f: *const Folder, slot: usize, meta: []const u8, parts: []const []const u8) !u64 {
+    pub fn write(f: *Folder, slot: usize, meta: []const u8, parts: []const []const u8) !u64 {
+        try f.stay();
         const gpa = std.heap.c_allocator;
         const sums = try gpa.alloc(u64, piecesOf(parts));
         defer gpa.free(sums);
@@ -89,8 +112,12 @@ pub const Folder = struct {
             try writeAt(fd, @sizeOf(Head) + meta.len, std.mem.sliceAsBytes(sums));
             // The last part may end short of where the pages before it do, or be empty.
             if (c.ftruncate(fd, @intCast(total)) != 0) return failure();
+            // Before the rename: after a power cut the name must not stand for bytes that never came to the disk.
+            try settle(fd);
         }
         if (c.renameat(f.fd, &part, f.fd, &name(slot, "")) != 0) return failure();
+        // The new name. Should it not come to the disk, the file before it is there whole.
+        settle(f.fd) catch {};
         return total;
     }
 
@@ -121,9 +148,11 @@ pub const Folder = struct {
         return .{ .fd = fd, .size = size, .meta = meta, .sums = sums };
     }
 
-    /// Slot `slot`'s file is gone after this, or it is an error.
-    pub fn remove(f: *const Folder, slot: usize) !void {
-        if (c.unlinkat(f.fd, &name(slot, ""), 0) != 0 and c.errno(-1) != .NOENT) return error.CannotRemove;
+    /// Slot `slot`'s file is gone after this, whoever wrote it, or it is an error. False: there was none.
+    pub fn remove(f: *const Folder, slot: usize) !bool {
+        if (c.unlinkat(f.fd, &name(slot, ""), 0) != 0) return if (c.errno(-1) == .NOENT) false else error.CannotRemove;
+        settle(f.fd) catch {};
+        return true;
     }
 };
 
@@ -211,13 +240,51 @@ fn name(slot: usize, comptime end: []const u8) [("conversation-0" ++ end).len:0]
     return n;
 }
 
-/// The file or folder open as `fd`, which must be this user's, with no right for others to write to it.
+/// The file or folder open as `fd`, which must be this user's, with no right for others to write to it and no access control
+/// list that allows anybody anything: a file made in a folder can take over its list. An entry that denies, as macOS puts on
+/// a home's own folders, takes no right away from this check.
 fn private(fd: c.fd_t) !c.Stat {
     var st: c.Stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.CannotOpen;
-    if (st.uid != c.getuid() or st.mode & 0o022 != 0) return error.NotPrivate;
+    if (st.uid != c.getuid() or st.mode & 0o022 != 0 or try allows(fd)) return error.NotPrivate;
     return st;
 }
+
+/// Whether the access control list of `fd` has an entry that allows something.
+fn allows(fd: c.fd_t) !bool {
+    // <sys/acl.h>
+    const lib = struct {
+        extern "c" fn acl_get_fd_np(fd: c.fd_t, kind: c_int) ?*anyopaque;
+        extern "c" fn acl_get_entry(acl: *anyopaque, which: c_int, entry: *?*anyopaque) c_int;
+        extern "c" fn acl_get_tag_type(entry: ?*anyopaque, tag: *c_int) c_int;
+        extern "c" fn acl_free(acl: *anyopaque) c_int;
+        const extended = 0x100;
+        const first = 0;
+        const next = -1;
+        const deny = 2;
+    };
+    // None, or a disk that knows none.
+    const acl = lib.acl_get_fd_np(fd, lib.extended) orelse return switch (c.errno(-1)) {
+        .NOENT, .OPNOTSUPP => false,
+        else => error.CannotOpen,
+    };
+    defer _ = lib.acl_free(acl);
+    var entry: ?*anyopaque = null;
+    var which: c_int = lib.first;
+    while (lib.acl_get_entry(acl, which, &entry) == 0) : (which = lib.next) {
+        var tag: c_int = 0;
+        if (lib.acl_get_tag_type(entry, &tag) != 0 or tag != lib.deny) return true;
+    }
+    return false;
+}
+
+/// Returns once what was written to `fd` is on the disk itself, and not only in its cache, where the disk can say so.
+fn settle(fd: c.fd_t) !void {
+    if (builtin.is_test and test_unsettled) return error.WriteFailed;
+    if (c.fcntl(fd, c.F.FULLFSYNC, @as(c_int, 0)) != 0 and c.fsync(fd) != 0) return failure();
+}
+/// A test's disk that fails as it is told to keep what it has.
+var test_unsettled = false;
 
 /// What goes to the disk or comes from it does not push the model's n-gram table out of the file cache.
 fn uncached(fd: c.fd_t) void {
@@ -401,9 +468,34 @@ test "a file gives back its meta and every byte of its parts, and stands in the 
     try testing.expectEqual(0o600, st.mode & 0o777);
     try testing.expectEqual(0, c.fstat(f.fd, &st));
     try testing.expectEqual(0o700, st.mode & 0o777);
-    try f.remove(1);
+    try testing.expect(try f.has(1));
+    try testing.expect(try f.remove(1));
     try testing.expect(!t.there(test_file));
-    try f.remove(1);
+    try testing.expect(!try f.has(1));
+    try testing.expect(!try f.remove(1));
+}
+
+test "a folder that is gone from its path is made again, private and locked, for the next file" {
+    var t = TestFolder{ .dir = testing.tmpDir(.{}) };
+    defer t.dir.cleanup();
+    var f = try Folder.open(t.path("kept"));
+    defer f.close();
+    f.spare = 0;
+    f.identity = @splat(7);
+    _ = try f.write(1, "the first", &.{"part"});
+    // Emptied, folder and all.
+    _ = try f.remove(1);
+    try testing.expectEqual(0, c.rmdir(t.path("kept")));
+    try testing.expect(!try f.has(1));
+    try testing.expectError(error.InUse, Folder.open(t.path("kept")));
+    try testing.expectEqual(0, c.rmdir(t.path("kept")));
+    _ = try f.write(1, "the second", &.{"part"});
+    var st: c.Stat = undefined;
+    try testing.expectEqual(0, c.fstatat(c.AT.FDCWD, t.path("kept"), &st, 0));
+    try testing.expectEqual(0o700, st.mode & 0o777);
+    const got = (try f.read(1, 100)).?;
+    defer got.close();
+    try testing.expectEqualStrings("the second", got.meta);
 }
 
 test "a file of another server, one cut or longer, and one with any byte changed are refused" {
@@ -428,7 +520,7 @@ test "a file of another server, one cut or longer, and one with any byte changed
 
     const Try = struct {
         /// Reads a file of these bytes.
-        fn of(folder: *const Folder, to: [:0]const u8, bytes: []const u8) !void {
+        fn of(folder: *Folder, to: [:0]const u8, bytes: []const u8) !void {
             const fd = c.open(to, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o600));
             try testing.expect(fd >= 0);
             os.writeAll(fd, bytes);
@@ -497,6 +589,12 @@ test "a save that fails leaves the file before it whole and nothing beside it" {
     _ = lib.signal(@backingInt(c.SIG.XFSZ), xfsz);
     try testing.expectError(error.WriteFailed, stopped);
     try testing.expect(!t.there("kept/conversation-1.part"));
+    // The disk fails to keep what it was given: the name stays with the file before.
+    test_unsettled = true;
+    const unsettled = f.write(1, "the second", &.{&more});
+    test_unsettled = false;
+    try testing.expectError(error.WriteFailed, unsettled);
+    try testing.expect(!t.there("kept/conversation-1.part"));
     // No right to write to the folder any more.
     try testing.expectEqual(0, c.fchmod(f.fd, 0o500));
     try testing.expectError(error.AccessDenied, f.write(1, "the second", &.{&more}));
@@ -528,6 +626,7 @@ test "a folder is one server's, its owner's alone, and loses what a save cut sho
     }
     var f = try Folder.open(t.path("up/kept"));
     f.spare = 0;
+    try testing.expect(!try f.has(0));
     try testing.expect(!t.there("up/kept/conversation-2.part"));
     _ = try f.write(0, "meta", &.{"part"});
     // Under a slot's name: a link to a good file, a pipe that nobody writes to, a folder, a file that others may write to.
@@ -551,6 +650,40 @@ test "a folder is one server's, its owner's alone, and loses what a save cut sho
     try testing.expectError(error.NotPrivate, Folder.open(t.path("up/kept")));
     try testing.expectError(error.CannotOpen, Folder.open(t.path("up/kept/conversation-0")));
     try testing.expectError(error.NotPrivate, Folder.open("/usr"));
+}
+
+test "a folder or file that an access control list opens to anybody is refused, one whose list only denies is not" {
+    const lib = struct {
+        extern "c" fn acl_from_text(text: [*:0]const u8) ?*anyopaque;
+        extern "c" fn acl_set_fd_np(fd: c.fd_t, acl: *anyopaque, kind: c_int) c_int;
+        extern "c" fn acl_free(acl: *anyopaque) c_int;
+
+        /// The one entry of `fd`'s list, for the group everyone.
+        fn list(fd: c.fd_t, comptime entry: []const u8) !void {
+            const acl = acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:" ++ entry ++ "\n") orelse return error.BadList;
+            defer _ = acl_free(acl);
+            if (acl_set_fd_np(fd, acl, 0x100) != 0) return error.ListNotSet;
+        }
+    };
+    var t = TestFolder{ .dir = testing.tmpDir(.{}) };
+    defer t.dir.cleanup();
+    {
+        var f = try Folder.open(t.path("kept"));
+        defer f.close();
+        f.spare = 0;
+        _ = try f.write(1, "meta", &.{"part"});
+        const fd = c.openat(f.fd, "conversation-1", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+        defer _ = c.close(fd);
+        try lib.list(fd, "deny:delete");
+        (try f.read(1, 100)).?.close();
+        try lib.list(fd, "allow:write");
+        try testing.expectError(error.NotPrivate, f.read(1, 100));
+        try lib.list(f.fd, "deny:delete");
+    }
+    const f = try Folder.open(t.path("kept"));
+    try lib.list(f.fd, "allow:write,delete_child");
+    f.close();
+    try testing.expectError(error.NotPrivate, Folder.open(t.path("kept")));
 }
 
 test "a server's identity changes with a value, its name, and a file's bytes, length or time" {

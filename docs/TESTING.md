@@ -39,17 +39,17 @@ What the files test:
 
 | File | Tests |
 |---|---|
-| `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
+| `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, conversations saved, erased and left alone on disk, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
 | `behind.zig` | Command buffers that fail or never end. |
 | `chat.zig` | The chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, arguments that nest too deep, and control-token text in every data field. |
 | `copy.zig` | A copy followed through its changes. |
-| `disk.zig` | Conversations on disk: a file comes back byte for byte; one of another server, cut, damaged or with false counts is refused; a save that fails leaves the file before it; the folder's rights and lock. |
+| `disk.zig` | Conversations on disk: a file comes back byte for byte; one of another server, cut, damaged or with false counts is refused; a save that fails leaves the file before it; the folder's rights, access control list and lock, and a folder that goes away. |
 | `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
 | `http.zig` | The Host, Origin and Content-Type checks, the limits on a request, the order in which requests get the engine, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
 | `kernels.zig` | Which form of a kernel is taken, the order of a tile's rows, and the check of the kernel sources. |
 | `metal.zig` | The times of a command buffer, and a copy after one that failed. |
-| `model.zig` | Profiles and knobs, the check that refuses a model file the engine cannot run, a trained head's file, weight files, and the order of the steps of a forward. |
-| `os.zig` | Files read by rows and by spans, the pages read ahead of them, and work started and waited for. |
+| `model.zig` | Profiles and knobs, the check that refuses a model file the engine cannot run, a trained head's file, weight files, the order of the steps of a forward, and what counts for the identity of a server. |
+| `os.zig` | Files read by rows and by spans, the pages read ahead of them, work started and waited for, and signals that tell the program to end. |
 | `quants.zig` | Any bytes decode as any type, within their bounds. |
 | `repack.zig` | The requantization of weights at load. |
 | `sample.zig` | The sampler and the draft acceptance rule. |

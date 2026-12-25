@@ -543,7 +543,8 @@ If the memory for that room is missing, the request fails with `500` "not enough
 length; the server keeps what it holds". The slot keeps the part of the prompt that it already held.
 
 `POST /slots/N/erase` (body `{}`) empties slot N and gives its memory back, down to one step. It answers
-`{"erased":true}`, or `400` if there is no such slot. With `--conversations` it deletes the slot's file first.
+`{"erased":true}`, or `400` if there is no such slot. With `--conversations` it deletes the slot's file first, also
+one that this server did not take up.
 
 For each request the server picks a slot:
 
@@ -567,27 +568,38 @@ With `--conversations DIR` the slots outlive the server. Without it, the server 
 `400`.
 
 - **End.** On SIGINT, SIGTERM or SIGHUP the server stops the reply that runs, writes every slot to `DIR/conversation-N`,
-  the one used last first, and exits with status 0. A slot that did not change since its file was written is not written
-  again. An empty slot has no file. After SIGKILL, a crash or a power cut, the files are those of the last save.
+  the one used last first, and exits with status 0. A Ctrl-C (SIGINT) more than a second after the first signal ends it at
+  once; other signals no longer count. A slot that did not change since its file was written is not written again, unless
+  the file is gone. After SIGKILL, a crash or a power cut, the files are those of the last save.
 - **Start.** Before the server answers its first request, it takes up each file. A conversation then goes on as if the
   server had not stopped: the same saved states, so a prompt that branches off early resumes from the same place, and
   the same pictures.
 - **`POST /slots/N/save`** (body `{}`) writes slot N now, after the requests before it. It answers
-  `{"saved":true,"tokens":<n>,"bytes_written":<n>,"ms":<ms>}`; `bytes_written` is 0 for an empty slot and for one whose
-  file is up to date. Errors: `400` without `--conversations` or if there is no such slot, `500` if the file cannot be
-  written, for example "not enough free disk space to save this conversation; the server still holds it". The slot and
-  the file before it stay as they were.
+  `{"saved":true,"tokens":<n>,"bytes_written":<n>,"ms":<ms>}`; `bytes_written` is 0 for an empty slot, whose
+  file, if there is one, stays as it is, and for one whose file is up to date. Errors: `400` without `--conversations`
+  or if there is no such slot, `500` if the file cannot be written, for example "not enough free disk space to save this
+  conversation; the server still holds it". The slot and the file before it stay as they were.
 
 A file is taken up only by the server that it fits: the same binary, macOS build, GPU, model, n-gram, head and vision
 tower files (by size, time and samples of their content), profile, `--accept`, `--bend`, `--weights`, `--no-mtp`,
-`--no-copy`, `--draft-rows`, and context size. Without `--ctx` the context is fitted to the memory, and `--slots` and
-`--no-vision` change it; give `--ctx` to keep it the same. A file that does not fit, or that is damaged or cut short, is
-left out with a line in the log, and its slot starts empty. The next save replaces it.
+`--no-copy`, `--draft-rows`, context size, and the number of prompt tokens read at a time. That number, and without `--ctx`
+the context too, is fitted to the memory. So another `--slots` or `--no-vision` can make the files unfit, also with the
+same `--ctx`. A file that does not fit, or that is damaged or cut short, is not taken up, and its slot starts empty.
 
-The server makes the folder if it is missing, for your account only. It refuses to start if the folder belongs to
-another account, if others may write to it, or if another server uses it. A save is written beside the old file and
-takes its place when it is whole. It needs the size of the conversation on the disk and 5 GB more, and no second copy in
-memory.
+The server deletes or replaces a file in these cases only:
+
+- the slot has a conversation to save. It takes the place of the slot's file, also of one that was not taken up;
+  the log names that case, at the start and at the save;
+- `POST /slots/N/erase`.
+
+So a server that ends without a conversation in a slot leaves that slot's file, whatever wrote it, and so does one with
+fewer `--slots`. The folder never has more than 4 files.
+
+The server makes the folder if it is missing, for your account only, also when it goes away while the server runs. It
+refuses to start if the folder belongs to another account, if others may write to it, if its access control list allows
+anybody anything (`ls -lde` shows the list, `chmod -N` removes it), or if another server uses it. A save is written
+beside the old file and takes its place when it is whole and on the disk. It needs the size of the conversation on the disk
+and 5 GB more, and no second copy in memory.
 
 These change the prompt near its beginning, so the server reads nearly all of it again:
 
@@ -734,7 +746,7 @@ curl -s http://127.0.0.1:8080/detokenize \
 | 1 | The server cannot start: a missing or unsuitable file, a port in use, not enough memory. The last lines on stderr say why. |
 | 2 | The command line is wrong. One line on stderr says what is wrong with it. |
 | 0 | With `--conversations`: it was told to end (SIGINT, SIGTERM or SIGHUP), and has saved what it could. The log names a conversation that it could not save. |
-| 128 + the signal | The same, told a second time before it was done: it ended at once. |
+| 130 | The same, and a Ctrl-C more than a second later, before it was done: it ended at once. |
 | 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). |
 
 ## What the server logs
@@ -781,8 +793,8 @@ server took up the request. These lines say more when they apply:
   client got. It never repeats what the request said. The refusals of a server that is busy or still loading are not
   in the log.
 
-With `--conversations` there is a line for each conversation taken up, saved or not, with its slot, its tokens, its
-size, the time it took, or the reason: `conversation <n>: ...`.
+With `--conversations` there is a line for each conversation taken up or not, saved or not, and erased, with its slot, its
+tokens, its size, the time it took, or the reason: `conversation <n>: ...`.
 
 For a request with an image, it also writes the image size, its token count and the time to read it.
 
