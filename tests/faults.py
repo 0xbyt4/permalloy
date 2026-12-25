@@ -27,7 +27,7 @@ STATUS = 75  # api.GpuFailures.status
 
 def plan():
     """The requests that fail, by their number, and how: what the calls below come to."""
-    faults, n = {}, 1  # The other conversation's.
+    faults, n = {}, 2  # The other conversation's, twice.
     for _ in TEMPERATURES:
         n += 2
         for _, at, _ in KINDS:
@@ -101,6 +101,9 @@ def fault_at(request):
 
 ids = json.loads(post("/tokenize", {"content": PROMPT})[1])["tokens"]
 other_ids = json.loads(post("/tokenize", {"content": OTHER})[1])["tokens"]
+# Its reply to compare with comes from the cached prompt, as the later ones do: `fast` may round a prompt read in one
+# piece otherwise than one whose last token is read alone, and a near tie then goes the other way.
+complete(other_ids, 0, slot=1)
 other, _ = complete(other_ids, 0, slot=1)
 
 for t in TEMPERATURES:
