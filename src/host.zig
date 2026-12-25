@@ -9,8 +9,20 @@ pub const Macro = metal.Macro;
 pub const Times = metal.Times;
 pub const Pool = metal.Pool;
 pub const patience = metal.patience;
-pub const hostSeconds = metal.hostSeconds;
 pub const release = metal.release;
+
+/// Set by a test: the GPU fails every copy (`Device.copyFailed`).
+pub var fails = false;
+/// Set by a test: the GPU never ends what it was given (`Device.stillRunning`).
+pub var hangs = false;
+/// Whether a copy failed since `copyFailed` was last asked.
+var copy_failed = false;
+/// Seconds that waits for a GPU that `hangs` took on the clock alone.
+var skipped: f64 = 0;
+
+pub fn hostSeconds() f64 {
+    return metal.hostSeconds() + skipped;
+}
 
 /// The bytes of every buffer that is not let go yet.
 var allocated: std.atomic.Value(usize) = .init(0);
@@ -40,19 +52,25 @@ pub const Device = struct {
     pub fn fetch(_: Device, _: Buffer, _: usize, _: usize) void {}
 
     pub fn copy(_: Device, to: Buffer, to_at: usize, from: Buffer, from_at: usize, len: usize) void {
+        if (fails) copy_failed = true;
+        if (copy_failed) return;
         @memcpy(to.bytes()[to_at..][0..len], from.bytes()[from_at..][0..len]);
     }
 
     pub fn zero(_: Device, b: Buffer, len: usize) void {
+        if (fails) copy_failed = true;
+        if (copy_failed) return;
         @memset(b.bytes()[0..len], 0);
     }
 
     pub fn copyFailed(_: Device) bool {
-        return false;
+        defer copy_failed = false;
+        return copy_failed;
     }
 
     pub fn stillRunning(_: Device) bool {
-        return false;
+        if (hangs) skipped += 1;
+        return hangs;
     }
 
     /// No Apple GPU: every choice of kernels falls to the plain ones.

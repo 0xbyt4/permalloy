@@ -1285,6 +1285,20 @@ const most_marks = 2 * (marks_most + 5);
 /// `api.images_kept`.
 const most_images = 32;
 
+/// `model.Model.loadWide` without the GPU, for `Cache.save`.
+const ByCpu = struct {
+    md: *const model.Model,
+
+    fn loadWide(self: ByCpu, st: *model.State, from: model.Recurrent) void {
+        const to = st.recurrent(self.md, 0);
+        const gdn = self.md.hp.gdnState();
+        const hist = self.md.hp.histBytes();
+        @memcpy(to.gdn.bytes()[to.gdn_at..][0..gdn], from.gdn.bytes()[from.gdn_at..][0..gdn]);
+        @memcpy(to.hist.bytes()[to.hist_at..][0..hist], from.hist.bytes()[from.hist_at..][0..hist]);
+        st.stands(0);
+    }
+};
+
 pub const Cache = struct {
     md: *model.Model,
     slots: [max_slots]?Slot = @splat(null),
@@ -1352,19 +1366,16 @@ pub const Cache = struct {
     /// Writes what slot `at` holds to `folder`: the bytes of the file. 0: there is nothing to write. Its file is there already,
     /// no request having run in the slot since; or the slot is empty, and a file under its name stays: it may be one that was
     /// not taken up, or the last good one of a slot that a failed request emptied. What the slot holds stays as it is, whatever
-    /// comes of it. Nothing may run on the GPU.
+    /// comes of it. Nothing may run on the GPU in the slot, and the GPU is not used: it may be failing.
     pub fn save(self: *Cache, at: usize, folder: *disk.Folder) !u64 {
         const md = self.md;
         const slot = if (self.slots[at]) |*s| s else return 0;
+        if (slot.spoiled) return 0;
         // As the next request would: the tokens past a wide round's saved state have none of their own.
-        slot.dropPending(md);
-        if (md.dev.copyFailed()) {
-            slot.spoiled = true;
-            return error.GpuCommandFailed;
-        }
+        slot.dropPending(ByCpu{ .md = md });
         const st = &slot.st;
         const ids = st.ids.items;
-        if (ids.len == 0 or slot.spoiled) return 0;
+        if (ids.len == 0) return 0;
         const now = [2]u64{ slot.used, ids.len };
         if (slot.kept) |then| if (std.mem.eql(u64, &then, &now) and try folder.has(at)) return 0;
 

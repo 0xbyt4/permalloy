@@ -569,7 +569,9 @@ With `--conversations DIR` the slots outlive the server. Without it, the server 
 - **End.** On SIGINT, SIGTERM or SIGHUP the server stops the reply that runs, writes every slot to `DIR/conversation-N`,
   the one used last first, and exits with status 0. A Ctrl-C (SIGINT) more than a second after the first signal ends it at
   once; other signals no longer count. A slot that did not change since its file was written is not written again, unless
-  the file is gone. After SIGKILL, a crash or a power cut, the files are those of the last save.
+  the file is gone. A slot whose last request ended in an error is not written, as what it holds may be wrong: its file
+  from before, if there is one, stays, and the log says so. The other slots are written also when the GPU no longer works.
+  After SIGKILL, a crash or a power cut, the files are those of the last save.
 - **Start.** Before the server answers its first request, it takes up each file. A conversation then goes on as if the
   server had not stopped: the same saved states, so a prompt that branches off early resumes from the same place, and
   the same pictures.
@@ -746,7 +748,7 @@ curl -s http://127.0.0.1:8080/detokenize \
 | 2 | The command line is wrong. One line on stderr says what is wrong with it. |
 | 0 | With `--conversations`: it was told to end (SIGINT, SIGTERM or SIGHUP), and has saved what it could. The log names a conversation that it could not save. |
 | 130 | The same, and a Ctrl-C more than a second later, before it was done: it ended at once. |
-| 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). No conversation is saved then: the files of `--conversations` are those of the last save. |
+| 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). No conversation is saved then: the files of `--conversations` are those of the last save. A server that was told to end before the fifth saves and exits with 0. |
 
 ## What the server logs
 

@@ -356,11 +356,12 @@ pub const Server = struct {
     }
 
     /// The server ends: cuts the reply that runs, takes the engine for good, and writes what the slots hold to the folder, the
-    /// one used last first. The file of an empty slot stays.
+    /// one used last first. The file of an empty slot stays, and that of a slot a request failed in: what it holds may be wrong.
+    /// None of it needs a GPU that works: a failing one is no reason to lose the other slots.
     pub fn end(self: *Server, folder: *disk.Folder) void {
         self.line.close();
-        self.md.drain() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
-        self.cache.mend() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
+        // What a failed request left running writes to that request's slot only.
+        self.md.drain() catch |e| std.debug.print("the GPU does not end what a failed request left: {s}\n", .{@errorName(e)});
         var order: [state.max_slots]usize = undefined;
         for (&order, 0..) |*o, i| o.* = i;
         std.mem.sort(usize, &order, &self.cache, struct {
@@ -372,6 +373,11 @@ pub const Server = struct {
             }
         }.before);
         for (order) |at| {
+            if (self.cache.slots[at]) |s| if (s.spoiled) {
+                const stays = if (folder.has(at) catch false) "; its file from before stays" else "";
+                std.debug.print("conversation {d}: not saved, a request failed in it{s}\n", .{ at, stays });
+                continue;
+            };
             _ = self.keep(folder, at) catch |e| {
                 std.debug.print("conversation {d}: not saved, {s}\n", .{ at, if (e == error.NoSpaceLeft) "not enough free disk space" else @errorName(e) });
             };
@@ -393,14 +399,15 @@ pub const Server = struct {
         conn.respond(200, "application/json", "{\"erased\":true}");
     }
 
-    /// Ends a request in the error `e`, and the server with it where the GPU has failed too often.
+    /// Ends a request in the error `e`, and the server with it where the GPU has failed too often. Not one that ends already:
+    /// it may be saving its conversations.
     fn failed(self: *Server, conn: *http.Conn, a: std.mem.Allocator, e: anyerror) void {
         fail(conn, a, 500, null, switch (e) {
             error.NoRoomInMemory => no_room,
             error.NoDiskSpace => no_disk,
             else => @errorName(e),
         });
-        if (!self.gpu_failures.count(e)) return;
+        if (!self.gpu_failures.count(e) or http.ends()) return;
         std.debug.print("the GPU failed in {d} requests in a row: the server ends (exit status {d})\n", .{ GpuFailures.most, GpuFailures.status });
         _ = std.c.close(conn.fd);
         // At once: what a normal exit runs may wait for the GPU.
@@ -2380,6 +2387,35 @@ fn testAsk(server: *Server, path: []const u8, to: []u8) ![]const u8 {
     return to[0..got];
 }
 
+/// A server on a folder of conversations, over a small model in memory.
+const TestLife = struct {
+    md: model.Model,
+    server: Server,
+
+    /// A server on `folder` with `count` slots, as its start leaves it.
+    fn start(r: *@This(), in: *disk.Folder, count: usize) !void {
+        r.md = try state.diskModel();
+        r.server = .{ .tok = undefined, .md = &r.md, .cache = .{ .md = &r.md, .interval = 8192, .count = count }, .folder = in, .model_name = "", .temperature = 0, .top_k = 0, .top_p = 1, .eos = undefined };
+        // A picture is taken up only where there is a tower; nothing here looks into it.
+        r.server.tower = @ptrFromInt(@alignOf(vision.Tower));
+        r.server.restore(in);
+    }
+
+    fn stop(r: *@This()) void {
+        r.server.end(r.server.folder.?);
+        http.ending.store(false, .release);
+        r.free();
+    }
+
+    fn free(r: *@This()) void {
+        state.freeDisk(&r.md, &r.server.cache);
+    }
+
+    fn held(r: *@This()) usize {
+        return if (r.server.cache.slots[1]) |s| s.st.ids.items.len else 0;
+    }
+};
+
 test "conversations on disk: saved on request and at the end, erased on request, and no file lost that was not taken up" {
     const t = std.testing;
     var dir = t.tmpDir(.{});
@@ -2388,34 +2424,7 @@ test "conversations on disk: saved on request and at the end, erased on request,
     defer folder.close();
     var buf: [2048]u8 = undefined;
     const talk = state.disk_talk.len;
-    const Life = struct {
-        md: model.Model,
-        server: Server,
-
-        /// A server on `folder` with `count` slots, as its start leaves it.
-        fn start(r: *@This(), in: *disk.Folder, count: usize) !void {
-            r.md = try state.diskModel();
-            r.server = .{ .tok = undefined, .md = &r.md, .cache = .{ .md = &r.md, .interval = 8192, .count = count }, .folder = in, .model_name = "", .temperature = 0, .top_k = 0, .top_p = 1, .eos = undefined };
-            // A picture is taken up only where there is a tower; nothing here looks into it.
-            r.server.tower = @ptrFromInt(@alignOf(vision.Tower));
-            r.server.restore(in);
-        }
-
-        fn stop(r: *@This()) void {
-            r.server.end(r.server.folder.?);
-            http.ending.store(false, .release);
-            r.free();
-        }
-
-        fn free(r: *@This()) void {
-            state.freeDisk(&r.md, &r.server.cache);
-        }
-
-        fn held(r: *@This()) usize {
-            return if (r.server.cache.slots[1]) |s| s.st.ids.items.len else 0;
-        }
-    };
-    var r: Life = undefined;
+    var r: TestLife = undefined;
 
     // Saved by request, once; then again, as the file went away.
     try r.start(&folder, 4);
@@ -2478,6 +2487,73 @@ test "conversations on disk: saved on request and at the end, erased on request,
         try t.expectEqual(0, r.held());
     }
     r.free();
+}
+
+test "a server that ends saves its sound conversations, also with a GPU that fails and a slot that cannot be mended" {
+    const t = std.testing;
+    const host = @import("host.zig");
+    for ([_]bool{ false, true }) |hangs| {
+        var dir = t.tmpDir(.{});
+        defer dir.cleanup();
+        var folder = try state.diskFolder(&dir);
+        defer folder.close();
+        var buf: [2048]u8 = undefined;
+        const talk = &state.disk_talk;
+        var r: TestLife = undefined;
+        try r.start(&folder, 4);
+        const slots = &r.server.cache.slots;
+        // Slot 0: a conversation. Slot 2: one whose reply was cut in a wide round, behind the state after 18 of its tokens.
+        for ([_]usize{ 0, 2 }) |at| {
+            _ = try state.diskSlot(&r.md, &r.server.cache, talk);
+            slots[at] = slots[1];
+            slots[1] = null;
+        }
+        const saved = try model.Recurrent.init(&r.md);
+        defer saved.gdn.deinit();
+        defer saved.hist.deinit();
+        @memset(saved.gdn.bytes(), 0x21);
+        @memset(saved.hist.bytes(), 0x43);
+        slots[2].?.wide_from = 18;
+        slots[2].?.wide_save = saved;
+        // Slot 1: on disk with 3 tokens; it went on, and a request in it failed.
+        _ = try state.diskSlot(&r.md, &r.server.cache, talk[0..3]);
+        try t.expectStringStartsWith(try testAsk(&r.server, "/slots/1/save", &buf), "HTTP/1.1 200");
+        slots[1].?.used += 1;
+        slots[1].?.spoiled = true;
+
+        host.fails = true;
+        host.hangs = hangs;
+        r.stop();
+        host.fails = false;
+        host.hangs = false;
+
+        try r.start(&folder, 4);
+        defer r.free();
+        try t.expectEqualSlices(u32, talk, (slots[0] orelse return error.NotSaved).st.ids.items);
+        try t.expectEqualSlices(u32, talk[0..3], slots[1].?.st.ids.items);
+        const back = &(slots[2] orelse return error.NotSaved).st;
+        try t.expectEqualSlices(u32, talk[0..18], back.ids.items);
+        try t.expectEqual(0, back.cur);
+        try t.expectEqualSlices(u8, saved.gdn.bytes(), back.gdn.bytes()[0..saved.gdn.len()]);
+        try t.expectEqualSlices(u8, saved.hist.bytes(), back.hist.bytes()[0..saved.hist.len()]);
+        try t.expect(slots[3] == null);
+    }
+}
+
+test "a server that ends does not cut its save short for one GPU failure too many" {
+    // Of the server nothing but the count runs. A process that ended here would fail the tests with status 75.
+    var server: Server = undefined;
+    server.gpu_failures = .{};
+    http.ending.store(true, .release);
+    defer http.ending.store(false, .release);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..GpuFailures.most) |_| {
+        var p = try http.testPair();
+        defer _ = std.c.close(p.client);
+        defer _ = std.c.close(p.conn.fd);
+        server.failed(&p.conn, arena.allocator(), error.GpuCommandFailed);
+    }
 }
 
 /// `n` arrays, one inside the next.

@@ -39,7 +39,7 @@ What the files test:
 
 | File | Tests |
 |---|---|
-| `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, conversations saved, erased and left alone on disk, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
+| `api.zig` | Pictures in requests, the kept images, `/health`, request numbers, the 4xx refusals of every endpoint, the nesting limit, conversations saved (also with a GPU that fails), erased and left alone on disk, and the shapes of the chat replies (stream and body), the error bodies and `/v1/models` against API.md. |
 | `behind.zig` | Command buffers that fail or never end. |
 | `chat.zig` | The chat template with a small test vocabulary: turns, reasoning, tools, tool calls and results, pictures, refused messages, arguments that nest too deep, and control-token text in every data field. |
 | `copy.zig` | A copy followed through its changes. |
@@ -142,6 +142,14 @@ python3 -I tests/faults.py 8794 "$log"
 ```
 
 Start the script when the server has loaded. The server is gone after it.
+
+`tests/ending.py` checks what `--conversations` keeps when the server ends at a bad moment: after a request that the GPU
+failed, whose conversation is not saved while the others are. It starts the bench build itself:
+
+```sh
+./build.sh bench
+python3 -I tests/ending.py <model.gguf>
+```
 
 `tests/gen_oracle.py` makes `tests/fixtures/oracle.json` again from the model release's tokenizer.
 It needs `tiktoken`. You need it only when the tokenizer or the chat template changes.
