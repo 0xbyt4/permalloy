@@ -18,7 +18,7 @@ const max_top_logprobs = 20;
 /// that a request never needs more of them at once than are kept.
 const images_kept = 32;
 /// The 400s of a request with images, the same on both endpoints.
-const no_tower = "images need the model's vision tower: start openmx with --mmproj";
+const no_tower = "images need the model's vision tower: start permalloy with --mmproj";
 const bad_image = "an image must be a base64 `data:` URL of a picture ImageIO reads";
 const too_many = std.fmt.comptimePrint("a request may hold at most {d} pictures", .{images_kept});
 const collision = "two pictures of this request share an image id: send them in separate requests";
@@ -230,12 +230,12 @@ pub const Server = struct {
     /// The tokens that end a reply.
     eos: [2]u32,
     /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`: where a reply's thought, text and tool calls start
-    /// and end, for OPENMX_TIMING's draft counts by phase (`Run.phaseOf`). None: no such tokens.
+    /// and end, for PERMALLOY_TIMING's draft counts by phase (`Run.phaseOf`). None: no such tokens.
     marks: [4]u32 = @splat(std.math.maxInt(u32)),
     line: http.Line = .{},
     requests: u64 = 0,
     gpu_failures: GpuFailures = .{},
-    /// OPENMX_REPLIES (bench): past replies go into a chat's prompt by the tokens they were made of (`chat.Replies`).
+    /// PERMALLOY_REPLIES (bench): past replies go into a chat's prompt by the tokens they were made of (`chat.Replies`).
     replies: ?chat.Replies = null,
 
     /// What pictures are checked against; null: no vision tower.
@@ -258,7 +258,7 @@ pub const Server = struct {
             body.appendSlice(a, "{\"object\":\"list\",\"data\":[{\"id\":") catch return;
             http.jsonString(a, &body, self.model_name) catch return;
             // `created` as llama-server gives it, the time of the request: OpenAI's model object has one.
-            body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"openmx\"}}]}}", .{os.unixTime()}) catch return;
+            body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"permalloy\"}}]}}", .{os.unixTime()}) catch return;
             return conn.respond(200, "application/json", body.items);
         }
         if (chat.unfit(req.body, chat.max_nesting, chat.max_values)) |why| return fail(conn, a, 400, null, switch (why) {
@@ -334,7 +334,7 @@ pub const Server = struct {
         };
         if (try mistyped(a, root, &chat_fields)) |text| return fail(conn, a, 400, null, text);
         const messages = field(root, "messages") orelse return fail(conn, a, 400, null, "`messages` is required");
-        // What openmx does not do is refused, not ignored: several choices, and output constrained to JSON.
+        // What permalloy does not do is refused, not ignored: several choices, and output constrained to JSON.
         if ((number(field(root, "n")) orelse 1) != 1) return fail(conn, a, 400, null, "`n` must be 1: a request gets one reply");
         if (field(root, "response_format")) |format| {
             if (!std.mem.eql(u8, string(field(format, "type")) orelse "", "text")) return fail(conn, a, 400, null, "`response_format` may only be {\"type\":\"text\"}: there is no JSON mode and no JSON schema");
@@ -356,7 +356,7 @@ pub const Server = struct {
             @intFromFloat(std.math.clamp(number(field(root, "top_logprobs")) orelse 0, 0, max_top_logprobs))
         else
             null;
-        // `samplers` (llama-server's, not OpenAI's): /completion's sampler rules instead of openmx's own.
+        // `samplers` (llama-server's, not OpenAI's): /completion's sampler rules instead of permalloy's own.
         const chain = switch (try chainOf(a, root)) {
             .ok => |named| named,
             .bad => |text| return fail(conn, a, 400, null, text),
@@ -480,7 +480,7 @@ pub const Server = struct {
             }
             id.* = @intCast(v.integer);
         }
-        // What openmx does not do is refused, not ignored.
+        // What permalloy does not do is refused, not ignored.
         if (field(root, "json_schema") != null or nonEmpty(field(root, "grammar"))) return fail(conn, a, 400, null, "`json_schema` and `grammar` are not supported");
         if (nonEmpty(field(root, "stop"))) return fail(conn, a, 400, null, "`stop` words are not supported");
         if ((number(field(root, "n_probs")) orelse 0) > 0) return fail(conn, a, 400, null, "`n_probs` is not supported");
@@ -492,7 +492,7 @@ pub const Server = struct {
         const stream = boolean(field(root, "stream")) orelse false;
         const limit = limitOf(number(field(root, "n_predict")));
 
-        // The sampler chain. Without `samplers`, llama-server's default one less what openmx has not.
+        // The sampler chain. Without `samplers`, llama-server's default one less what permalloy has not.
         const chain = switch (try chainOf(a, root)) {
             .ok => |named| named orelse Chain{ .order = &.{ .top_k, .top_p, .min_p, .temperature }, .penalties = true },
             .bad => |text| return fail(conn, a, 400, null, text),
@@ -530,8 +530,8 @@ pub const Server = struct {
             if (v != .integer or v.integer < 0 or v.integer >= vocab) return fail(conn, a, 400, null, "`" ++ name ++ "` must be a token id");
             to.* = @intCast(v.integer);
         };
-        // OPENMX_DRY (bench): multiplier,base,allowed,open,close for the requests that set no `dry_multiplier`.
-        if (field(root, "dry_multiplier") == null) if (model.knob("OPENMX_DRY")) |text| {
+        // PERMALLOY_DRY (bench): multiplier,base,allowed,open,close for the requests that set no `dry_multiplier`.
+        if (field(root, "dry_multiplier") == null) if (model.knob("PERMALLOY_DRY")) |text| {
             var it = std.mem.splitScalar(u8, std.mem.span(text), ',');
             dry.multiplier = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
             dry.base = std.fmt.parseFloat(f32, it.next() orelse "1.75") catch 1.75;
@@ -805,7 +805,7 @@ pub const Run = struct {
     /// those, the ones whose token was the draft: `timings.draft_repeat_n` and `draft_repeat_n_accepted`.
     repeats: usize = 0,
     repeats_came: usize = 0,
-    /// OPENMX_TIMING: the verified draft rows and those that came, by the phase of the reply the token was in: the
+    /// PERMALLOY_TIMING: the verified draft rows and those that came, by the phase of the reply the token was in: the
     /// thought, the text, a tool call (`Phase`). The phase the next token is in, once the prompt was read for it.
     by_phase: [3][2]usize = @splat(@splat(0)),
     phase: ?Phase = null,
@@ -948,7 +948,7 @@ pub const Run = struct {
         r.server.gpu_failures.wentWell();
     }
 
-    /// OPENMX_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
+    /// PERMALLOY_CANDLOG (bench): the token just picked, a line: `cand <request> <place in the reply> <row> <draft behind it
     /// 0/1> <picked id> <log-sum-exp> <id:logit of the 32 best, best first>`, the logits as the sampler saw them.
     fn candLog(r: *Run) void {
         var buf: [1024]u8 = undefined;
@@ -959,7 +959,7 @@ pub const Run = struct {
         });
     }
 
-    /// OPENMX_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
+    /// PERMALLOY_PQLOG (bench): the row just verified, a line: `pq <copied 0/1> <p(draft)> <q(draft)> <sum min(p, q)>
     /// <stood 0/1> <the repeat the draft goes on with, in tokens>`, p the row's distribution as `speculate` used it, q
     /// the draft's. Over many rows the share that stood must match the mean of sum min(p, q) under the exact rule.
     fn pqLog(r: *Run, token: u32) void {
@@ -2561,7 +2561,7 @@ test "GET /v1/models and /health answer with the shapes docs/API.md shows" {
         try std.testing.expectEqual(@as(usize, 1), m.len);
         try std.testing.expectEqualStrings("Qwen \"4\"", string(field(m[0], "id")).?);
         try std.testing.expectEqualStrings("model", string(field(m[0], "object")).?);
-        try std.testing.expectEqualStrings("openmx", string(field(m[0], "owned_by")).?);
+        try std.testing.expectEqualStrings("permalloy", string(field(m[0], "owned_by")).?);
         try std.testing.expect(m[0].object.get("created").? == .integer);
     }
 }

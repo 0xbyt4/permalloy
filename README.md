@@ -1,6 +1,6 @@
-# openmx
+# permalloy
 
-openmx runs one language model, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), on your own Apple Silicon Mac,
+permalloy runs one language model, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), on your own Apple Silicon Mac,
 and runs it fast. It is a local server with an OpenAI-compatible chat completions API: programs that can talk to such an
 API can use the model without a cloud service. The model reads text and pictures, reasons and calls tools.
 
@@ -16,17 +16,17 @@ What to know before you start:
 - It runs this one model and no other. It has no chat window and no terminal chat: you use it from another program.
 - The default profile, `fast`, is lossy: it changes the model's output a little. `--profile exact` does not
   ([Profiles](#profiles)).
-- One Mac was measured: an M5 Pro with 48 GB, on macOS 27. openmx was tested on no other.
+- One Mac was measured: an M5 Pro with 48 GB, on macOS 27. permalloy was tested on no other.
 
-openmx is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License), and adds speed work
-and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the other work that openmx uses.
+permalloy is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License), and adds speed work
+and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the other work that permalloy uses.
 
 ## Will it run on your Mac?
 
 | | What you need | What is known |
 |---|---|---|
 | Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths, which come from mote and were not run since. |
-| macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). openmx was not run on it, and some of the speed work needs macOS 27. |
+| macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). permalloy was not run on it, and some of the speed work needs macOS 27. |
 | Memory | 48 GB is tested | The server used 24.4 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
 | Disk | 57.4 GB for the measured files | 38.2 GB with the smaller n-gram table, which was not measured. |
 | Tools | Zig 0.17.1 exactly, and the Xcode Command Line Tools | [docs/BUILD.md](docs/BUILD.md) tells how to install both. |
@@ -37,7 +37,7 @@ You can check your Mac before you download a model: step 2 below. [docs/HARDWARE
 
 Run all commands from the folder of this repository.
 
-1. Build the engine. This took 17 seconds on the test machine and makes `out/openmx`:
+1. Build the engine. This took 17 seconds on the test machine and makes `out/permalloy`:
 
    ```sh
    ./build.sh
@@ -46,7 +46,7 @@ Run all commands from the folder of this repository.
 2. See what your Mac can hold. This downloads nothing:
 
    ```sh
-   ./out/openmx models </dev/null
+   ./out/permalloy models </dev/null
    ```
 
    Look for `GSQ-RCO-IQ3_XXS`, the model file that was measured, and whether it `fits`. On another chip than an M5, or
@@ -66,16 +66,16 @@ Run all commands from the folder of this repository.
    The n-gram table is the second part of the model. There is no other file named `-00002-of-00002`. The engine finds
    the table and the vision tower on its own when they lie as above.
 
-   Or let the engine download: `./out/openmx GSQ-RCO-IQ3_XXS` asks first, fetches 38.2 GB into `~/.openmx/models` and
+   Or let the engine download: `./out/permalloy GSQ-RCO-IQ3_XXS` asks first, fetches 38.2 GB into `~/.permalloy/models` and
    starts the server. It takes the smaller Q8_0 n-gram table, which was not measured.
 
 4. Start the server:
 
    ```sh
-   ./out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+   ./out/permalloy ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
    ```
 
-   Wait for the line `openmx: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds.
+   Wait for the line `permalloy: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds.
    Until then, the API answers 503. Ctrl-C stops the server.
 
 5. Send a request from another terminal window:
@@ -228,7 +228,7 @@ draft.
 the output distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
 
 [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
+Settings in the environment are named `PERMALLOY_*`. The product build (`out/permalloy`) reads only four of
 them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
 
 ## Files that make it faster
@@ -240,7 +240,7 @@ The `fast` profile runs without these files, and the repository does not hold th
 |---|---|---|---|
 | the trained draft head, `<pack>.head` | beside the weights; found on its own | 2 to 4% more tokens a second, more in some languages ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)) | not changed |
 | the dense weights at 4.3 bits, `*.owt` | anywhere; named with `--weights` | about 5% more ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)) | lossy |
-| the coarse output head, `screen.proj` | in the `kernels` folder; found on its own | 0.3 ms less a forward, of about 12 ([docs/TUNING.md](docs/TUNING.md#profile-settings), `OPENMX_SCREEN_FILE`) | lossy: a mean total variation distance of 2.0e-4 a token |
+| the coarse output head, `screen.proj` | in the `kernels` folder; found on its own | 0.3 ms less a forward, of about 12 ([docs/TUNING.md](docs/TUNING.md#profile-settings), `PERMALLOY_SCREEN_FILE`) | lossy: a mean total variation distance of 2.0e-4 a token |
 
 ## Tests
 
@@ -266,6 +266,6 @@ bench/     a measurement tool for any OpenAI-compatible server
 
 ## License
 
-MIT, see [LICENSE](LICENSE). openmx keeps mote's copyright. One kernel and the encoder of the chat format come from work
+MIT, see [LICENSE](LICENSE). permalloy keeps mote's copyright. One kernel and the encoder of the chat format come from work
 under the Apache License 2.0. Third-party work keeps its own license:
 [NOTICE](NOTICE) lists it.

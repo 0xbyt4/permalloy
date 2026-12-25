@@ -1,10 +1,10 @@
 #!/bin/sh
-# llmprobe's benchmark against openmx and mlx-serve serving the same GGUF, one after the other: one rung, one run.
+# llmprobe's benchmark against permalloy and mlx-serve serving the same GGUF, one after the other: one rung, one run.
 #
 #   tests/bench.sh <model.gguf> [engine...] [-- llmprobe options]
 #
-# Engines: openmx, openmx-plain (no MTP), mlx-serve (no MTP), mlx-serve-mtp, and mlx-serve on the MLX pack MLX_PACK
-# names: mlx-pack (no MTP), mlx-pack-mtp. Default: openmx mlx-serve. Nothing is saved or uploaded.
+# Engines: permalloy, permalloy-plain (no MTP), mlx-serve (no MTP), mlx-serve-mtp, and mlx-serve on the MLX pack MLX_PACK
+# names: mlx-pack (no MTP), mlx-pack-mtp. Default: permalloy mlx-serve. Nothing is saved or uploaded.
 # LLMPROBE and MLX_SERVE name the two tools when they are not in their usual places.
 set -eu
 cd "$(dirname "$0")/.."
@@ -22,12 +22,12 @@ port=8795
 
 ./build.sh
 # The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
-logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-bench.XXXXXX")
+logs=$(mktemp -d "${TMPDIR:-/tmp}/permalloy-bench.XXXXXX")
 echo "logs: $logs"
-for engine in ${engines:- openmx mlx-serve}; do
+for engine in ${engines:- permalloy mlx-serve}; do
     case $engine in
-    openmx) ./out/openmx "$model" --profile exact --port $port >"$logs/$engine.log" 2>&1 & ;;
-    openmx-plain) ./out/openmx "$model" --profile exact --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
+    permalloy) ./out/permalloy "$model" --profile exact --port $port >"$logs/$engine.log" 2>&1 & ;;
+    permalloy-plain) ./out/permalloy "$model" --profile exact --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
     mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
     mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >"$logs/$engine.log" 2>&1 & ;;
     mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;

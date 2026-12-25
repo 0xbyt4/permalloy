@@ -5,7 +5,7 @@
 A plan is a JSON object:
 
     {
-      "binary": "out/openmx-bench",
+      "binary": "out/permalloy-bench",
       "model": "/path/to/model-00001-of-00002.gguf",
       "port": 8091,
       "launches": 2,
@@ -13,8 +13,8 @@ A plan is a JSON object:
       "bench_args": ["--runs", "4", "--temperature", "1.0", "--workloads", "prose,code,copy,mixed"],
       "server_args": [],
       "configs": [
-        {"name": "A", "profile": "fast", "env": {"OPENMX_TIMING": "1"}},
-        {"name": "B", "profile": "fast", "env": {"OPENMX_TIMING": "1", "OPENMX_ROWS_ADAPT": "1"}, "bench_args": []}
+        {"name": "A", "profile": "fast", "env": {"PERMALLOY_TIMING": "1"}},
+        {"name": "B", "profile": "fast", "env": {"PERMALLOY_TIMING": "1", "PERMALLOY_ROWS_ADAPT": "1"}, "bench_args": []}
       ]
     }
 
@@ -22,14 +22,14 @@ Each configuration is started `launches` times, in turn (A B A B), so that a slo
 all of them. Every launch is a fresh server under sandbox/server.sb with --no-warm and --slots 1.
 The runner waits for the model to load, then `settle_s` seconds, runs bench.py, and stops the server.
 
-The server gets only the plan's OPENMX_* settings: those in the runner's own environment are dropped.
+The server gets only the plan's PERMALLOY_* settings: those in the runner's own environment are dropped.
 Before anything starts, the runner looks for each setting's name in the binary and refuses to run if one is
 missing, as a build without the setting would ignore it and measure the default.
 
 The table gives, per configuration and workload, the client and the server generation rates as median[min-max]
-over every run of every launch. Below it come totals from the server logs (with OPENMX_TIMING and the evidence
-settings): drafts by phase, OPENMX_DRAFTLOG ranks, OPENMX_STALLS lines, barriers per decode forward,
-OPENMX_WIDE_TWIN rows, and prompt token counts.
+over every run of every launch. Below it come totals from the server logs (with PERMALLOY_TIMING and the evidence
+settings): drafts by phase, PERMALLOY_DRAFTLOG ranks, PERMALLOY_STALLS lines, barriers per decode forward,
+PERMALLOY_WIDE_TWIN rows, and prompt token counts.
 
 "command" (optional) replaces the server command line: a list of strings where {binary}, {model}, {profile},
 {port}, {model_dir}, {kernels}, {kernels_link} and {user_cache} are filled in. The tests use it to start
@@ -51,7 +51,7 @@ import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
-SETTING = re.compile(r"^OPENMX_[A-Z0-9_]+$")
+SETTING = re.compile(r"^PERMALLOY_[A-Z0-9_]+$")
 
 
 def fail(text):
@@ -70,7 +70,7 @@ def load_plan(path):
     for c in plan["configs"]:
         for key in c.get("env", {}):
             if not SETTING.match(key):
-                raise ValueError(f"{c['name']}: `{key}` is not an OPENMX_* setting")
+                raise ValueError(f"{c['name']}: `{key}` is not an PERMALLOY_* setting")
     if "command" not in plan and "model" not in plan:
         raise ValueError("the plan has no `model`")
     return plan

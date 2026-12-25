@@ -1,15 +1,15 @@
-"""Where a decode forward's time goes by its number of rows, from an OPENMX_PROFILE server log.
+"""Where a decode forward's time goes by its number of rows, from an PERMALLOY_PROFILE server log.
 
     python3 -I bench/profile_rows.py <profile log> [<timing log>] [--request N] [--rows LO-HI]
 
-OPENMX_PROFILE (bench build) prints, after each request, a table per program: `forwards (rows M): K, T ms of GPU
+PERMALLOY_PROFILE (bench build) prints, after each request, a table per program: `forwards (rows M): K, T ms of GPU
 each` and then one line per kernel or weight: `<name> <calls> calls <ms> ms <share>%`. This tool joins the decode
 tables (`rows 1` to `rows 8`) of every request, or of request N, weighting each by its forwards, and prints a table
 of milliseconds per forward for each name at each row count, with the added cost of a row from the fewest to the
 most rows measured (or from LO to HI rows with --rows).
 
 The profile runs each dispatch in a command buffer of its own, which makes a forward 1.3 to 3 times as long as
-without it. With a timing log (OPENMX_TIMING, the same build, without OPENMX_PROFILE) the tool takes the real GPU
+without it. With a timing log (PERMALLOY_TIMING, the same build, without PERMALLOY_PROFILE) the tool takes the real GPU
 time of a forward of M rows from its `timing decode rows M` lines and scales that table's milliseconds by real /
 profile total, so each name keeps its profile share. That assumes the profile slows every kernel alike, which holds
 only roughly (kernels of every kind slowed by 1.1 to 1.9 times between two starts in the same log). Without a

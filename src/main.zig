@@ -1,7 +1,7 @@
-//! openmx: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
+//! permalloy: Qwen4-35B-A3B (GGUF arch `qwen4exp`) behind an OpenAI chat-completions endpoint on 127.0.0.1.
 const std = @import("std");
-/// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how openmx
-/// runs (OPENMX_ROWS, OPENMX_SHARE, OPENMX_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
+/// The product build (this file as the root): `model.bench` is false, so the knobs that measure or change how permalloy
+/// runs (PERMALLOY_ROWS, PERMALLOY_SHARE, PERMALLOY_KERNELS, the matvec layouts, ...) are not read. src/bench.zig is
 /// the bench build's root.
 pub const bench_build = false;
 pub const gguf = @import("gguf.zig");
@@ -23,7 +23,7 @@ const models = @import("models.zig");
 const out = os.out;
 
 const usage =
-    \\usage: openmx [model.gguf | pack] [options]
+    \\usage: permalloy [model.gguf | pack] [options]
     \\       serves the OpenAI chat completions API on 127.0.0.1 (this Mac only)
     \\
     \\The model: the .gguf file, the first one where there are several (-00001-of-0000N), or a pack by name (UD-IQ2_XXS,
@@ -37,7 +37,7 @@ const usage =
     \\  --mmproj FILE        the vision tower, which images need; unless given an mmproj*.gguf beside the model or a folder up
     \\  --no-vision          no vision tower: text only
     \\  --ple FILE           the n-gram table, where it is not beside the model or in an ngram folder there
-    \\  --no-warm            do not read the n-gram table into the file cache after the load (or OPENMX_NO_WARM set)
+    \\  --no-warm            do not read the n-gram table into the file cache after the load (or PERMALLOY_NO_WARM set)
     \\
     \\Speed against exactness:
     \\  --profile fast|exact fast unless given: the fastest settings measured, some of which change the output a little;
@@ -50,18 +50,18 @@ const usage =
     \\                       changes
     \\                       (--accept below 1, --bend and --weights are not for --profile exact)
     \\  --no-mtp             no drafts from the model's draft head
-    \\  --no-copy            no drafts copied from the text (or OPENMX_NO_COPY set)
+    \\  --no-copy            no drafts copied from the text (or PERMALLOY_NO_COPY set)
     \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact, where drafts copied
     \\                       from the text may fill up to 6 rows (the fast profile sets its own rows)
     \\
     \\Other commands:
-    \\  openmx models                               the packs: which this Mac has, which it can hold; download one
-    \\  openmx dump MODEL.gguf                      list metadata and tensors
-    \\  openmx selftest MODEL.gguf ORACLE.json      tokenizer and chat rendering against the reference ids
-    \\  openmx weights MODEL.gguf                   serve dequantized rows on stdin and stdout (tests/vision.py)
-    \\  openmx logits MODEL.gguf IDS [ROWS]         top 5 log-probabilities after every token, ROWS a forward
-    \\  openmx drafts MODEL.gguf IDS [ROWS]         the draft head's top 5 for the token after the next, after every forward
-    \\  openmx tower MMPROJ.gguf IMAGE OUT [WIDTH]  the vision tower's rows of an image: u32 grid height and width, then f32
+    \\  permalloy models                               the packs: which this Mac has, which it can hold; download one
+    \\  permalloy dump MODEL.gguf                      list metadata and tensors
+    \\  permalloy selftest MODEL.gguf ORACLE.json      tokenizer and chat rendering against the reference ids
+    \\  permalloy weights MODEL.gguf                   serve dequantized rows on stdin and stdout (tests/vision.py)
+    \\  permalloy logits MODEL.gguf IDS [ROWS]         top 5 log-probabilities after every token, ROWS a forward
+    \\  permalloy drafts MODEL.gguf IDS [ROWS]         the draft head's top 5 for the token after the next, after every forward
+    \\  permalloy tower MMPROJ.gguf IMAGE OUT [WIDTH]  the vision tower's rows of an image: u32 grid height and width, then f32
     \\
     \\Exit status: 1 when it cannot start (the last lines say why), 2 for a command line it does not take, 75 when the GPU
     \\failed in 5 requests in a row.
@@ -93,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
     for (args.items) |arg| if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return os.writeAll(1, usage);
     const rest = args.items[@min(1, args.items.len)..];
     for (commands) |known| if (std.mem.eql(u8, cmd, known.name) and (rest.len < known.least or rest.len > known.most)) {
-        badUsage("`openmx {s}` takes {s}", .{ cmd, known.takes });
+        badUsage("`permalloy {s}` takes {s}", .{ cmd, known.takes });
     };
     if (std.mem.eql(u8, cmd, "help")) return os.writeAll(1, usage);
     if (std.mem.eql(u8, cmd, "models")) return models.list(gpa);
@@ -112,8 +112,8 @@ pub fn main(init: std.process.Init) !void {
     var mmproj: ?[]const u8 = null;
     var ple: ?[]const u8 = null;
     var slots: usize = state.max_slots;
-    var warm_table = os.setting("OPENMX_NO_WARM") == null;
-    var copy_drafts = os.setting("OPENMX_NO_COPY") == null;
+    var warm_table = os.setting("PERMALLOY_NO_WARM") == null;
+    var copy_drafts = os.setting("PERMALLOY_NO_COPY") == null;
     var draft_rows: usize = model.default_draft_rows;
     var profile: model.Profile = if (model.bench) .exact else model.default_profile;
     var accept: f32 = 1;
@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// A command line that cannot be read: what is wrong with it on stderr, and exit status 2, so a script sees the mistake.
 fn badUsage(comptime what: []const u8, args: anytype) noreturn {
-    std.debug.print("openmx: " ++ what ++ "\n`openmx --help` lists the options.\n", args);
+    std.debug.print("permalloy: " ++ what ++ "\n`permalloy --help` lists the options.\n", args);
     std.process.exit(2);
 }
 
@@ -223,8 +223,8 @@ fn warnOfSettings() void {
     var at: usize = 0;
     while (std.c.environ[at]) |entry| : (at += 1) {
         const name = std.mem.sliceTo(std.mem.span(entry), '=');
-        if (!std.mem.startsWith(u8, name, "OPENMX_")) continue;
-        for ([_][]const u8{ "OPENMX_NO_WARM", "OPENMX_NO_COPY", "OPENMX_TIMING", "OPENMX_PROFILE" }) |read| {
+        if (!std.mem.startsWith(u8, name, "PERMALLOY_")) continue;
+        for ([_][]const u8{ "PERMALLOY_NO_WARM", "PERMALLOY_NO_COPY", "PERMALLOY_TIMING", "PERMALLOY_PROFILE" }) |read| {
             if (std.mem.eql(u8, name, read)) break;
         } else std.debug.print("{s} is set, but only the bench build reads it (docs/TUNING.md): no effect\n", .{name});
     }
@@ -246,7 +246,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     // Before the wait: the weights, the kernels and the first forward take seconds.
     const listener = http.listen(port) catch |e| {
         switch (e) {
-            error.AddressInUse => std.debug.print("port {d} is taken by another program (or another openmx): name a free one with --port\n", .{port}),
+            error.AddressInUse => std.debug.print("port {d} is taken by another program (or another permalloy): name a free one with --port\n", .{port}),
             error.PortNotAllowed => std.debug.print("port {d} is not allowed to this user: name one from 1024 up with --port\n", .{port}),
             else => {},
         }
@@ -264,7 +264,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
         .warm_table = opts.warm_table,
     }) catch |e| {
-        if (e == error.OutOfMemory) std.debug.print("not enough memory for this model with these options: a smaller --ctx, fewer --slots, --no-vision or a smaller pack (`openmx models`) takes less\n", .{});
+        if (e == error.OutOfMemory) std.debug.print("not enough memory for this model with these options: a smaller --ctx, fewer --slots, --no-vision or a smaller pack (`permalloy models`) takes less\n", .{});
         return e;
     };
     if (md.chunk_rows < model.fit_chunk_rows) std.debug.print("little memory is left beside the model and its conversations, so a prompt is read only {d} tokens at a time: a smaller --ctx or fewer --slots leave more\n", .{md.chunk_rows});
@@ -272,7 +272,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     md.draft_rows = opts.draft_rows;
     var phase = os.nowNs();
     try md.warm();
-    if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: build the forwards {d:.0} ms ({d} kernels compiled, {d:.0} ms compiling)\n", .{ os.msSince(phase), md.ker.compiled, @as(f64, @floatFromInt(md.ker.compile_ns)) / std.time.ns_per_ms });
+    if (os.setting("PERMALLOY_TIMING") != null) std.debug.print("timing load: build the forwards {d:.0} ms ({d} kernels compiled, {d:.0} ms compiling)\n", .{ os.msSince(phase), md.ker.compiled, @as(f64, @floatFromInt(md.ker.compile_ns)) / std.time.ns_per_ms });
     phase = os.nowNs();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
@@ -288,7 +288,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
         .marks = .{ try tok.special("<think>"), try tok.special("</think>"), try tok.special("<tool_call>"), try tok.special("</tool_call>") },
     };
-    if (model.knob("OPENMX_REPLIES") != null) server.replies = .{ .gpa = std.heap.c_allocator };
+    if (model.knob("PERMALLOY_REPLIES") != null) server.replies = .{ .gpa = std.heap.c_allocator };
     model.Model.loadPhase("tokenizer", &phase);
     md.turn_ends = server.eos;
     server.cache.count = opts.slots;
@@ -308,7 +308,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         }
     } else if (vision_on) std.debug.print("no images: there is no mmproj*.gguf beside the model or a folder up (--mmproj names one)\n", .{});
     model.Model.loadPhase("vision tower", &phase);
-    // The rule in force: OPENMX_LENIENT (bench) wins over --accept.
+    // The rule in force: PERMALLOY_LENIENT (bench) wins over --accept.
     const held = sample.share(0);
     var rule_buf: [128]u8 = undefined;
     const rule = if (held == 1) "exact draft acceptance" else try std.fmt.bufPrint(&rule_buf, "lenient draft acceptance {d} (lossy)", .{held});
@@ -318,7 +318,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         });
         if (model.bend_by != 0) std.debug.print("bent towards the drafts by up to {d} times where the best token has less than {d} (lossy, --bend)\n", .{ model.bend_by, model.bend_below });
     } else std.debug.print("profile exact: {s}\n", .{rule});
-    out("openmx: {f} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
+    out("permalloy: {f} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
         os.plain(server.model_name), port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
     });
     gate.server.store(&server, .release);

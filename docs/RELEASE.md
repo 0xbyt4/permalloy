@@ -27,7 +27,7 @@ What is in the commits goes public with them, and only a rewrite of the history 
    git log -p e1a6e36..HEAD | grep -n -E '^\+.*(/Users/|/home/)'
    ```
 
-4. `v0.1.0` and `v0.1.1` are upstream's tags. Do not publish them as releases of openmx.
+4. `v0.1.0` and `v0.1.1` are upstream's tags. Do not publish them as releases of permalloy.
 
 ## 2. Tree
 
@@ -67,14 +67,14 @@ What is in the commits goes public with them, and only a rewrite of the history 
 2. The product build knows no bench setting. This prints `0`:
 
    ```sh
-   strings out/openmx | grep -c -E 'OPENMX_(LENIENT|TILE|ROWS|SCREEN)'
+   strings out/permalloy | grep -c -E 'PERMALLOY_(LENIENT|TILE|ROWS|SCREEN)'
    ```
 
 3. The tests that need the model pass ([TESTING.md](TESTING.md#tests-that-need-the-model)).
 
 ## 5. Numbers
 
-1. Measure with the product build and no `OPENMX_*` variable set, 5 runs or more:
+1. Measure with the product build and no `PERMALLOY_*` variable set, 5 runs or more:
 
    ```sh
    python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --out release.json

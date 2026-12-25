@@ -14,7 +14,7 @@ pub fn Behind(comptime Cmds: type, comptime seconds: fn () f64) type {
         kept: [room]Kept = undefined,
         n: usize = 0,
 
-        /// Keeps `cmds`, just committed. `fault`: it counts as failed, whatever its status (OPENMX_FAIL).
+        /// Keeps `cmds`, just committed. `fault`: it counts as failed, whatever its status (PERMALLOY_FAIL).
         pub fn add(self: *Self, cmds: Cmds, fault: bool, limit: f64) !void {
             const full = if (self.n == room) self.settle(room, limit) else {};
             // In any case kept: a buffer nobody waits for could still write when the next request runs.

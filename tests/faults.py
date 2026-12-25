@@ -1,10 +1,10 @@
 """What a client gets when the GPU fails in the middle of a reply, at its end, or never answers, that the request after
 it is as if nothing had been, and that the server ends itself when the GPU fails again and again: against a bench build
-started with the faults this script names (OPENMX_FAIL). An injected failure also overwrites the conversation's state,
+started with the faults this script names (PERMALLOY_FAIL). An injected failure also overwrites the conversation's state,
 as a real one may.
 
-    python3 -I tests/faults.py --faults              the value of OPENMX_FAIL
-    OPENMX_FAIL=<that> ./out/openmx-bench <model> --slots 2 --port <port> [--profile exact] 2><log>
+    python3 -I tests/faults.py --faults              the value of PERMALLOY_FAIL
+    PERMALLOY_FAIL=<that> ./out/permalloy-bench <model> --slots 2 --port <port> [--profile exact] 2><log>
     python3 -I tests/faults.py <port> <log>
 
 The first request to the server must be this script's. The server is gone after it.

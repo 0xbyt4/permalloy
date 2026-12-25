@@ -166,7 +166,7 @@ curl -s http://127.0.0.1:8080/v1/models
 ```
 
 ```json
-{"object":"list","data":[{"id":"<model name>","object":"model","created":1766000000,"owned_by":"openmx"}]}
+{"object":"list","data":[{"id":"<model name>","object":"model","created":1766000000,"owned_by":"permalloy"}]}
 ```
 
 - `id` is the `general.name` key of the GGUF file. If the file has no such key, `id` is the file name
@@ -518,7 +518,7 @@ Image errors (all `400`):
 
 | Message | Cause |
 |---|---|
-| `images need the model's vision tower: start openmx with --mmproj` | No vision tower is loaded. |
+| `images need the model's vision tower: start permalloy with --mmproj` | No vision tower is loaded. |
 | ``an image must be a base64 `data:` URL of a picture ImageIO reads`` | Not a base64 `data:` URL, bad base64, or bytes ImageIO cannot decode. |
 | `a picture may be at most 16384 pixels on a side and 67108864 pixels in all` | The picture is too large. |
 | `a picture must be PNG, JPEG, WebP, GIF, HEIC or BMP` | ImageIO knows the format, but the server does not take it (for example TIFF, TGA or camera RAW). |
@@ -709,7 +709,7 @@ The server writes its log to stdout and stderr. It writes no log file.
 The log never contains the text of a prompt or of a reply, the content of an image, a request header, or the
 address of a client.
 
-### Product build (`out/openmx`)
+### Product build (`out/permalloy`)
 
 At startup, the server writes these lines:
 
@@ -718,12 +718,12 @@ At startup, the server writes these lines:
 - `no images: ...`: when it found no vision tower.
 - `little memory is left beside the model and its conversations, ...`: when the memory holds only small prompt chunks,
   so prompts are read more slowly.
-- `<name> is set, but only the bench build reads it`: for an `OPENMX_*` variable that this build ignores.
+- `<name> is set, but only the bench build reads it`: for a `PERMALLOY_*` variable that this build ignores.
 - When more than one file could be the one to load: the folder and the names of the files in it.
 - When the Metal kernels do not compile: the kernel folder, the kernel name and the compiler's message.
 - When the model file lacks a tensor or has a type the engine cannot read: the tensor name.
 - The profile and its settings, and the sizes of the repacked weights and of the scratch memory, in numbers.
-- `openmx: <model name> on http://127.0.0.1:<port>/v1 (...)`: the model name, the port, the context size and the
+- `permalloy: <model name> on http://127.0.0.1:<port>/v1 (...)`: the model name, the port, the context size and the
   load time.
 
 Thus a startup line can contain a file path that you gave on the command line, or a folder that the engine
@@ -748,13 +748,13 @@ server took up the request. These lines say more when they apply:
 
 For a request with an image, it also writes the image size, its token count and the time to read it.
 
-`OPENMX_TIMING` and `OPENMX_PROFILE` add more lines for each request ([TUNING.md](TUNING.md)).
+`PERMALLOY_TIMING` and `PERMALLOY_PROFILE` add more lines for each request ([TUNING.md](TUNING.md)).
 These lines contain numbers and the names of kernels and forwards only.
 
-### Bench build (`out/openmx-bench`)
+### Bench build (`out/permalloy-bench`)
 
-Some settings of the bench build write lines with token ids: `OPENMX_CANDLOG` (`cand` lines),
-`OPENMX_PQLOG` (`pq` and `pqd` lines), and `OPENMX_TWIN` (`twin` and `widetwin` lines). A token id maps to a
+Some settings of the bench build write lines with token ids: `PERMALLOY_CANDLOG` (`cand` lines),
+`PERMALLOY_PQLOG` (`pq` and `pqd` lines), and `PERMALLOY_TWIN` (`twin` and `widetwin` lines). A token id maps to a
 piece of text through the model's vocabulary. So a log with these lines holds the reply, and in part the
 draft tokens, in a form that anyone with the model file can read back. Treat such a log as you treat the
 conversation itself. These settings are off unless you set them, and the product build does not read them.

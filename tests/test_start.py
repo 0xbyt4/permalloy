@@ -1,4 +1,4 @@
-"""What openmx says and how it exits when it cannot start. It needs the product build, but no model and no GPU.
+"""What permalloy says and how it exits when it cannot start. It needs the product build, but no model and no GPU.
 
 ./build.sh && python3 -I -B tests/test_start.py
 """
@@ -14,12 +14,12 @@ import tempfile
 import time
 import unittest
 
-BINARY = pathlib.Path(__file__).resolve().parent.parent / "out" / "openmx"
+BINARY = pathlib.Path(__file__).resolve().parent.parent / "out" / "permalloy"
 GONE = "/nowhere/model.gguf"  # opened only once the command line, the files beside it and the port are taken
 
 
 def run(*args, **env):
-    kept = {k: v for k, v in os.environ.items() if not k.startswith("OPENMX_")}
+    kept = {k: v for k, v in os.environ.items() if not k.startswith("PERMALLOY_")}
     # An empty home: no test looks through the packs of whoever runs it.
     with tempfile.TemporaryDirectory() as home:
         return subprocess.run(
@@ -38,7 +38,7 @@ class Start(unittest.TestCase):
         for args in (["--help"], ["-h"], ["help"], [GONE, "--port", "--help"]):
             r = run(*args)
             self.assertEqual((r.returncode, r.stderr), (0, ""), args)
-            self.assertTrue(r.stdout.startswith("usage: openmx"))
+            self.assertTrue(r.stdout.startswith("usage: permalloy"))
             self.assertIn("Exit status:", r.stdout)
 
     def test_a_wrong_command_line_names_what_is_wrong(self):
@@ -60,8 +60,8 @@ class Start(unittest.TestCase):
             ([GONE, "--profile", "exact", "--accept", "0.5"], "--accept below 1 changes"),
             ([GONE, "--profile", "exact", "--weights", "x"], "--weights changes"),
             ([GONE, "other.gguf"], "one model at a time"),
-            (["dump"], "`openmx dump` takes MODEL.gguf"),
-            (["models", "x"], "`openmx models` takes no arguments"),
+            (["dump"], "`permalloy dump` takes MODEL.gguf"),
+            (["models", "x"], "`permalloy models` takes no arguments"),
             (["logits", "a", "b", "many"], "`ROWS` takes a whole number"),
             (["/nowhere/folder/"], "not of a .gguf file"),
             (["/nowhere/m-00002-of-00002.gguf"], "is not the first file of its model"),
@@ -69,7 +69,7 @@ class Start(unittest.TestCase):
             r = run(*args)
             self.assertEqual(r.returncode, 2, args)
             self.assertIn(says, r.stderr, args)
-            self.assertIn("openmx --help", r.stderr)
+            self.assertIn("permalloy --help", r.stderr)
             self.assertLess(len(r.stderr.splitlines()), 4, "the reason must not drown in the usage")
 
     def test_a_file_an_option_names_is_missed_before_the_load(self):
@@ -77,7 +77,7 @@ class Start(unittest.TestCase):
             r = run(GONE, option, "/nowhere/file", "--port", free_port())
             self.assertEqual(r.returncode, 1)
             self.assertIn(f"{option}: cannot open /nowhere/file\n", r.stderr)
-            # The last line is Zig's own, which the programs that start openmx read.
+            # The last line is Zig's own, which the programs that start permalloy read.
             self.assertEqual(r.stderr.splitlines()[-1], "error: FileNotFound")
             self.assertNotIn("loading", r.stdout)
 
@@ -96,9 +96,9 @@ class Start(unittest.TestCase):
         self.assertNotIn("loading", r.stdout)
 
     def test_a_setting_only_the_bench_build_reads_is_said_to_do_nothing(self):
-        r = run(GONE, "--port", free_port(), OPENMX_ROWS="4", OPENMX_NO_WARM="1")
-        self.assertIn("OPENMX_ROWS is set, but only the bench build reads it", r.stderr)
-        self.assertNotIn("OPENMX_NO_WARM", r.stderr)
+        r = run(GONE, "--port", free_port(), PERMALLOY_ROWS="4", PERMALLOY_NO_WARM="1")
+        self.assertIn("PERMALLOY_ROWS is set, but only the bench build reads it", r.stderr)
+        self.assertNotIn("PERMALLOY_NO_WARM", r.stderr)
 
     def test_a_dump_prints_no_control_characters_of_the_file(self):
         def text(s):

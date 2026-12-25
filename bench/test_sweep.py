@@ -29,7 +29,7 @@ fake = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fake)
 port = int(sys.argv[2])
 print("profile " + sys.argv[3])
-print("settings " + " ".join(sorted(k for k in os.environ if k.startswith("OPENMX_"))))
+print("settings " + " ".join(sorted(k for k in os.environ if k.startswith("PERMALLOY_"))))
 print("request 3: 110 prompt tokens (0 cached) at 949 tok/s, 512 generated at 102.7 tok/s, 271 of 422 drafts came")
 print("request 5: 139 prompt tokens (12 cached) at 949 tok/s, 512 generated at 102.7 tok/s, 271 of 422 drafts came")
 print("timing drafts by phase: thought 30 of 40, text 5 of 10, tool call 9 of 10")
@@ -58,7 +58,7 @@ class SweepTest(unittest.TestCase):
         (self.dir / "server.py").write_text(SERVER)
         # The "binary": the settings it knows are the strings in it.
         self.binary = self.dir / "engine"
-        self.binary.write_bytes(b"\x00OPENMX_TIMING\x00OPENMX_ROWS_ADAPT\x00")
+        self.binary.write_bytes(b"\x00PERMALLOY_TIMING\x00PERMALLOY_ROWS_ADAPT\x00")
         self.port = free_port()
 
     def plan(self, configs, **extra):
@@ -85,21 +85,21 @@ class SweepTest(unittest.TestCase):
 
     def test_runs_every_launch_in_turn_and_prints_one_table(self):
         configs = [
-            {"name": "A", "profile": "fast", "env": {"OPENMX_TIMING": "1"}},
-            {"name": "B", "profile": "exact", "env": {"OPENMX_TIMING": "1", "OPENMX_ROWS_ADAPT": "1"}},
+            {"name": "A", "profile": "fast", "env": {"PERMALLOY_TIMING": "1"}},
+            {"name": "B", "profile": "exact", "env": {"PERMALLOY_TIMING": "1", "PERMALLOY_ROWS_ADAPT": "1"}},
         ]
         out_dir = self.dir / "out"
         # A setting in the runner's own environment does not reach the server.
-        os.environ["OPENMX_SPIN"] = "1"
+        os.environ["PERMALLOY_SPIN"] = "1"
         try:
             code, out, err = self.run_sweep([str(self.plan(configs)), "--out-dir", str(out_dir)])
         finally:
-            del os.environ["OPENMX_SPIN"]
+            del os.environ["PERMALLOY_SPIN"]
         self.assertEqual(code, 0, err)
         # Interleaved: A B A B.
         launches = [line.split(":")[0] for line in err.splitlines() if "bench running" in line]
         self.assertEqual(launches, ["A launch 1", "B launch 1", "A launch 2", "B launch 2"])
-        for name, profile, settings in (("A", "fast", "OPENMX_TIMING"), ("B", "exact", "OPENMX_ROWS_ADAPT OPENMX_TIMING")):
+        for name, profile, settings in (("A", "fast", "PERMALLOY_TIMING"), ("B", "exact", "PERMALLOY_ROWS_ADAPT PERMALLOY_TIMING")):
             for i in (1, 2):
                 text = (out_dir / f"{name}_{i}.log").read_text()
                 self.assertIn(f"profile {profile}\n", text)
@@ -147,11 +147,11 @@ class SweepTest(unittest.TestCase):
         self.assertEqual((t["widetwin"]["rows"], t["widetwin"]["same"]), (1, 1))
 
     def test_refuses_a_setting_the_binary_does_not_have(self):
-        configs = [{"name": "A", "env": {"OPENMX_TIMING": "1"}}, {"name": "C", "env": {"OPENMX_COPY_MAX": "6"}}]
+        configs = [{"name": "A", "env": {"PERMALLOY_TIMING": "1"}}, {"name": "C", "env": {"PERMALLOY_COPY_MAX": "6"}}]
         code, out, err = self.run_sweep([str(self.plan(configs)), "--out-dir", str(self.dir / "out")])
         self.assertEqual(code, 2)
         self.assertIn("C: ", err)
-        self.assertIn("does not contain OPENMX_COPY_MAX", err)
+        self.assertIn("does not contain PERMALLOY_COPY_MAX", err)
         self.assertFalse((self.dir / "out").exists(), "nothing may start")
 
     def test_refuses_when_the_port_is_taken(self):
@@ -174,12 +174,12 @@ class SweepTest(unittest.TestCase):
             "binary": str(self.binary),
             "model": str(self.dir / "m.gguf"),
             "launches": 1,
-            "configs": [{"name": "A", "profile": "fast", "env": {"OPENMX_TIMING": "1"}}],
+            "configs": [{"name": "A", "profile": "fast", "env": {"PERMALLOY_TIMING": "1"}}],
         }
         path.write_text(json.dumps(plan))
         code, out, err = self.run_sweep([str(path), "--out-dir", str(self.dir / "out"), "--dry-run"])
         self.assertEqual(code, 0, err)
-        self.assertIn("A launch 1: OPENMX_TIMING=1 sandbox-exec -f ", out)
+        self.assertIn("A launch 1: PERMALLOY_TIMING=1 sandbox-exec -f ", out)
         for part in (
             "server.sb",
             f"BINARY={self.binary.resolve()}",

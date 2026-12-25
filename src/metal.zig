@@ -95,7 +95,7 @@ var units_left = false;
 /// a queue's set must be resident whole before any of its command buffers starts, and while a reply was decoded the
 /// next one then waited 5 to 370 ms (seen up to 4 s) at a tick of a driver timer of one second, from some four seconds
 /// after the last prefill on; a buffer of a queue with no set ran at once meanwhile. Metal makes the buffers a command
-/// buffer binds resident by itself. OPENMX_SET_ON_QUEUE (bench): the set is the queue's.
+/// buffer binds resident by itself. PERMALLOY_SET_ON_QUEUE (bench): the set is the queue's.
 var resident: Id = null;
 var resident_lock: os.Mutex = .{};
 
@@ -123,8 +123,8 @@ pub const Device = struct {
             resident = msg(Id, dev, "newResidencySetWithDescriptor:error:", .{ desc, &err });
             if (resident != null) {
                 msg(void, resident, "requestResidency", .{});
-                if (@import("model.zig").knob("OPENMX_SET_ON_QUEUE") != null) msg(void, queue, "addResidencySet:", .{resident});
-                if (@import("model.zig").knob("OPENMX_ASK_ONCE") == null) (try std.Thread.spawn(.{}, stayResident, .{})).detach();
+                if (@import("model.zig").knob("PERMALLOY_SET_ON_QUEUE") != null) msg(void, queue, "addResidencySet:", .{resident});
+                if (@import("model.zig").knob("PERMALLOY_ASK_ONCE") == null) (try std.Thread.spawn(.{}, stayResident, .{})).detach();
             }
         };
         return .{ .dev = dev, .queue = queue };
@@ -592,7 +592,7 @@ pub const Commands = struct {
         }
     }
 
-    /// OPENMX_SPIN: `wait` by polling the status, not by sleeping.
+    /// PERMALLOY_SPIN: `wait` by polling the status, not by sleeping.
     pub fn spin(self: Commands) !void {
         return self.spinFrom(hostSeconds(), patience);
     }

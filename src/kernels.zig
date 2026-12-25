@@ -18,7 +18,7 @@ const SIMDGROUPS = 2;
 /// Simdgroups a matvec should put in flight before it starts packing rows.
 const MIN_SIMDGROUPS = 512;
 
-/// Simdgroups a packed weight's matvec should make (`mxSplit`), or OPENMX_MX_SGS (bench).
+/// Simdgroups a packed weight's matvec should make (`mxSplit`), or PERMALLOY_MX_SGS (bench).
 const MX_SIMDGROUPS = 256;
 /// `mxGroup`'s weight of few rows, at most.
 const MX_FEW_ROWS = 300;
@@ -32,11 +32,11 @@ const GATHER_SIMDGROUPS_SIMD = 2;
 /// A bank's weight rows a simdgroup on GPUs with Dynamic Caching, `m` tokens a forward. 8 for a bank without a pair
 /// (the down bank) from 2 tokens on where that was measured (`timed`: matrix units and 20 cores): 0.04 to 0.25 ms less
 /// a forward of 2 to 6 rows in the running model, and no less at 1. The pair's stay 4, which timed best.
-/// OPENMX_BANK_RPT (bench): the rows of a bank without a pair, whatever the GPU and the tokens.
+/// PERMALLOY_BANK_RPT (bench): the rows of a bank without a pair, whatever the GPU and the tokens.
 fn bankRpt(pair: bool, m: usize, timed: bool) usize {
     if (pair) return GATHER_RPT;
     const own: usize = if (timed and m >= 2) 8 else GATHER_RPT;
-    const v = model.knob("OPENMX_BANK_RPT") orelse return own;
+    const v = model.knob("PERMALLOY_BANK_RPT") orelse return own;
     const r = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return own;
     return if (r == 1 or r == 2 or r == 4 or r == 8) r else own;
 }
@@ -68,17 +68,17 @@ pub const GEMM_ROWS = 64;
 /// The rows a `gemm` tile takes of a weight of `k` values a row: twice as many where the weight's own rows are long. A
 /// tile reads its 64 weight rows whole, and those of 4096 values and more no longer stay in the caches between a large
 /// chunk's tiles: 4096 rows by 4096 x 2048 take 2.37 ms so and 2.87 by 64, by 8192 x 260 0.80 and 1.15 ms, on an M5 Pro.
-/// The sums are the same. OPENMX_GEMM_LONG (bench): the values from which on it is 128, 0: 64 for all.
+/// The sums are the same. PERMALLOY_GEMM_LONG (bench): the values from which on it is 128, 0: 64 for all.
 pub fn gemmRows(k: usize) usize {
-    const long = if (model.knob("OPENMX_GEMM_LONG")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096 else 4096;
+    const long = if (model.knob("PERMALLOY_GEMM_LONG")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096 else 4096;
     return if (long != 0 and k >= long) 2 * GEMM_ROWS else GEMM_ROWS;
 }
 
-/// OPENMX_GEMM_BLOCK (bench): the rows of a long chunk that go over a weight of `k` values a row together, in tiles
+/// PERMALLOY_GEMM_BLOCK (bench): the rows of a long chunk that go over a weight of `k` values a row together, in tiles
 /// (kernels/gemm.metal BLOCK). 0, the default: the grid's own order, in which every tile's rows read the whole weight
 /// anew: 50 MB of halfs 128 times for 8192 rows by 2048 x 12288.
 pub fn gemmBlock(k: usize) usize {
-    const rows = if (model.knob("OPENMX_GEMM_BLOCK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
+    const rows = if (model.knob("PERMALLOY_GEMM_BLOCK")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
     return rows / gemmRows(k);
 }
 
@@ -112,9 +112,9 @@ test "a gemm's threadgroups take every tile once under any block, and a column's
 }
 /// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
 pub const MOE_TILE_ROWS = 64;
-/// A long chunk's: OPENMX_MOE_LONG_TILE=128 (bench) decodes the weights of an expert with more than 64 rows half as often.
+/// A long chunk's: PERMALLOY_MOE_LONG_TILE=128 (bench) decodes the weights of an expert with more than 64 rows half as often.
 pub fn moeLongRows() usize {
-    const v = model.knob("OPENMX_MOE_LONG_TILE") orelse return MOE_TILE_ROWS;
+    const v = model.knob("PERMALLOY_MOE_LONG_TILE") orelse return MOE_TILE_ROWS;
     return if (std.mem.eql(u8, std.mem.span(v), "128")) 2 * MOE_TILE_ROWS else MOE_TILE_ROWS;
 }
 /// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
@@ -148,7 +148,7 @@ pub const Mat = struct {
     own_rows: bool = false,
     /// A bank whose expert is read once for all the tokens that picked it (`Kernels.shares`).
     share: bool = false,
-    /// An MoE bank's weight rows a simdgroup owns; 0: the library's choice (`GATHER_RPT`, or OPENMX_BANK_RPT for a
+    /// An MoE bank's weight rows a simdgroup owns; 0: the library's choice (`GATHER_RPT`, or PERMALLOY_BANK_RPT for a
     /// bank without a pair). The outputs do not depend on it: a row's dot product adds up the same lanes either way.
     rpt: usize = 0,
     /// Output row j is over the weight's row `list[j]` (buffer 6, u32), `n` the rows listed.
@@ -235,13 +235,13 @@ pub const Kernels = struct {
     /// The kernels asked for since `list`, by the key of their pipeline.
     listing: bool = false,
     listed: std.StringArrayHashMapUnmanaged(struct { file: []const u8, macros: []const Macro }) = .empty,
-    /// Pipelines compiled and the time spent compiling them (summed over threads), for OPENMX_TIMING's load line.
+    /// Pipelines compiled and the time spent compiling them (summed over threads), for PERMALLOY_TIMING's load line.
     compiled: usize = 0,
     compile_ns: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
-        // OPENMX_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
-        if (model.knob("OPENMX_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d), .cores = dev.cores() };
+        // PERMALLOY_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
+        if (model.knob("PERMALLOY_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d), .cores = dev.cores() };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = try std.fmt.allocPrint(gpa, "{s}/kernels", .{try os.exeDir(&buf)});
         return .{ .gpa = gpa, .dev = dev, .dir = dir, .cores = dev.cores() };
@@ -288,7 +288,7 @@ pub const Kernels = struct {
     /// Whether a bank over `m` tokens of `picks` experts each can read an expert once for all the tokens that picked
     /// it (kernels/matvec_share.metal): a simdgroup's lanes look at every pick of the forward, two a lane.
     pub fn shares(self: *Kernels, m: usize, picks: usize) bool {
-        return self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("OPENMX_PICK_MIN") == null;
+        return self.dev.dynamicCaching() and m >= 2 and m * picks <= 2 * SIMD_WIDTH and model.knob("PERMALLOY_PICK_MIN") == null;
     }
 
     /// Whether the engine reads a bank of `ty` that way: where it was timed (matrix units and 20 cores) and gained.
@@ -318,7 +318,7 @@ pub const Kernels = struct {
         // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
         // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
         // The most activation rows the column-major walk takes. On an M5 a verify forward's 2 rows run faster striped
-        // (OPENMX_TIMING: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
+        // (PERMALLOY_TIMING: 14.80 ms against 15.38 for the whole forward): the column-major walk's registers for two
         // rows of activations cost simdgroups in flight.
         const cols_rows: usize = if (self.dev.matrixUnits()) 1 else 2;
         const cols_want: usize = if (!coal_k and unit == 32 and rows <= cols_rows and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
@@ -354,8 +354,8 @@ pub const Kernels = struct {
             .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
-        // OPENMX_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
-        if (o.picks > 0 and model.knob("OPENMX_PICK_MIN") != null) try macros.append(self.gpa, .{ .name = "PICK_SKIP", .value = 1 });
+        // PERMALLOY_PICK_MIN: a bank's instance whose pick the router left out reads no weights.
+        if (o.picks > 0 and model.knob("PERMALLOY_PICK_MIN") != null) try macros.append(self.gpa, .{ .name = "PICK_SKIP", .value = 1 });
         if (o.conv) |c| {
             // A lane must hold every token of a channel.
             std.debug.assert(o.act == .conv and !split_m and !coal_k);
@@ -376,7 +376,7 @@ pub const Kernels = struct {
     /// Whether an MoE bank of `ty` runs packed on the matrix units (kernels/mx_bank.metal), an expert read once for all
     /// the tokens that picked it.
     pub fn banks(self: *const Kernels, ty: GgmlType, k: usize, n: usize, picks: usize) bool {
-        return bankBytes(ty, k, n) != null and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("OPENMX_PICK_MIN") == null;
+        return bankBytes(ty, k, n) != null and k % 256 == 0 and n % 32 == 0 and picks == 8 and self.dev.matrixUnits() and self.dev.metal41() and model.knob("PERMALLOY_PICK_MIN") == null;
     }
 
     /// The bytes of `rows` rows of `k` weights as kernels/mx_bank.h lays them out, or null for a type it has no layout for.
@@ -400,7 +400,7 @@ pub const Kernels = struct {
 
     /// `matvec` of a packed bank: the same buffers.
     pub fn mxBank(self: *Kernels, o: Mat) !Launch {
-        const upto = if (model.knob("OPENMX_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else BANK_LANES;
+        const upto = if (model.knob("PERMALLOY_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else BANK_LANES;
         return self.mxBankBy(o, if (o.m <= upto) .lanes else .matrix);
     }
 
@@ -415,7 +415,7 @@ pub const Kernels = struct {
             }
         }.of;
         // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows.
-        const split: usize = if (o.pair) num("OPENMX_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("OPENMX_BANK_SPLIT", 4);
+        const split: usize = if (o.pair) num("PERMALLOY_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("PERMALLOY_BANK_SPLIT", 4);
         const macros = [_]Macro{
             .{ .name = "TY", .value = @intFromEnum(o.ty) },
             .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },
@@ -481,7 +481,7 @@ pub const Kernels = struct {
     /// a forward has.
     /// Nor does the threadgroup memory of MATVEC_MAX_ROWS rows' sums allow more than 16 simdgroups a threadgroup.
     fn mxSplit(ty: GgmlType, k: usize, groups: usize, halves: usize) usize {
-        const want = if (model.knob("OPENMX_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
+        const want = if (model.knob("PERMALLOY_MX_SGS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch MX_SIMDGROUPS else MX_SIMDGROUPS;
         const least: usize = switch (ty) {
             .i4 => 128,
             .i4s, .q4_k, .q5_k, .q6_k, .iq4_xs => 256,
@@ -496,9 +496,9 @@ pub const Kernels = struct {
     /// often, but keeps twice the weights in registers. Where that was faster on an M5 Pro, over cold weights: 6 bits
     /// (4096 x 2048: 35 to 28 us), iq4 up to 8192 rows (8192 x 2048: 50 to 40 us) and the hyper-connections' few long
     /// rows (11.2 to 10.4 us). Others lost, up to twice the time. Four steps lost everywhere but for i4. The sums are the same. A simdgroup of a split K has at least as many steps.
-    /// OPENMX_MX_AHEAD=1 (bench): one step for all.
+    /// PERMALLOY_MX_AHEAD=1 (bench): one step for all.
     fn mxAhead(ty: GgmlType, n: usize) usize {
-        if (model.knob("OPENMX_MX_AHEAD")) |v| if (v[0] == '1') return 1;
+        if (model.knob("PERMALLOY_MX_AHEAD")) |v| if (v[0] == '1') return 1;
         return switch (ty) {
             .q6_k => 2,
             .iq4_xs => if (n <= 8192) 2 else 1,
@@ -816,8 +816,8 @@ pub const Kernels = struct {
                 return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
             }
         }.of;
-        // A weight of few rows: K split among a threadgroup's simdgroups, up to OPENMX_TILE_SPLIT (8) of them, while
-        // the weight makes no more than OPENMX_TILE_WIDE (1024) simdgroups in all, and while each simdgroup's tile at
+        // A weight of few rows: K split among a threadgroup's simdgroups, up to PERMALLOY_TILE_SPLIT (8) of them, while
+        // the weight makes no more than PERMALLOY_TILE_WIDE (1024) simdgroups in all, and while each simdgroup's tile at
         // one unit a step and its partial sums over the `tm` rows of room fit the threadgroup's memory. By the room,
         // not by `m`: a row's sums must not depend on how many rows the forward has.
         // What the threadgroup's memory leaves the tiles and sums: 30 KB of the 32 less the codebook grid the kernel
@@ -827,11 +827,11 @@ pub const Kernels = struct {
         const units = k / 32;
         if (n % 32 == 0) {
             const per_sg = 32 * (32 + 8) * 2 + tm * 32 * 4;
-            while (split * 2 <= num("OPENMX_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("OPENMX_TILE_WIDE", 1024) and units % (split * 2) == 0 and split * 2 * per_sg <= room) split *= 2;
+            while (split * 2 <= num("PERMALLOY_TILE_SPLIT", 8) and (n / 32) * split * 2 <= num("PERMALLOY_TILE_WIDE", 1024) and units % (split * 2) == 0 and split * 2 * per_sg <= room) split *= 2;
         }
-        // Units a step: OPENMX_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
+        // Units a step: PERMALLOY_TILE_UPS (2), while they divide a simdgroup's part of the row and the tiles and the
         // parts' sums fit the threadgroup's memory.
-        var ups: usize = num("OPENMX_TILE_UPS", 2);
+        var ups: usize = num("PERMALLOY_TILE_UPS", 2);
         const sums = if (split > 1 or lo) split * mm * 32 * 4 else 0;
         while (ups > 1 and ((units / split) % ups != 0 or split * 32 * (32 * ups + 8) * 2 + sums > room)) ups /= 2;
         std.debug.assert(split * 32 * (32 * ups + 8) * 2 + sums + stagedGridBytes(ty) <= 32 << 10);

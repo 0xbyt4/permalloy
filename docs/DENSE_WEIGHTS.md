@@ -26,7 +26,7 @@ You need the bench build and Python 3 with `numpy`.
 2. The inputs. The dump takes about 540 MB a text:
 
    ```sh
-   OPENMX_INPUTDUMP=3 out/openmx-bench <model.gguf> --profile fast --no-warm 3>inputs.dump
+   PERMALLOY_INPUTDUMP=3 out/permalloy-bench <model.gguf> --profile fast --no-warm 3>inputs.dump
    python3 tools/dense_weights.py inputs texts.json --url http://127.0.0.1:8080
    ```
 
@@ -34,10 +34,10 @@ You need the bench build and Python 3 with `numpy`.
 
    ```sh
    python3 tools/dense_weights.py round <model.gguf> inputs.dump dense.owt
-   out/openmx <model.gguf> --weights dense.owt
+   out/permalloy <model.gguf> --weights dense.owt
    ```
 
-   The bench build takes the same option, or `OPENMX_WEIGHTS` with several files. The file names the model's weights and
+   The bench build takes the same option, or `PERMALLOY_WEIGHTS` with several files. The file names the model's weights and
    not the pack: use it only with the model it was made from.
 
 ## What it costs
@@ -76,7 +76,7 @@ the file and the other from the pack.
 ## If you share a file made from the weights
 
 This holds for the three files that the tools make: the dense weights (`*.owt`), the
-[trained draft head](DRAFT_HEAD.md) (`*.head`) and the output head's projection (`screen.proj`). openmx's MIT licence covers
+[trained draft head](DRAFT_HEAD.md) (`*.head`) and the output head's projection (`screen.proj`). permalloy's MIT licence covers
 the tools, not these files: their numbers come from the model's weights. This is a reading of the licence, not legal advice.
 
 Qwen4-35B-A3B, the GSQ-RCO pack and the 8-bit head that the measured draft head started from are all under the Apache License

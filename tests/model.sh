@@ -1,5 +1,5 @@
 #!/bin/sh
-# openmx against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
+# permalloy against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
 # vision tower beside the pack, if there is one, against transformers' own (tests/vision.py).
 #
 #   tests/model.sh <model.gguf> [mlx-serve binary]
@@ -14,11 +14,11 @@ port=8793
 
 ./build.sh
 # The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
-logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-model.XXXXXX")
+logs=$(mktemp -d "${TMPDIR:-/tmp}/permalloy-model.XXXXXX")
 echo "logs: $logs"
 MLX_SERVE_DIAG=qwen4-stream-f32 "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >"$logs/oracle.log" 2>&1 &
 trap 'kill $!' EXIT
 curl -s --retry 300 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
-python3 -I tests/model.py ./out/openmx "$model" $port src/model.zig
+python3 -I tests/model.py ./out/permalloy "$model" $port src/model.zig
 mmproj=$(ls "$(dirname "$model")"/mmproj*.gguf "$(dirname "$model")"/../mmproj*.gguf 2>/dev/null | head -1)
-[ -z "$mmproj" ] || "$(dirname "$oracle")/../../venv/bin/python" -I tests/vision.py ./out/openmx "$mmproj"
+[ -z "$mmproj" ] || "$(dirname "$oracle")/../../venv/bin/python" -I tests/vision.py ./out/permalloy "$mmproj"

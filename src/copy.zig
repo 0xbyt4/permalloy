@@ -1,4 +1,4 @@
-//! Following a copy through its changes (OPENMX_COPY_RESUME). A reply that gives a text back changed goes on with it
+//! Following a copy through its changes (PERMALLOY_COPY_RESUME). A reply that gives a text back changed goes on with it
 //! behind each change, mostly within a few tokens of where it left off. `state.Slot.copied` finds the source again
 //! only once three tokens repeat, and then as a repeat of three tokens, which says little about the next draft. `Track`
 //! keeps the place in the source: it bridges what was changed, put in or left out, and the copy counts as long as

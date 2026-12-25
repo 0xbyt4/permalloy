@@ -1,4 +1,4 @@
-// OPENMX_SHARE: how many distinct experts the rows of a decode forward pick in a layer, counted into
+// PERMALLOY_SHARE: how many distinct experts the rows of a decode forward pick in a layer, counted into
 // counts[rows * 64 + distinct]. One thread: it runs once per layer, in benchmarks only. Macros: PICKS.
 #include "model.h"
 

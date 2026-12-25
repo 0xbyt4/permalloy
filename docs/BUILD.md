@@ -47,11 +47,11 @@ ZIG=/path/to/zig-0.17.1/zig ./build.sh
 
 | Command | What it does | Output |
 |---|---|---|
-| `./build.sh` | Product build (`src/main.zig`). It runs the `fast` profile unless `--profile exact` is given. | `out/openmx` |
-| `./build.sh bench` | Bench build, which reads the `OPENMX_*` settings from the environment (`src/bench.zig`) | `out/openmx-bench` |
+| `./build.sh` | Product build (`src/main.zig`). It runs the `fast` profile unless `--profile exact` is given. | `out/permalloy` |
+| `./build.sh bench` | Bench build, which reads the `PERMALLOY_*` settings from the environment (`src/bench.zig`) | `out/permalloy-bench` |
 | `./build.sh test [word...]` | Unit tests (see [TESTING.md](TESTING.md)): all, or those whose names hold one of the words. No model, no GPU. | `out/tests-bench`, `out/tests-product` |
 | `./build.sh kernels` | Kernel tests (`tests/quants.zig`). They run on the GPU with synthetic weights. No model. | none |
-| `./build.sh check` | Runs `build`, `bench`, `test` and `kernels`, then every `bench/test_*.py` and `tests/test_*.py`. Every step runs even after one fails. The last line is `check: all N steps passed` or `check: FAILED: <steps>`, and the exit status is 1 on a failure. It uses the GPU (see [TESTING.md](TESTING.md)). | `out/openmx`, `out/openmx-bench` |
+| `./build.sh check` | Runs `build`, `bench`, `test` and `kernels`, then every `bench/test_*.py` and `tests/test_*.py`. Every step runs even after one fails. The last line is `check: all N steps passed` or `check: FAILED: <steps>`, and the exit status is 1 on a failure. It uses the GPU (see [TESTING.md](TESTING.md)). | `out/permalloy`, `out/permalloy-bench` |
 | `./build.sh check-cpu` | `check` without `kernels`: it does not use the GPU. | the same |
 | `./build.sh clean` | Removes `out/` and `.zig-cache/` | none |
 | `./build.sh help` | Shows the list of targets | none |

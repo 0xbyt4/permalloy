@@ -4,19 +4,19 @@
 
 - **M5, macOS 27, 48 GB:** the machine that everything was measured on is an M5 Pro with 20 GPU cores.
 - **Other M5:** the same paths, but for two that run only on exactly 20 GPU cores. Not tested.
-- **M1 to M4:** other paths, without the matrix units and most of the speed work on them. Not tested with openmx. These
+- **M1 to M4:** other paths, without the matrix units and most of the speed work on them. Not tested with permalloy. These
   paths come from [mote](https://github.com/ddalcu/mote), whose README reports runs on an M1 Pro, an M4 and an M4 Max;
-  openmx has changed since it left mote.
+  permalloy has changed since it left mote.
 - **macOS 26:** the first version whose Metal has the language version 4.0 that the kernels are compiled as. mote asks for
-  macOS 26 or later. Not tested with openmx. On an M5 the packed weights, the packed expert banks and the two-stage output
+  macOS 26 or later. Not tested with permalloy. On an M5 the packed weights, the packed expert banks and the two-stage output
   head need macOS 27.
 - **macOS 15 and older:** the kernels cannot compile, by the versions in Apple's headers.
-- **Memory:** `out/openmx models </dev/null` prints what the GPU of your Mac can hold and which packs fit. It needs no
+- **Memory:** `out/permalloy models </dev/null` prints what the GPU of your Mac can hold and which packs fit. It needs no
   model. By that rule the measured pack needs a GPU working set of about 22 GB: its weights, the vision tower and 1 GiB,
   under 80% of the working set. macOS sets the working set, below the size of the memory. So a Mac with 16 GB
   cannot hold this pack, and one with 24 GB probably cannot; a smaller pack may fit.
 
-If you try openmx on another Mac, see [How to check a new Mac](#how-to-check-a-new-mac).
+If you try permalloy on another Mac, see [How to check a new Mac](#how-to-check-a-new-mac).
 
 The rest of this page is for people who work on the engine. It lists what the code assumes about the Mac it runs on. Each
 row names the file, and the function or constant in it, that holds the assumption.
@@ -45,7 +45,7 @@ Caching, no matrix units).
 
 | Assumption | Source | M1 to M4 |
 |---|---|---|
-| Kernels are compiled from source at load with Metal Shading Language 4.0 (`MTLLanguageVersion4_0`, for tensor ops). A macOS whose Metal compiler does not accept 4.0 fails at the first kernel with `KernelCompileFailed`. Apple's headers give 4.0 to macOS 26 and later; openmx was not run there. The kernels whose names start with `mx_` need 4.1 (macOS 27) and are used only there. | src/metal.zig `library`, `metal41`; src/kernels.zig `compile` | Same rule on every GPU |
+| Kernels are compiled from source at load with Metal Shading Language 4.0 (`MTLLanguageVersion4_0`, for tensor ops). A macOS whose Metal compiler does not accept 4.0 fails at the first kernel with `KernelCompileFailed`. Apple's headers give 4.0 to macOS 26 and later; permalloy was not run there. The kernels whose names start with `mx_` need 4.1 (macOS 27) and are used only there. | src/metal.zig `library`, `metal41`; src/kernels.zig `compile` | Same rule on every GPU |
 | Kernels compile with safe math (`MTLMathModeSafe`). | src/metal.zig `library` | Same |
 | The kernels gemm, gdn_scan, hc_tile, moe_gather and vis_attn use `mpp::tensor_ops::matmul2d` (`MetalPerformancePrimitives`) and run on every GPU: the first four in chunk (prompt) forwards, vis_attn for every image. The code expects these tensor ops to run on GPUs without matrix units, with a run of 2 elements a lane (`RUN`). There moe_gather multiplies with simdgroup matrices, but still includes the header. attn_tile, dense_tile and the `mx_` kernels use tensor ops too, but run only with matrix units. | kernels/model.h `RUN`; src/kernels.zig `run`, `gemm`, `moeGather`; src/model.zig `gdn`, `hcRead`; src/vision.zig `encode` | Untested: if tensor ops do not compile or run on an older GPU, prompt reading and image input fail there |
 | Buffers are kept resident with `MTLResidencySet` when the class exists; a thread renews the request every second. The set is not the command queue's: on a queue it held the next command buffer back for 5 to 370 ms about once a reply. Without the class the engine runs without it. | src/metal.zig `Device.init`, `stayResident` | Same |
@@ -79,13 +79,13 @@ Caching, no matrix units).
 | Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig `attention` | attn_walk | attn_walk |
 | MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig `program`; src/kernels.zig `MOE_TILE_ROWS`, `MOE_SIMD_TILE_ROWS`, `MOE_SMALL_TILE_ROWS` | 32, 8 in short chunks | 32, 8 in short chunks |
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig `nax_small_chunk_rows`, `small_chunk_rows` | 256 | 256 |
-| Packed weights (`OPENMX_MX`, `mx_matvec`, `mx_hc`; `auto` in the `fast` profile): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off |
-| Packed expert banks (`OPENMX_BANK_ONE`, on in the `fast` profile): matrix units and Metal 4.1. Without them the kernels read the file's banks. | src/kernels.zig `banks`; src/model.zig `packBanks` | Off | Off |
-| The output head in two stages (`OPENMX_SCREEN`, on in the `fast` profile): matrix units and Metal 4.1. Without them the load repacks the head to q4_1. | src/kernels.zig `coarsens`; src/model.zig `makeScreen`, `repackSpec` | Off | Off |
+| Packed weights (`PERMALLOY_MX`, `mx_matvec`, `mx_hc`; `auto` in the `fast` profile): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off |
+| Packed expert banks (`PERMALLOY_BANK_ONE`, on in the `fast` profile): matrix units and Metal 4.1. Without them the kernels read the file's banks. | src/kernels.zig `banks`; src/model.zig `packBanks` | Off | Off |
+| The output head in two stages (`PERMALLOY_SCREEN`, on in the `fast` profile): matrix units and Metal 4.1. Without them the load repacks the head to q4_1. | src/kernels.zig `coarsens`; src/model.zig `makeScreen`, `repackSpec` | Off | Off |
 | The last tokens of a prompt, 24 at most, go through decode forwards: matrix units. Without them, as many as one decode forward takes. | src/model.zig `short_read` | 8 (4 on a small machine) | 8 (4 on a small machine) |
-| Idle work that keeps the GPU awake between forwards (`OPENMX_AWAKE`): matrix units and 20 cores, where it was timed. | src/model.zig `load` | Off | Off |
-| Dense tiles (`OPENMX_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig `speed_profile`, `tiles` | Off | Off |
-| Wide copy rounds (`OPENMX_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig `load` | Off | Off |
+| Idle work that keeps the GPU awake between forwards (`PERMALLOY_AWAKE`): matrix units and 20 cores, where it was timed. | src/model.zig `load` | Off | Off |
+| Dense tiles (`PERMALLOY_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig `speed_profile`, `tiles` | Off | Off |
+| Wide copy rounds (`PERMALLOY_WIDE`, on in the `fast` profile): matrix units only. Without them the engine prints `wide rounds need matrix units: off` and turns them off. | src/model.zig `load` | Off | Off |
 
 Every speed constant in the `fast` profile (`speed_profile` in src/model.zig) and the per-path tunings above were chosen by
 measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
@@ -96,7 +96,7 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 |---|---|---|
 | The load aims to stay under 80% of Metal's `recommendedMaxWorkingSetSize`. | src/model.zig `working_set_share`, `Model.free` | The budget scales with the working set |
 | The default context is the longest that fits the budget, from 4,096 to 131,072 tokens in steps of 1,024. When little is left, the context falls to 4,096 tokens. | src/model.zig `Model.fitCtx` | Shorter default context |
-| Chunk (prompt) rows a forward are fitted to what is left of the budget at 585 KB a row. The scratch takes 682 KB a row, and 180 to 370 MB that do not grow with the rows: up to about 1.1 GB more than the fit counts. `OPENMX_FIT_WHOLE` (bench) counts all of it. | src/model.zig `Model.fitChunkRows`, `fit_row_bytes` | Fewer rows a chunk, slower prompt reading |
+| Chunk (prompt) rows a forward are fitted to what is left of the budget at 585 KB a row. The scratch takes 682 KB a row, and 180 to 370 MB that do not grow with the rows: up to about 1.1 GB more than the fit counts. `PERMALLOY_FIT_WHOLE` (bench) counts all of it. | src/model.zig `Model.fitChunkRows`, `fit_row_bytes` | Fewer rows a chunk, slower prompt reading |
 | State copies kept for draft checks: 8 when the working set is 20 GiB or more, else 4. | src/model.zig `slots_memory` | Depends on the working set Metal reports |
 | The loader does not refuse a model that is larger than the budget. Where the weights, the buffers and the full conversations come to more than the whole working set, a line at the load says so. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/model.zig `Model.load`, src/models.zig `show` | A pack marked "does not fit" still loads; how it runs then is not measured |
 
@@ -118,7 +118,7 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 1. Run the kernel tests: `./build.sh kernels`. They use synthetic weights and need no model file. They do not cover the
    kernels of the vision tower.
-2. Run the engine's `models` command with input from `/dev/null` (for example `out/openmx models </dev/null`). It
+2. Run the engine's `models` command with input from `/dev/null` (for example `out/permalloy models </dev/null`). It
    prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
    command goes on to offer a download of more than 15 GB; the redirect skips that question.
 3. Add the result to this page with the Mac model, memory size and macOS version.

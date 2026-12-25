@@ -4,7 +4,7 @@
     python3 -I -B tests/copy_speed.py [--url http://127.0.0.1:8080] [--temperature 0] [--runs 1]
 
 It asks for some of this repository's files (tests/copy_texts.py) back: as they are, with one name changed everywhere,
-and with one name changed in a few places written as edit blocks. To compare OPENMX_COPY_RESUME=0, 1 and 2 (bench
+and with one name changed in a few places written as edit blocks. To compare PERMALLOY_COPY_RESUME=0, 1 and 2 (bench
 build), start the server anew for each, with nothing else on the GPU."""
 import argparse
 import difflib

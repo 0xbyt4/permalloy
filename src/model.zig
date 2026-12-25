@@ -15,8 +15,8 @@ const Behind = @import("behind.zig").Behind;
 const units = @import("units.zig");
 const root = @import("root");
 
-/// The bench build (src/bench.zig; tests too): the OPENMX_* knobs that measure or change how openmx runs are read, and
-/// OPENMX_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
+/// The bench build (src/bench.zig; tests too): the PERMALLOY_* knobs that measure or change how permalloy runs are read, and
+/// PERMALLOY_TIMING adds its reference pass and the shortlist counts. The product build (src/main.zig) reads none of them.
 pub const bench = if (@hasDecl(root, "bench_build")) root.bench_build else true;
 
 /// A run profile, chosen at start (`--profile`). `exact`: no lossy shortcut, the output distribution is the model's.
@@ -35,7 +35,7 @@ pub const Profile = enum {
 pub const default_profile: Profile = .fast;
 
 /// The run profile, set once before `Model.load` and read only after: `main` sets it in both builds (the product
-/// build to `default_profile`, the bench build to `exact`, so that its OPENMX_* knobs alone decide how it runs; with
+/// build to `default_profile`, the bench build to `exact`, so that its PERMALLOY_* knobs alone decide how it runs; with
 /// `--profile fast` there a knob that is set still wins, `Tuning`). Until then, and in the unit tests of both builds,
 /// it is `exact`.
 pub var profile: Profile = .exact;
@@ -77,9 +77,9 @@ pub fn parseBend(text: []const u8) ?f32 {
 pub var weights_file: ?[]const u8 = null;
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
-/// OPENMX_REPACK=out=q4_1 OPENMX_TILE=attn_qkv_gate,attn_q.,output.weight OPENMX_TILE_MIN=3
-/// OPENMX_MX=auto OPENMX_ROWS=8 OPENMX_CHAIN=0.65 OPENMX_LEAST=0.3 OPENMX_GPU_CHAIN=1 OPENMX_SCREEN=2048
-/// OPENMX_HEAD_SCREEN=32.
+/// PERMALLOY_REPACK=out=q4_1 PERMALLOY_TILE=attn_qkv_gate,attn_q.,output.weight PERMALLOY_TILE_MIN=3
+/// PERMALLOY_MX=auto PERMALLOY_ROWS=8 PERMALLOY_CHAIN=0.65 PERMALLOY_LEAST=0.3 PERMALLOY_GPU_CHAIN=1 PERMALLOY_SCREEN=2048
+/// PERMALLOY_HEAD_SCREEN=32.
 pub const speed_profile = struct {
     /// Only where a head does not run in two stages (`Model.repackSpec`).
     pub const repack = "out=q4_1";
@@ -123,7 +123,7 @@ pub const speed_profile = struct {
     /// (`Model.seen_far`). With 2, the bar of the shortlist without the conversation's ids, 8-14% of the head's
     /// passes in three long tool-calling conversations and 30-52% in short new ones ran over every id, at 3 to 4
     /// times the time of a pass over the shortlist; with 8, 0-2% in the short new ones. The shortlist alone misses
-    /// 1-3% of the head's drafts there and under 0.5% in the long conversations (OPENMX_TIMING shortlists).
+    /// 1-3% of the head's drafts there and under 0.5% in the long conversations (PERMALLOY_TIMING shortlists).
     pub const seen_far: usize = 8;
     /// The most rows of a wide copy round (`Model.wide`): 0, none. How wide a round is comes from how far apart the
     /// copy's breaks lie (`Slot.wideOut`). Files given back with one name changed (120 to 150 lines, 6 of them, sampled
@@ -143,12 +143,12 @@ pub const speed_profile = struct {
 /// `Model.room_step`: 8,192 tokens are 0.25 GB of Qwen4 35B-A3B's histories.
 pub const default_room_step: usize = 8192;
 
-/// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (OPENMX_COPY_WINDOW).
+/// How far back, in tokens, the source of a copied draft may lie, outside the `fast` profile (PERMALLOY_COPY_WINDOW).
 pub const default_copy_window: usize = 8192;
 
 /// Both profiles: the end of a forward is polled (`Model.wake`), and the GPU kept busy until the next command buffer
 /// comes (`Model.awake`, in rounds of kernels/keep_awake.metal): 0.09 and 0.10 ms a step less on an M5 Pro, of 14.1.
-/// The latter only where it was timed (matrix units and 20 cores), or with OPENMX_AWAKE set: the rounds' time is the
+/// The latter only where it was timed (matrix units and 20 cores), or with PERMALLOY_AWAKE set: the rounds' time is the
 /// GPU's own. No output effect.
 const wake_default = true;
 const awake_default: u32 = 30_000;
@@ -161,10 +161,10 @@ pub const exact_profile = struct {
     pub const copy_max: usize = 6;
 };
 
-/// OPENMX_ROWS_ADAPT (`Model.rows_adapt`).
+/// PERMALLOY_ROWS_ADAPT (`Model.rows_adapt`).
 pub const RowsAdapt = enum { off, always, greedy };
 
-/// An OPENMX_* knob of the bench build (`os.setting`); null in the product build.
+/// An PERMALLOY_* knob of the bench build (`os.setting`); null in the product build.
 pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
     if (!bench) return null;
     if (Trial.active) |set| for (set) |s| if (std.mem.eql(u8, s.name, name)) return s.value.ptr;
@@ -173,7 +173,7 @@ pub fn knob(comptime name: [:0]const u8) ?[*:0]const u8 {
 
 /// The settings that `--profile` and the bench build's knobs decide at load. The profile's values come first; in the
 /// bench build a knob that is set replaces the profile's value, so `--profile fast` with a knob measures the profile
-/// with that one setting changed. OPENMX_ROWS replaces the whole list of row counts. OPENMX_COPY can only turn
+/// with that one setting changed. PERMALLOY_ROWS replaces the whole list of row counts. PERMALLOY_COPY can only turn
 /// copied drafts on. The product build reads no knob: the profile alone decides.
 pub const Tuning = struct {
     /// Null: the model's default shortlist (`draft_below_default`).
@@ -224,15 +224,15 @@ pub const Tuning = struct {
             t.bank_one = speed_profile.bank_one;
             t.repack = speed_profile.repack;
         }
-        if (knob("OPENMX_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
-        if (knob("OPENMX_DRAFT_SEEN")) |v| t.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_SEEN_FAR")) |v| t.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
-        if (knob("OPENMX_CHAIN")) |v| t.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-        if (knob("OPENMX_LEAST")) |v| t.least = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
-        if (knob("OPENMX_GPU_CHAIN")) |v| t.gpu_chain = v[0] != '0';
-        if (knob("OPENMX_COPY") != null) t.copy_rows = true;
-        if (knob("OPENMX_COPY_WINDOW")) |v| t.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch t.copy_window;
-        if (knob("OPENMX_ROWS")) |v| {
+        if (knob("PERMALLOY_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
+        if (knob("PERMALLOY_DRAFT_SEEN")) |v| t.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_SEEN_FAR")) |v| t.seen_far = std.fmt.parseInt(usize, std.mem.span(v), 10) catch short_far;
+        if (knob("PERMALLOY_CHAIN")) |v| t.chain = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (knob("PERMALLOY_LEAST")) |v| t.least = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+        if (knob("PERMALLOY_GPU_CHAIN")) |v| t.gpu_chain = v[0] != '0';
+        if (knob("PERMALLOY_COPY") != null) t.copy_rows = true;
+        if (knob("PERMALLOY_COPY_WINDOW")) |v| t.copy_window = std.fmt.parseInt(usize, std.mem.span(v), 10) catch t.copy_window;
+        if (knob("PERMALLOY_ROWS")) |v| {
             t.force_rows = @splat(0);
             t.force_count = 0;
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
@@ -242,26 +242,26 @@ pub const Tuning = struct {
                 t.force_count += 1;
             }
         }
-        if (knob("OPENMX_TILE")) |v| t.tile = std.mem.span(v);
-        if (knob("OPENMX_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
-        if (knob("OPENMX_MX")) |v| t.mx = std.mem.span(v);
-        if (knob("OPENMX_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_REPACK")) |v| t.repack = std.mem.span(v);
-        if (knob("OPENMX_BANK_ONE")) |v| t.bank_one = v[0] != '0';
-        if (knob("OPENMX_WAKE")) |v| t.wake = v[0] != '0';
-        if (knob("OPENMX_AWAKE")) |v| t.awake = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_HEAD_SCREEN")) |v| t.head_keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_TILE")) |v| t.tile = std.mem.span(v);
+        if (knob("PERMALLOY_TILE_MIN")) |v| t.tile_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        if (knob("PERMALLOY_MX")) |v| t.mx = std.mem.span(v);
+        if (knob("PERMALLOY_WIDE")) |v| t.wide = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_REPACK")) |v| t.repack = std.mem.span(v);
+        if (knob("PERMALLOY_BANK_ONE")) |v| t.bank_one = v[0] != '0';
+        if (knob("PERMALLOY_WAKE")) |v| t.wake = v[0] != '0';
+        if (knob("PERMALLOY_AWAKE")) |v| t.awake = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_SCREEN")) |v| t.screen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_HEAD_SCREEN")) |v| t.head_keep = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_COPY_MAX")) |v| t.copy_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         return t;
     }
 };
 
-/// OPENMX_AB (bench): each decode forward also runs under other settings, from the same state on the same tokens, before
-/// it runs for real: "OPENMX_A=1 OPENMX_B=x;OPENMX_C=2" is two variants, of two settings and of one. A variant's
+/// PERMALLOY_AB (bench): each decode forward also runs under other settings, from the same state on the same tokens, before
+/// it runs for real: "PERMALLOY_A=1 PERMALLOY_B=x;PERMALLOY_C=2" is two variants, of two settings and of one. A variant's
 /// settings are the knobs its programs are built and run under; those only read at load stay as loaded. The report has
 /// each variant's GPU time against the plain forward's by rows, over pairs of the same forward, and how many rows of
-/// logits differ from the plain ones in any bit. OPENMX_AB_CHUNK=1: a prompt's chunk forwards too, compared by their
+/// logits differ from the plain ones in any bit. PERMALLOY_AB_CHUNK=1: a prompt's chunk forwards too, compared by their
 /// last row's logits and reported by size, each power of two and the sizes from the one before it together.
 pub const Trial = struct {
     pub const Setting = struct { name: []const u8, value: [:0]const u8 };
@@ -311,7 +311,7 @@ pub const Trial = struct {
         for (s.bias) |b| row[b.id] += b.by;
     }
 
-    /// The sampler of the measurements, in the order its clients send and in openmx's own.
+    /// The sampler of the measurements, in the order its clients send and in permalloy's own.
     const chains = [_][]const sample.Stage{ &.{ .top_p, .top_k, .temperature }, &sample.default_order };
 
     /// Whether both rows keep the same tokens under `order`, and how far apart the distributions over them are.
@@ -473,10 +473,10 @@ pub const Trial = struct {
     }
 };
 
-/// OPENMX_STEP_AB (bench): the settings of a reply change every `block` steps, at random among none and the variants (as
-/// OPENMX_AB's), and the steps' whole times are compared by rows: from the end of a decode forward to the end of the
+/// PERMALLOY_STEP_AB (bench): the settings of a reply change every `block` steps, at random among none and the variants (as
+/// PERMALLOY_AB's), and the steps' whole times are compared by rows: from the end of a decode forward to the end of the
 /// next, with the sampling, the drafts and every wait between. For settings read while a forward runs; the programs
-/// stay. It shows what OPENMX_AB, which times forwards alone, cannot: the time between them.
+/// stay. It shows what PERMALLOY_AB, which times forwards alone, cannot: the time between them.
 pub const StepTrial = struct {
     const block = 8;
     const Sample = struct { variant: usize, rows: usize, ms: f64 };
@@ -528,8 +528,8 @@ pub const StepTrial = struct {
     }
 };
 
-/// OPENMX_HEAD_AB (bench): the first pass of each run of drafts (`Model.draftChain`) also runs plain and under other
-/// settings (as OPENMX_AB's), in a random order, once the run is made. The trunk's next forward then says what each
+/// PERMALLOY_HEAD_AB (bench): the first pass of each run of drafts (`Model.draftChain`) also runs plain and under other
+/// settings (as PERMALLOY_AB's), in a random order, once the run is made. The trunk's next forward then says what each
 /// pass's draft was worth: the chance that a draft drawn from its distribution stands. Both sides are cut as a request
 /// with top_p 0.95, top_k 20 and temperature 1 cuts them.
 pub const HeadTrial = struct {
@@ -667,7 +667,7 @@ pub const max_rows = kernels.MATVEC_MAX_ROWS;
 /// Tokens the chunk family's GatedDeltaNet recurrence takes at a time (kernels/gdn_scan.metal): where it can leave
 /// its state.
 pub const gdn_block = 64;
-/// OPENMX_GDN_LAZY: the rows of GatedDeltaNet updates a state's log holds, and from how many waiting ones a forward puts
+/// PERMALLOY_GDN_LAZY: the rows of GatedDeltaNet updates a state's log holds, and from how many waiting ones a forward puts
 /// them into the base: up to `gdn_log_flush` - 1 and a forward's rows wait, and the next forward's rows join them.
 pub const gdn_log = 24;
 pub const gdn_log_flush = 8;
@@ -683,14 +683,14 @@ const min_chunk_rows = 512;
 const small_chunk_rows = 256;
 /// The rest of a prompt that forwards of up to `slots` rows read sooner than a chunk forward does on matrix units, whose
 /// time hardly depends on its rows while they are few: on an M5 Pro 32 rows take 82 ms so and 79 in a chunk, fewer are
-/// faster so (docs/TUNING.md, OPENMX_READ_ROWS).
+/// faster so (docs/TUNING.md, PERMALLOY_READ_ROWS).
 const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes at the longest default context (`Model.scratchBytes`, which a test holds this to),
 /// and the share of the GPU's working set the load aims to stay under: past it the machine swaps.
 const scratch_row_bytes = 682 << 10;
-/// What the fit reserves for a chunk row unless OPENMX_FIT_WHOLE is set: too little, but with the whole scratch counted a
+/// What the fit reserves for a chunk row unless PERMALLOY_FIT_WHOLE is set: too little, but with the whole scratch counted a
 /// chunk gets fewer rows, and what that does to the reading of a prompt is not measured.
 const fit_row_bytes = 585 << 10;
 pub const working_set_share = 0.8;
@@ -748,13 +748,13 @@ const max_heads = 64;
 /// Threads of the kernels that reduce a whole vector in one threadgroup.
 const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
-/// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less). OPENMX_EARLY (bench) sets it.
+/// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less). PERMALLOY_EARLY (bench) sets it.
 const default_early_steps = 32;
-/// OPENMX_MIDDLE: the steps after those that go to the GPU as a third command buffer, 0: none. Without it the GPU runs out
+/// PERMALLOY_MIDDLE: the steps after those that go to the GPU as a third command buffer, 0: none. Without it the GPU runs out
 /// of work: the steps ahead of the n-gram rows' take it some 0.3 ms, and the rest is one buffer that takes as long to encode.
-/// The runs with OPENMX_TIMING on an M5 Pro show it idle there for 0.07 to 0.19 ms a forward (`between`). Not measured yet.
+/// The runs with PERMALLOY_TIMING on an M5 Pro show it idle there for 0.07 to 0.19 ms a forward (`between`). Not measured yet.
 const default_middle_steps = 0;
-/// OPENMX_ASIDE: the order of a decode forward's last steps. Not measured yet.
+/// PERMALLOY_ASIDE: the order of a decode forward's last steps. Not measured yet.
 const aside_default = false;
 /// The last steps of a forward whose end is polled (`Model.wakes`), in a command buffer of their own: about a
 /// millisecond.
@@ -765,7 +765,7 @@ const polled_steps = 48;
 /// image's grid from there.
 pub const Pos = [3]u32;
 
-/// OPENMX_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
+/// PERMALLOY_TIMING: where the time of a request goes, by kind of forward (0 decode trunk, 1 prefill chunk, 2 MTP head),
 /// and per reply token (`Run.next`). Printed and reset after each request.
 pub const Clock = struct {
     /// The kinds of forward the counters are kept by (`kind`).
@@ -840,7 +840,7 @@ pub const Clock = struct {
 };
 pub var clock: Clock = .{};
 
-/// OPENMX_TIMING: wide copy rounds of a readout width. `rows`: every row the forwards ran (the tokens re-run ahead of
+/// PERMALLOY_TIMING: wide copy rounds of a readout width. `rows`: every row the forwards ran (the tokens re-run ahead of
 /// the round's own included), `out`: rows read out (the token and its drafts), `stood`: drafts that came, `breaks`:
 /// rounds where a draft did not come, `lost`: the rows behind such a draft, read out for nothing, and `again`: the
 /// drafts that came before it, which the next forward runs again from the saved state.
@@ -866,10 +866,10 @@ pub const WideStats = struct {
     }
 };
 
-/// The QoS class a thread asks for with OPENMX_QOS=ui (sys/qos.h), once per thread.
+/// The QoS class a thread asks for with PERMALLOY_QOS=ui (sys/qos.h), once per thread.
 const qos_user_interactive: c_uint = 0x21;
 threadlocal var qos_set = false;
-/// OPENMX_STALLS: the system's page-ins, swap-ins and decompressions (host_statistics64, HOST_VM_INFO64) and this
+/// PERMALLOY_STALLS: the system's page-ins, swap-ins and decompressions (host_statistics64, HOST_VM_INFO64) and this
 /// process's major faults (getrusage), to tell a stall that waited on memory from one that waited on the GPU.
 const Paging = struct {
     pageins: u64 = 0,
@@ -933,7 +933,7 @@ extern "c" fn pthread_get_qos_class_np(thread: std.c.pthread_t, class: *c_uint, 
 /// The first special token's id (<|endoftext|>): the specials and the padding rows after it are few.
 const special_from = 248044;
 /// The MTP head's shortlist by default: ids below this, which hold nearly every draft that comes in English prose,
-/// code and tool calls (OPENMX_TIMING shortlists: in one measured run, 2 of 430 drafts that came fell outside), plus
+/// code and tool calls (PERMALLOY_TIMING shortlists: in one measured run, 2 of 430 drafts that came fell outside), plus
 /// the specials.
 const draft_below_default = 98304;
 /// A conversation whose last `short_window` tokens hold more than `short_far` ids between the shortlist and the
@@ -946,7 +946,7 @@ const short_far = 2;
 /// The places `State.far_new` keeps: one more than the most `Model.seen_far` is worth setting to.
 const far_news = 17;
 
-/// OPENMX_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
+/// PERMALLOY_TIMING: shortlists of the MTP head's output measured against the full head: the ids below `below`, the
 /// specials, and with `seen` every token of the conversation so far.
 pub const Shortlist = struct { below: u32, seen: bool };
 pub const shortlists = [_]Shortlist{ .{ .below = 32768, .seen = false }, .{ .below = 65536, .seen = false }, .{ .below = 98304, .seen = false }, .{ .below = 16384, .seen = true }, .{ .below = 32768, .seen = true }, .{ .below = 65536, .seen = true } };
@@ -1220,7 +1220,7 @@ pub const State = struct {
     /// The n-gram conv's inputs of the last `reach` tokens, then the last token's streams as the trunk left them.
     hist: Buf,
     cur: u32 = 0,
-    /// OPENMX_GDN_LAZY (`Model.gdn_lazy`): GatedDeltaNet's matrices are those of slot `base` with updates of the log to
+    /// PERMALLOY_GDN_LAZY (`Model.gdn_lazy`): GatedDeltaNet's matrices are those of slot `base` with updates of the log to
     /// do to them: `log_n` from `log_at` on, then the last forward's `last_n` rows', of which `cur` + 1 count
     /// (`waiting`). None waiting: slot `cur` is whole, and is the base.
     log: Buf = .{ .id = null },
@@ -1348,8 +1348,8 @@ pub const State = struct {
             .{ .buf = &self.idx_b, .unit = hp.idxStride() * 2, .per = hp.compress },
         };
         for (each, 0..) |b, i| {
-            // OPENMX_ROOM_MOST (bench): no memory for more room than that, found out with half of the buffers grown.
-            if (knob("OPENMX_ROOM_MOST")) |v| if (i == 2 and want > (std.fmt.parseInt(usize, std.mem.span(v), 10) catch want)) return error.OutOfMemory;
+            // PERMALLOY_ROOM_MOST (bench): no memory for more room than that, found out with half of the buffers grown.
+            if (knob("PERMALLOY_ROOM_MOST")) |v| if (i == 2 and want > (std.fmt.parseInt(usize, std.mem.span(v), 10) catch want)) return error.OutOfMemory;
             const new = try md.dev.buffer(want / b.per * b.unit);
             const len = held / b.per * b.unit;
             if (len > 0) {
@@ -1420,7 +1420,7 @@ pub const State = struct {
         self.far_upto = std.math.maxInt(usize);
     }
 
-    /// OPENMX_FAIL: numbers no forward made, in the recurrent state and in the keys of every token so far.
+    /// PERMALLOY_FAIL: numbers no forward made, in the recurrent state and in the keys of every token so far.
     fn spoil(self: *const State, md: *const Model) void {
         for ([_]Buf{ self.gdn, self.hist, self.log }) |b| @memset(b.bytes(), 0x3f);
         @memset(self.kv_k.bytes()[0 .. self.ids.items.len * md.hp.kvStride() * 2], 0x3f);
@@ -1587,16 +1587,16 @@ fn markWaits(steps: []Step) void {
     }
 }
 
-/// OPENMX_DROP: whether the list ("a3,m17") leaves out layer `layer`'s attention ('a') or MoE block ('m').
+/// PERMALLOY_DROP: whether the list ("a3,m17") leaves out layer `layer`'s attention ('a') or MoE block ('m').
 fn dropped(kind: u8, layer: usize) bool {
-    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_DROP") orelse return false), ',');
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("PERMALLOY_DROP") orelse return false), ',');
     while (it.next()) |p| if (p[0] == kind and (std.fmt.parseInt(usize, p[1..], 10) catch continue) == layer) return true;
     return false;
 }
 
-/// The experts a row runs in layer `layer`: `most`, or what OPENMX_LAYER_PICKS ("17:4,*:6", the first that fits) says.
+/// The experts a row runs in layer `layer`: `most`, or what PERMALLOY_LAYER_PICKS ("17:4,*:6", the first that fits) says.
 fn layerPicks(layer: usize, most: usize) usize {
-    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("OPENMX_LAYER_PICKS") orelse return most), ',');
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(knob("PERMALLOY_LAYER_PICKS") orelse return most), ',');
     while (it.next()) |p| {
         const colon = std.mem.indexOfScalar(u8, p, ':') orelse continue;
         if (p[0] != '*' and (std.fmt.parseInt(usize, p[0..colon], 10) catch continue) != layer) continue;
@@ -1605,9 +1605,9 @@ fn layerPicks(layer: usize, most: usize) usize {
     return most;
 }
 
-/// OPENMX_CHUNK_OVERLAP.
+/// PERMALLOY_CHUNK_OVERLAP.
 fn overlaps() bool {
-    return knob("OPENMX_CHUNK_OVERLAP") != null and !turnedOff("OPENMX_CHUNK_OVERLAP");
+    return knob("PERMALLOY_CHUNK_OVERLAP") != null and !turnedOff("PERMALLOY_CHUNK_OVERLAP");
 }
 
 /// Whether a knob is set to 0.
@@ -1615,7 +1615,7 @@ fn turnedOff(comptime name: [:0]const u8) bool {
     return if (knob(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
 }
 
-/// OPENMX_DIAG_SKIP: whether `list` (parts of names, by commas) has a part of `name`, "=a" the whole of it; "+a,b" is
+/// PERMALLOY_DIAG_SKIP: whether `list` (parts of names, by commas) has a part of `name`, "=a" the whole of it; "+a,b" is
 /// all but those.
 fn skipped(list: []const u8, name: []const u8) bool {
     const only = list.len > 0 and list[0] == '+';
@@ -1753,7 +1753,7 @@ const RepackCtx = struct {
     }
 };
 
-/// The output head in two stages (OPENMX_SCREEN): every id scored off a copy of the head at 2 bits
+/// The output head in two stages (PERMALLOY_SCREEN): every id scored off a copy of the head at 2 bits
 /// (kernels/mx_coarse.h), then the `keep` best ids again off the file's own rows, over their coarse scores in the
 /// logits. An id the coarse stage puts too low keeps its coarse score.
 const Screen = struct {
@@ -1768,7 +1768,7 @@ const Screen = struct {
     fine: [max_rows]Buf,
     /// The ids the request bans, a count ahead of them (`Model.ban`).
     banned: Buf,
-    /// The coarse stage in fewer dims (OPENMX_SCREEN_FILE).
+    /// The coarse stage in fewer dims (PERMALLOY_SCREEN_FILE).
     low: ?LowScreen = null,
 };
 
@@ -1803,7 +1803,7 @@ const LowScreen = struct {
         return .{ dims * dim * 2, vocab * 4, kernels.Kernels.coarseBytes(dims, vocab) };
     }
 
-    /// The file `named` (OPENMX_SCREEN_FILE) or `screen.proj`, in the kernels' folder. Without the setting, null where that
+    /// The file `named` (PERMALLOY_SCREEN_FILE) or `screen.proj`, in the kernels' folder. Without the setting, null where that
     /// is missing, damaged or made for another pack, the last two with a line: the first stage then reads every dim.
     fn find(md: *const Model, named: ?[]const u8) !?LowScreen {
         return read(md, named orelse "screen.proj") catch |e| {
@@ -1839,7 +1839,7 @@ pub const max_banned = 64;
 
 /// A weight's place, what `Model.dense_halfs` is keyed by: its buffer and offset.
 const HalfKey = struct { buf: usize, off: usize };
-/// A dense weight decoded to halfs once (OPENMX_DENSE_HALF), `buf` from `Model.keepDenseHalfs` on.
+/// A dense weight decoded to halfs once (PERMALLOY_DENSE_HALF), `buf` from `Model.keepDenseHalfs` on.
 const DenseHalf = struct { wt: Weight, buf: ?Buf = null };
 
 /// A weight as the kernels bind it.
@@ -1990,7 +1990,7 @@ const StageJob = struct { md: *Model, from: usize, n: usize };
 /// The first group of 32 rows of a copy at 2 bits that holds specials.
 const special_group = special_from / 32 * 32;
 
-/// The readout of the head's shortlist in two stages (OPENMX_HEAD_SCREEN): its ids scored off `Screen.coarse`, then the
+/// The readout of the head's shortlist in two stages (PERMALLOY_HEAD_SCREEN): its ids scored off `Screen.coarse`, then the
 /// `Model.head_keep` best or fewer off the file's own rows. A draft is drawn from those alone.
 const HeadScreen = struct {
     const most_kept = 256;
@@ -2013,7 +2013,7 @@ const gpu_limit = metal.patience;
 /// How long a request waits for what one before it, which ended in an error, left running: that had its time.
 const drain_limit = 10;
 
-/// OPENMX_FAIL (bench): `<request>:<forward>` pairs, comma-separated: that forward of that request's reply (0 the
+/// PERMALLOY_FAIL (bench): `<request>:<forward>` pairs, comma-separated: that forward of that request's reply (0 the
 /// first) counts as failed, as a command buffer whose status is an error does. `hang` for the forward's end never
 /// coming at the reply's sixth, `end` for the reply's last.
 const Faults = struct {
@@ -2029,7 +2029,7 @@ const Faults = struct {
 
     /// What the reply's next forward is to do; `end`: none comes.
     fn next(f: *Faults, end: bool) Kind {
-        const list = knob("OPENMX_FAIL") orelse return .none;
+        const list = knob("PERMALLOY_FAIL") orelse return .none;
         defer f.forward += 1;
         return of(std.mem.span(list), f.request, f.forward, end);
     }
@@ -2170,7 +2170,7 @@ pub const Model = struct {
     ker: kernels.Kernels,
     /// The mapped shards as buffers, in windows: Metal caps a buffer's length, and a shard may be longer.
     windows: []Window,
-    /// OPENMX_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
+    /// PERMALLOY_REPACK (lossy): the weights quantized again at load (repack.zig), by name, in place of the pack's.
     repacked: std.StringHashMapUnmanaged(Repacked) = .empty,
     /// The weights that run packed (`mxTakes`); null: none.
     mx: ?[]const u8 = null,
@@ -2178,34 +2178,34 @@ pub const Model = struct {
     /// and the time it took, the kernels' compiling included.
     mx_packed: std.AutoHashMapUnmanaged(PackedKey, Buf) = .empty,
     mx_bytes: usize = 0,
-    /// `speed_profile.bank_one`, OPENMX_BANK_ONE (bench).
+    /// `speed_profile.bank_one`, PERMALLOY_BANK_ONE (bench).
     bank_one: bool,
     /// With `bank_one`: the MoE banks that every forward reads packed (`bankOf`), by name; the GPU does not hold
     /// the file's.
     banked: std.StringHashMapUnmanaged(Repacked) = .empty,
     mx_seconds: f64 = 0,
-    /// OPENMX_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
-    /// OPENMX_PICK_NORM the rest weigh 1 in all again.
+    /// PERMALLOY_PICK_MIN (lossy): an expert whose routing weight is under this many 1024ths is left out, and with
+    /// PERMALLOY_PICK_NORM the rest weigh 1 in all again.
     pick_min: usize = 0,
     pick_norm: bool = false,
-    /// OPENMX_TILE, OPENMX_TILE_MIN (bench): the leaves whose matvec runs as `dense_tile`, and from how many rows
+    /// PERMALLOY_TILE, PERMALLOY_TILE_MIN (bench): the leaves whose matvec runs as `dense_tile`, and from how many rows
     /// (`tiles`).
     tile: ?[]const u8 = null,
     tile_min: usize = 1,
-    /// OPENMX_TILE_TM: the rows a tile's multiply takes (8).
+    /// PERMALLOY_TILE_TM: the rows a tile's multiply takes (8).
     tile_tm: usize = tile_rows,
-    /// OPENMX_TILE_LO: a tile's rows twice, the halfs and what they left out.
+    /// PERMALLOY_TILE_LO: a tile's rows twice, the halfs and what they left out.
     tile_lo: bool = false,
-    /// OPENMX_TWICE (bench evidence): leaves (parts of their names, by commas) whose row-family matvec or tile is
+    /// PERMALLOY_TWICE (bench evidence): leaves (parts of their names, by commas) whose row-family matvec or tile is
     /// dispatched a second time, the same inputs to the same output. The output does not change; the extra GPU time
     /// of a forward is what the leaf costs inside the forward (`twice`).
     twice: ?[]const u8 = null,
     /// A decode forward leaves each row's update of GatedDeltaNet's state, not the state after each row (`State.log`).
-    /// The outputs are the same bits. OPENMX_GDN_LAZY=0 (bench) turns it off; in a variant of OPENMX_AB, for its forward. `settle` puts a state together (`copyState`).
+    /// The outputs are the same bits. PERMALLOY_GDN_LAZY=0 (bench) turns it off; in a variant of PERMALLOY_AB, for its forward. `settle` puts a state together (`copyState`).
     gdn_lazy: bool = false,
     settle: ?kernels.Launch = null,
     settle_ctl: ?Buf = null,
-    /// OPENMX_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
+    /// PERMALLOY_ATTN_SPLITS (bench): the threadgroups a (KV head, row) of the decode attention splits its keys among,
     /// 2 to `attn_splits_max`, in place of the count chosen from the GPU's cores (0: that count).
     attn_splits: usize = 0,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
@@ -2223,9 +2223,9 @@ pub const Model = struct {
     read_rows: usize = 0,
     embd: gguf.Tensor,
     scratch: Scratch,
-    /// What the MTP head's rows of a decode forward work in when they run beside the output's readout (OPENMX_ASIDE).
+    /// What the MTP head's rows of a decode forward work in when they run beside the output's readout (PERMALLOY_ASIDE).
     aside: ?Scratch = null,
-    /// OPENMX_CHUNK_OVERLAP (bench): a second buffer beside `Scratch.wh`, for a chunk's next weight to be decoded while
+    /// PERMALLOY_CHUNK_OVERLAP (bench): a second buffer beside `Scratch.wh`, for a chunk's next weight to be decoded while
     /// the one before it is multiplied (`Builder.halfsOf`). Made with the first program that asks for it.
     wh_other: ?Buf = null,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
@@ -2247,7 +2247,7 @@ pub const Model = struct {
     ngram_rows: []u64,
     /// The copies of a forward's n-gram rows, under way on other threads while the forward is encoded and its first
     /// steps run (`run` waits for them before it commits the step that reads them, `Step.staged`), and how many rows.
-    /// OPENMX_STAGE_SERIAL (bench): copied before the forward is encoded.
+    /// PERMALLOY_STAGE_SERIAL (bench): copied before the forward is encoded.
     staging: os.Group = .{},
     stage_jobs: [2 * slots]StageJob = undefined,
     stage_count: usize = 0,
@@ -2258,20 +2258,20 @@ pub const Model = struct {
     ahead_n: usize = 0,
     stage_serial: bool = false,
     /// The tokens a prompt goes on with behind the chunk forward to come: the pages of their n-gram rows are read from
-    /// the disk while the GPU runs that chunk (`readAhead`), not once it is done. OPENMX_NGRAM_AHEAD=0 (bench): not.
+    /// the disk while the GPU runs that chunk (`readAhead`), not once it is done. PERMALLOY_NGRAM_AHEAD=0 (bench): not.
     to_come: struct { past: []const u32 = &.{}, ids: []const u32 = &.{} } = .{},
     reading: os.Group = .{},
     /// Its rows' places in the table, made with the first prompt of more than one chunk.
     ahead_rows: []u64 = &.{},
     ahead_count: usize = 0,
-    /// OPENMX_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
+    /// PERMALLOY_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
     /// buffer of its own, and the forwards counted.
     profile: ?[Program.count]std.StringArrayHashMapUnmanaged(Timing) = null,
     /// Drafts copied from the text where it repeats (`--no-copy`: none; with `--no-mtp`, no drafting at all).
     copy_drafts: bool = true,
     forwards: [Program.count]usize = @splat(0),
     /// The MTP head drafts over the output's ids below this and the specials only (0: over every id): the output
-    /// projection is most of a draft's time. OPENMX_DRAFT_SHORT=<n> sets it, 0 turns it off.
+    /// projection is most of a draft's time. PERMALLOY_DRAFT_SHORT=<n> sets it, 0 turns it off.
     draft_below: usize = 0,
     /// The shortlist's ids where the trained head's file names them, by how often texts use them: `draft_below` of
     /// them, rising. An id says how early the tokenizer made a token, not how common it is: of the chance this model
@@ -2280,52 +2280,52 @@ pub const Model = struct {
     draft_listed: std.DynamicBitSetUnmanaged = .{},
     /// The shortlist also holds the ids at or above `draft_below` that the conversation has (`State.far`), up to
     /// this many (0: none): a reply's rare tokens are mostly ones its conversation has already (a name, a path),
-    /// so `draft_below` can be lower for the same drafts. OPENMX_DRAFT_SEEN=<n> sets it.
+    /// so `draft_below` can be lower for the same drafts. PERMALLOY_DRAFT_SEEN=<n> sets it.
     draft_seen: usize = 0,
     /// The steps in tokens in which a conversation's per-token histories grow (`State.setRoom`; 0: every slot has the
     /// whole context's from the load on), and the room over the need that a slot keeps rather than give back.
-    /// OPENMX_ROOM_STEP (bench).
+    /// PERMALLOY_ROOM_STEP (bench).
     room_step: usize = default_room_step,
     room_slack: usize = 4 * default_room_step,
     /// With `draft_seen`: the head drafts over every id once more than this many ids were new to the conversation
-    /// in its last `short_window` tokens (`far_news` or more: never). OPENMX_SEEN_FAR=<n> sets it.
+    /// in its last `short_window` tokens (`far_news` or more: never). PERMALLOY_SEEN_FAR=<n> sets it.
     seen_far: usize = short_far,
-    /// OPENMX_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
+    /// PERMALLOY_QOS=ui: the thread that runs forwards asks for the user-interactive QoS class (else it keeps its own).
     qos: bool = false,
-    /// OPENMX_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
+    /// PERMALLOY_SPIN: wait for a trunk forward by polling too (see `metal.Commands.spin`); a draft always is.
     done: metal.Event,
     /// The end of a decode forward and of a draft is polled on `done`, not slept for or read off the status: by 0.06 ms
-    /// sooner. OPENMX_WAKE.
+    /// sooner. PERMALLOY_WAKE.
     wake: bool = false,
-    /// What keeps the GPU busy between two forwards (`commitAwake`). OPENMX_AWAKE.
+    /// What keeps the GPU busy between two forwards (`commitAwake`). PERMALLOY_AWAKE.
     awake: ?Awake = null,
     /// The forwards' and drafts' command buffers whose status is not read yet (`confirm`).
     behind: Behind(metal.Commands, metal.hostSeconds) = .{},
     /// Told while a forward runs that all before it went well: the tokens picked from them may go out.
     settled: ?Settled = null,
-    /// OPENMX_FAIL (bench).
+    /// PERMALLOY_FAIL (bench).
     faults: Faults = .{},
     /// The conversation of the last forward, for a fault at the reply's end.
     last_state: ?*const State = null,
     spin: bool = false,
-    /// OPENMX_STALLS=<ms> (bench, with OPENMX_TIMING): a `stall` line for each forward that waits that many ms or more
+    /// PERMALLOY_STALLS=<ms> (bench, with PERMALLOY_TIMING): a `stall` line for each forward that waits that many ms or more
     /// past its GPU time, with the page-ins and swap-ins of the system and the major faults of this process while
     /// it waited (0: off).
     stall_ms: u64 = 0,
-    /// OPENMX_GPU_CHAIN (bench): a step's drawn drafts are drawn on the GPU, its head passes behind each other with no
+    /// PERMALLOY_GPU_CHAIN (bench): a step's drawn drafts are drawn on the GPU, its head passes behind each other with no
     /// wait of the host between them (`draftChain`); null: off, or no shortlist.
     links: ?Links = null,
     links_kept: ?Links = null,
-    /// OPENMX_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
+    /// PERMALLOY_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
     /// (`whole_head`).
     screen: ?Screen = null,
     /// The next forwards' logits are all exact: a request that reads more than the best of them (`api.Run.readsAll`).
     whole_head: bool = true,
     /// `links` were made: a state keeps the embedding's rows of its own ids for them (`State.far_embd`).
     gpu_chain: bool = false,
-    /// OPENMX_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
+    /// PERMALLOY_EARLY (bench): the steps of a forward committed on their own, first (`default_early_steps`); 0: none.
     early_steps: usize = default_early_steps,
-    /// OPENMX_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
+    /// PERMALLOY_DENSE_HALF (bench): the dense weights that chunk and wide forwards decode to halfs each time are decoded
     /// once in `warm`, by the same kernel, and kept (`dense_halfs`), if they fit the working set.
     dense_half: bool = false,
     /// While `warm` builds the forwards: `collect` lists the weights a forward would decode (`halfOf`), `use` binds
@@ -2335,91 +2335,91 @@ pub const Model = struct {
     /// What the load was fitted to: the room the conversations' states will take once they are made.
     fit: Fit = .{},
     /// How a decode step chooses its draft count (`Policy`). The product build always runs `.fixed`; the bench
-    /// build's OPENMX_POLICY=stepwise selects the other. OPENMX_DRAFTLOG: a line per verified draft of the head
+    /// build's PERMALLOY_POLICY=stepwise selects the other. PERMALLOY_DRAFTLOG: a line per verified draft of the head
     /// (its place, its chance under the head, the head's best chance, whether it came), for the calibration of those
     /// chances.
     policy: Policy = .fixed,
     /// `.fixed`: the rows of a decode forward, its token and its drafts (`--draft-rows`): 2, one draft a step.
     draft_rows: usize = default_draft_rows,
-    /// OPENMX_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
+    /// PERMALLOY_MAX_ROWS (bench): the most rows a decode forward runs, its token and drafts; 0: `slots`.
     max_rows: usize = 0,
-    /// OPENMX_COPY (bench) or the `fast` profile: a forward whose rows are set (OPENMX_ROWS, the profile's `rows`)
+    /// PERMALLOY_COPY (bench) or the `fast` profile: a forward whose rows are set (PERMALLOY_ROWS, the profile's `rows`)
     /// takes its drafts from the text where it repeats and a copy makes more tokens a millisecond than the head's
     /// drafts, as the `.fixed` policy does. Off, such a forward's drafts are all the head's, a pass of it each.
     copy_rows: bool = false,
-    /// OPENMX_COPY_WINDOW (bench) or the profile's: how far back a copied draft's source may lie, in tokens.
+    /// PERMALLOY_COPY_WINDOW (bench) or the profile's: how far back a copied draft's source may lie, in tokens.
     copy_window: usize = default_copy_window,
-    /// OPENMX_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
-    /// chances for them, is under this (0: off). With OPENMX_ROWS as the most rows.
+    /// PERMALLOY_CHAIN (bench): a step makes no more drafts once the chance that those it has all come, by the head's own
+    /// chances for them, is under this (0: off). With PERMALLOY_ROWS as the most rows.
     chain: f32 = 0,
-    /// OPENMX_LEAST (bench): `Pick.least`.
+    /// PERMALLOY_LEAST (bench): `Pick.least`.
     least: f32 = 0,
-    /// OPENMX_ROWS_ADAPT (bench): the set rows (OPENMX_ROWS or the profile's) are the most a decode forward takes;
+    /// PERMALLOY_ROWS_ADAPT (bench): the set rows (PERMALLOY_ROWS or the profile's) are the most a decode forward takes;
     /// the slot fills only as many with the head's drafts as its measured rates and times pay for
-    /// (`state.Slot.next`). Off: every such forward takes the set rows. OPENMX_ROWS_ADAPT=greedy: only while the
-    /// drafts are not drawn (temperature 0, or OPENMX_SPEC=0); any other value: always.
+    /// (`state.Slot.next`). Off: every such forward takes the set rows. PERMALLOY_ROWS_ADAPT=greedy: only while the
+    /// drafts are not drawn (temperature 0, or PERMALLOY_SPEC=0); any other value: always.
     rows_adapt: RowsAdapt = .off,
-    /// With no set rows (the `exact` profile: `exact_profile.copy_max`; OPENMX_COPY_MAX in the bench build), the most
+    /// With no set rows (the `exact` profile: `exact_profile.copy_max`; PERMALLOY_COPY_MAX in the bench build), the most
     /// rows of a forward whose drafts are copied from the text (0: `draft_rows`, as the head's drafts). A copied draft
     /// needs no pass of the head, and every draft is verified.
     copy_max: usize = 0,
-    /// OPENMX_COPY_RESUME (bench): 1, a copy goes on from its source past what the reply changed, put in or left out
+    /// PERMALLOY_COPY_RESUME (bench): 1, a copy goes on from its source past what the reply changed, put in or left out
     /// (`copy.Track`); 2, the changes made are drafted too where the source has the same tokens again. 0: neither.
     copy_resume: u8 = 0,
     /// The tokens that end a turn: the server's, none until it says (`copy.Track`).
     turn_ends: [2]u32 = @splat(std.math.maxInt(u32)),
     draft_log: bool = false,
-    /// Bench evidence dumps, to stderr. OPENMX_TWIN: before each 2-row decode forward, the same token and draft run as
+    /// Bench evidence dumps, to stderr. PERMALLOY_TWIN: before each 2-row decode forward, the same token and draft run as
     /// two 1-row forwards from the same state, and each row's logits are compared bit for bit (`state.Slot.twin`).
-    /// OPENMX_PQLOG: a line per verified draft with p(draft), q(draft), sum min(p, q) and whether it stood
-    /// (`api.Run.next`). OPENMX_SHORTCHECK: each shortlist draft pass is run again over the full head, and the
+    /// PERMALLOY_PQLOG: a line per verified draft with p(draft), q(draft), sum min(p, q) and whether it stood
+    /// (`api.Run.next`). PERMALLOY_SHORTCHECK: each shortlist draft pass is run again over the full head, and the
     /// shortlist's logits and candidates are compared with the full head's at the shortlist's ids (`shortCheck`).
     twin: bool = false,
-    /// OPENMX_AB (`Trial`), and the last forward's GPU time and its time from the first encode to the wake, in ms.
+    /// PERMALLOY_AB (`Trial`), and the last forward's GPU time and its time from the first encode to the wake, in ms.
     trial: ?Trial = null,
-    /// OPENMX_HEAD_SCREEN=<n>: at most `head_keep` places of the shortlist have an exact score; 0: all of them.
+    /// PERMALLOY_HEAD_SCREEN=<n>: at most `head_keep` places of the shortlist have an exact score; 0: all of them.
     head_screen: ?HeadScreen = null,
     head_keep: usize = 0,
     step_trial: ?StepTrial = null,
-    /// OPENMX_HEAD_AB (`HeadTrial`).
+    /// PERMALLOY_HEAD_AB (`HeadTrial`).
     head_trial: ?HeadTrial = null,
     last_gpu: ?f64 = null,
     last_run: f64 = 0,
     pq_log: bool = false,
     short_check: bool = false,
-    /// OPENMX_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
+    /// PERMALLOY_CANDLOG (bench): a line per token picked with the candidates it was picked from (`api.Run.candLog`).
     cand_log: bool = false,
-    /// OPENMX_STREAMDUMP=<fd> (bench; turns the MTP head off): the trunk's streams of every prompt chunk, written to that
+    /// PERMALLOY_STREAMDUMP=<fd> (bench; turns the MTP head off): the trunk's streams of every prompt chunk, written to that
     /// open file descriptor (`dumpStreams`), for training a head offline. -1: off.
     stream_dump: c_int = -1,
-    /// OPENMX_INPUTDUMP=<fd> (bench): every fourth input of a prompt chunk's dense weights, written to that open file
+    /// PERMALLOY_INPUTDUMP=<fd> (bench): every fourth input of a prompt chunk's dense weights, written to that open file
     /// descriptor (`dumpInput`), for rounding those weights offline (tools/dense_weights.py). -1: off.
     input_dump: c_int = -1,
-    /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): OPENMX_SPEC=0 keeps greedy drafts that
+    /// Speculative sampling above temperature 0 (`sample.Sampler.speculate`): PERMALLOY_SPEC=0 keeps greedy drafts that
     /// stand only when the row's own draw gives them.
     speculative: bool = true,
-    /// OPENMX_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
+    /// PERMALLOY_TIMING's reference: the output projection alone, one row, the weight read once (`reference`).
     reference_steps: ?[]const Step = null,
-    /// OPENMX_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
+    /// PERMALLOY_ROWS (benchmarks only): a comma-separated list of row counts the decode forwards run in turn, the token
     /// and the head's drafts (empty: the slot's own plan).
     force_rows: [8]u8 = @splat(0),
     force_count: usize = 0,
     force_at: usize = 0,
-    /// OPENMX_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
+    /// PERMALLOY_SHARE: per layer and decode forward of m rows, how many distinct experts the rows pick, counted on the GPU:
     /// share_counts[m * 64 + distinct].
     share: ?Buf = null,
-    /// OPENMX_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
+    /// PERMALLOY_WIDE (bench) or the speed profile's `wide`: the most rows a wide copy round reads out, the token and the
     /// drafts copied from the text where it repeats (0: no wide rounds). Such a round runs on the chunk family's
     /// kernels (`Program.wide`), each of its last rows read out to logits (`forwardWide`); `state.Slot.next` decides
     /// when. Only where there are matrix units: the output head over the rows is `dense_tile`.
     wide: usize = 0,
-    /// OPENMX_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
+    /// PERMALLOY_WIDE_TM: the rows of a tile of the output head in a wide readout (64): the head's weight is read once a
     /// tile. A row's logits are the same whatever the tile (tests/quants.zig).
     wide_tm: usize = 64,
-    /// OPENMX_MOE_SMALL_TILE (bench): the rows of an expert's tile in a short chunk or a wide round, where an expert
+    /// PERMALLOY_MOE_SMALL_TILE (bench): the rows of an expert's tile in a short chunk or a wide round, where an expert
     /// gets few of the rows: 8, 16, 32 or 64. 0: as `program` picks it (64 with matrix units, else 8).
     moe_small_tile: usize = 0,
-    /// OPENMX_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
+    /// PERMALLOY_WIDE_TWIN (bench evidence): before each wide round, its read-out rows run on the row family from the same
     /// state too, and each row's logits are compared with the wide round's (`state.Slot.wideTwin`).
     wide_twin: bool = false,
     /// A wide readout's control block: its `n` is the rows read out. And where `Program.wide`'s readout starts.
@@ -2436,10 +2436,10 @@ pub const Model = struct {
         var file = try gguf.File.openWithPle(gpa, path, ple);
         errdefer file.deinit();
         var hp = try check(&file);
-        // OPENMX_STREAMDUMP: the head's block would write over the streams it dumps (`Builder.head`).
-        hp.mtp = hp.mtp and mtp and knob("OPENMX_STREAMDUMP") == null;
-        // OPENMX_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
-        if (knob("OPENMX_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
+        // PERMALLOY_STREAMDUMP: the head's block would write over the streams it dumps (`Builder.head`).
+        hp.mtp = hp.mtp and mtp and knob("PERMALLOY_STREAMDUMP") == null;
+        // PERMALLOY_PICKS (lossy): the experts a token takes, fewer than the model was trained with.
+        if (knob("PERMALLOY_PICKS")) |v| hp.picks = @min(hp.picks, std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks);
         try shapes.tensors(&file, hp);
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight").?;
@@ -2474,8 +2474,8 @@ pub const Model = struct {
             .bank_one = tuning.bank_one,
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
-            .profile = if (os.setting("OPENMX_PROFILE") != null) @splat(.empty) else null,
-            .share = if (knob("OPENMX_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
+            .profile = if (os.setting("PERMALLOY_PROFILE") != null) @splat(.empty) else null,
+            .share = if (knob("PERMALLOY_SHARE") != null) try dev.hostBuffer((slots + 1) * 64 * 4) else null,
         };
         if (md.share) |b| @memset(b.bytes(), 0);
         {
@@ -2502,37 +2502,37 @@ pub const Model = struct {
             if (md.draft_below >= special_from) md.draft_below = 0;
             if (md.draft_below == 0) md.draft_seen = 0;
         }
-        if (knob("OPENMX_ROOM_STEP")) |v| {
+        if (knob("PERMALLOY_ROOM_STEP")) |v| {
             const step = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_room_step;
             md.room_step = std.mem.alignForward(usize, step, hp.compress);
             md.room_slack = 4 * md.room_step;
         }
-        md.qos = if (knob("OPENMX_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
-        md.spin = knob("OPENMX_SPIN") != null;
-        if (knob("OPENMX_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
-        md.dense_half = knob("OPENMX_DENSE_HALF") != null;
-        md.stage_serial = knob("OPENMX_STAGE_SERIAL") != null;
-        if (knob("OPENMX_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
-        if (knob("OPENMX_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
-        if (knob("OPENMX_COPY_RESUME")) |v| md.copy_resume = std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
-        md.draft_log = knob("OPENMX_DRAFTLOG") != null;
-        md.twin = knob("OPENMX_TWIN") != null;
+        md.qos = if (knob("PERMALLOY_QOS")) |v| std.mem.eql(u8, std.mem.span(v), "ui") else false;
+        md.spin = knob("PERMALLOY_SPIN") != null;
+        if (knob("PERMALLOY_STALLS")) |v| md.stall_ms = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 0;
+        md.dense_half = knob("PERMALLOY_DENSE_HALF") != null;
+        md.stage_serial = knob("PERMALLOY_STAGE_SERIAL") != null;
+        if (knob("PERMALLOY_EARLY")) |v| md.early_steps = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_early_steps;
+        if (knob("PERMALLOY_MAX_ROWS")) |v| md.max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_ROWS_ADAPT")) |v| md.rows_adapt = if (std.mem.eql(u8, std.mem.span(v), "greedy")) .greedy else .always;
+        if (knob("PERMALLOY_COPY_RESUME")) |v| md.copy_resume = std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_POLICY")) |v| md.policy = std.meta.stringToEnum(Policy, std.mem.span(v)) orelse .fixed;
+        md.draft_log = knob("PERMALLOY_DRAFTLOG") != null;
+        md.twin = knob("PERMALLOY_TWIN") != null;
         md.table_fd = std.c.open(md.file.paths[table.shard], .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        md.read_rows = @max(md.slots, if (knob("OPENMX_READ_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (md.nax) @as(usize, short_read) else 0);
+        md.read_rows = @max(md.slots, if (knob("PERMALLOY_READ_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else if (md.nax) @as(usize, short_read) else 0);
         md.table_seen = try gpa.alloc(u32, os.seenWords(table.data.len));
         @memset(md.table_seen, 0);
-        if (knob("OPENMX_NGRAM_READERS")) |v| md.readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch os.max_readers;
-        if (knob("OPENMX_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
-        if (knob("OPENMX_STEP_AB")) |v| md.step_trial = .{ .variants = try Trial.parse(gpa, std.mem.span(v)) };
-        if (knob("OPENMX_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
-        md.pq_log = knob("OPENMX_PQLOG") != null;
-        md.short_check = knob("OPENMX_SHORTCHECK") != null;
-        md.cand_log = knob("OPENMX_CANDLOG") != null;
-        if (knob("OPENMX_INPUTDUMP")) |v| md.input_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
-        if (knob("OPENMX_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
-        if (knob("OPENMX_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (knob("PERMALLOY_NGRAM_READERS")) |v| md.readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch os.max_readers;
+        if (knob("PERMALLOY_AB")) |v| md.trial = try Trial.init(gpa, std.mem.span(v));
+        if (knob("PERMALLOY_STEP_AB")) |v| md.step_trial = .{ .variants = try Trial.parse(gpa, std.mem.span(v)) };
+        if (knob("PERMALLOY_HEAD_AB")) |v| md.head_trial = try HeadTrial.init(gpa, std.mem.span(v));
+        md.pq_log = knob("PERMALLOY_PQLOG") != null;
+        md.short_check = knob("PERMALLOY_SHORTCHECK") != null;
+        md.cand_log = knob("PERMALLOY_CANDLOG") != null;
+        if (knob("PERMALLOY_INPUTDUMP")) |v| md.input_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("PERMALLOY_STREAMDUMP")) |v| md.stream_dump = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch -1;
+        if (knob("PERMALLOY_SPEC")) |v| md.speculative = !std.mem.eql(u8, std.mem.span(v), "0");
         md.chain = tuning.chain;
         md.least = tuning.least;
         md.copy_rows = tuning.copy_rows;
@@ -2544,15 +2544,15 @@ pub const Model = struct {
         md.tile_min = tuning.tile_min;
         md.mx = tuning.mx;
         md.wide = tuning.wide;
-        if (knob("OPENMX_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
-        if (knob("OPENMX_MOE_SMALL_TILE")) |v| {
+        if (knob("PERMALLOY_WIDE_TM")) |v| md.wide_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.wide_tm;
+        if (knob("PERMALLOY_MOE_SMALL_TILE")) |v| {
             const want = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
             md.moe_small_tile = switch (want) {
                 8, 16, 32, 64 => want,
                 else => 0,
             };
         }
-        md.wide_twin = knob("OPENMX_WIDE_TWIN") != null;
+        md.wide_twin = knob("PERMALLOY_WIDE_TWIN") != null;
         // A tile of 8 to 64 rows, in eights; a round of more rows than a slot drafts, at most `max_wide`.
         md.wide_tm = std.math.clamp(md.wide_tm / 8 * 8, 8, 64);
         if (md.wide != 0) md.wide = std.math.clamp(md.wide, slots + 1, max_wide);
@@ -2561,28 +2561,28 @@ pub const Model = struct {
             md.wide = 0;
         }
         if (md.wide != 0) md.logit_rows = @max(max_rows, (md.wide + md.wide_tm - 1) / md.wide_tm * md.wide_tm);
-        clock.on = os.setting("OPENMX_TIMING") != null;
+        clock.on = os.setting("PERMALLOY_TIMING") != null;
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
         }
-        if (knob("OPENMX_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        md.pick_norm = knob("OPENMX_PICK_NORM") != null;
-        if (knob("OPENMX_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
-        md.tile_lo = knob("OPENMX_TILE_LO") != null;
-        md.gdn_lazy = !turnedOff("OPENMX_GDN_LAZY");
-        if (knob("OPENMX_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        if (knob("OPENMX_TWICE")) |v| md.twice = std.mem.span(v);
+        if (knob("PERMALLOY_PICK_MIN")) |v| md.pick_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        md.pick_norm = knob("PERMALLOY_PICK_NORM") != null;
+        if (knob("PERMALLOY_TILE_TM")) |v| md.tile_tm = std.fmt.parseInt(usize, std.mem.span(v), 10) catch tile_rows;
+        md.tile_lo = knob("PERMALLOY_TILE_LO") != null;
+        md.gdn_lazy = !turnedOff("PERMALLOY_GDN_LAZY");
+        if (knob("PERMALLOY_ATTN_SPLITS")) |v| md.attn_splits = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+        if (knob("PERMALLOY_TWICE")) |v| md.twice = std.mem.span(v);
         loadPhase("the settings", &phase);
         const patch: ?TrainedHead = if (tuning.head_file and md.hp.mtp) try md.trainedHead(path) else null;
         if (tuning.screen != 0) try md.makeScreen(tuning.screen);
         // The file's ids need the two stages, and a shortlist that no setting asks for by its size.
-        if (patch) |p| if (md.draft_below != 0 and md.screen != null and tuning.head_keep != 0 and knob("OPENMX_DRAFT_SHORT") == null) try md.listDrafts(p.ids);
+        if (patch) |p| if (md.draft_below != 0 and md.screen != null and tuning.head_keep != 0 and knob("PERMALLOY_DRAFT_SHORT") == null) try md.listDrafts(p.ids);
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
-        try md.repackWeights(repackSpec(tuning.repack orelse "", knob("OPENMX_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
+        try md.repackWeights(repackSpec(tuning.repack orelse "", knob("PERMALLOY_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
         loadPhase("repack", &phase);
         if (patch) |p| try md.trainedMatrices(p);
-        if (knob("OPENMX_WEIGHTS")) |v| {
+        if (knob("PERMALLOY_WEIGHTS")) |v| {
             var files = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             while (files.next()) |other| try md.otherWeights(other);
         } else if (weights_file) |other| try md.otherWeights(other);
@@ -2591,7 +2591,7 @@ pub const Model = struct {
         loadPhase("params", &phase);
         // Before the context is fitted: what it takes is not free.
         md.wake = tuning.wake;
-        if (tuning.awake != 0 and ((md.nax and md.cores == 20) or knob("OPENMX_AWAKE") != null)) {
+        if (tuning.awake != 0 and ((md.nax and md.cores == 20) or knob("PERMALLOY_AWAKE") != null)) {
             const p = try md.ker.get("keep_awake", &.{.{ .name = "ROUNDS", .value = tuning.awake }});
             try p.check(metal.Arg.mask(2), .{ 1, 1, 1 });
             md.awake = .{ .pipeline = p, .marks = .{ try md.dev.buffer(16), try md.dev.buffer(16) }, .to = try md.dev.buffer(16) };
@@ -2600,7 +2600,7 @@ pub const Model = struct {
         loadPhase("the draft chain's buffers", &phase);
         try md.packWeights();
         loadPhase("pack for the matrix units", &phase);
-        // OPENMX_DENSE_HALF: the context and the chunk leave room for the kept halfs.
+        // PERMALLOY_DENSE_HALF: the context and the chunk leave room for the kept halfs.
         var fitted = fit;
         if (md.dense_half) fitted.extra += md.denseHalfBound();
         const outside = fitted.extra;
@@ -2621,7 +2621,7 @@ pub const Model = struct {
         std.debug.print("n-gram table: {s}\n", .{if (sweep) "read into the file cache in the background" else if (fit.warm_table) "read from disk as needed, the memory does not hold it beside the model" else "read from disk as needed (--no-warm)"});
         if (sweep) {
             // Its rows are copies from memory then.
-            if (knob("OPENMX_NGRAM_READERS") == null) md.readers = 0;
+            if (knob("PERMALLOY_NGRAM_READERS") == null) md.readers = 0;
             (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         }
         return md;
@@ -2683,7 +2683,7 @@ pub const Model = struct {
 
     /// Runs each form the matrix units are to take here once against the plain kernels (src/units.zig). A form that gives
     /// other numbers or does not run turns the units off to the end of the process, but for the packed expert banks: where
-    /// all else passes without them, only they are left, and the GPU holds the file's banks (`bank_one`). OPENMX_NO_UNITS
+    /// all else passes without them, only they are left, and the GPU holds the file's banks (`bank_one`). PERMALLOY_NO_UNITS
     /// (bench): leaves the units.
     fn tryUnits(md: *Model, tuning: Tuning) void {
         if (!md.dev.matrixUnits()) return;
@@ -2695,8 +2695,8 @@ pub const Model = struct {
                 return f.md.unitsDiffer(f.tuning, banks);
             }
         };
-        const fault: UnitsFault = if (knob("OPENMX_NO_UNITS") != null) .{ .units = "OPENMX_NO_UNITS" } else unitsFault(Forms{ .md = md, .tuning = tuning }, md.banksOne());
-        if (os.setting("OPENMX_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
+        const fault: UnitsFault = if (knob("PERMALLOY_NO_UNITS") != null) .{ .units = "PERMALLOY_NO_UNITS" } else unitsFault(Forms{ .md = md, .tuning = tuning }, md.banksOne());
+        if (os.setting("PERMALLOY_TIMING") != null) std.debug.print("timing load: the trial of the matrix units, beside the weights: {d} ms\n", .{(os.nowNs() - from) / std.time.ns_per_ms});
         if (fault.units) |what| {
             std.debug.print("matrix units: a trial against the plain kernels failed ({s}): not used, a prompt is read slower\n", .{what});
             md.dev.leaveUnits();
@@ -2734,7 +2734,7 @@ pub const Model = struct {
             if (!mxTakes(list, leaf, max_rows)) continue;
             var types: [7]quants.GgmlType = undefined;
             const own_head = std.mem.startsWith(u8, name, mtp);
-            const other = !own_head and (weights_file != null or knob("OPENMX_WEIGHTS") != null);
+            const other = !own_head and (weights_file != null or knob("PERMALLOY_WEIGHTS") != null);
             for (typesOf(leaf, t.ty, tuning.repack orelse "", tuning.head_file and hp.mtp and own_head, other, &types)) |ty| {
                 var w = units.Weight{ .ty = ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .data = t.data, .hc = std.mem.startsWith(u8, leaf, "hc_") and std.mem.endsWith(u8, leaf, "_up.weight") };
                 if (!ker.packs(ty, w.k)) continue;
@@ -2819,7 +2819,7 @@ pub const Model = struct {
     /// values), idx (the indexer's projections), out (the output head, the MTP head's shortlist with it), qkv and ssm (linear
     /// attention's two large ones), q and attnout (full attention's query and output). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
-    /// half the bytes for the same outputs. OPENMX_ROUTER_BF16=0 (bench) leaves it.
+    /// half the bytes for the same outputs. PERMALLOY_ROUTER_BF16=0 (bench) leaves it.
     /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
     /// They read few of its rows, and the rare pass over all of them runs off the file's. A list that was `set` holds.
     fn repackSpec(list: []const u8, set: bool, staged: bool) []const u8 {
@@ -2862,7 +2862,7 @@ pub const Model = struct {
             }
         }
         var exact: usize = 0;
-        if (!turnedOff("OPENMX_ROUTER_BF16")) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+        if (!turnedOff("PERMALLOY_ROUTER_BF16")) for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!std.mem.startsWith(u8, name, "blk.") or !std.mem.endsWith(u8, name, ".ffn_gate_inp.weight") or t.ty != .f32) continue;
             if (!md.hp.mtp and std.mem.startsWith(u8, name, mtp)) continue;
             const named = for (starts.items) |s| {
@@ -2890,13 +2890,13 @@ pub const Model = struct {
 
     /// The MTP head trained for the pack at `path`: the file of the pack's name and `.head` beside it. Its matrices stand
     /// in for the pack's from here on, its norms from `trainedNorms` on. Null, with a line that says why, where the file is
-    /// missing, damaged or made for another pack: the pack's own head runs. OPENMX_HEAD_FILE (bench): another file, or 0
+    /// missing, damaged or made for another pack: the pack's own head runs. PERMALLOY_HEAD_FILE (bench): another file, or 0
     /// for the pack's own head.
     fn trainedHead(md: *const Model, path: []const u8) !?TrainedHead {
         var buf_name: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&buf_name, "blk.{d}.", .{md.hp.layers});
         var buf_path: [std.fs.max_path_bytes]u8 = undefined;
-        const file = if (knob("OPENMX_HEAD_FILE")) |v| std.mem.span(v) else try headPath(&buf_path, path);
+        const file = if (knob("PERMALLOY_HEAD_FILE")) |v| std.mem.span(v) else try headPath(&buf_path, path);
         if (std.mem.eql(u8, file, "0")) return null;
         const patch = openHead(md.gpa, file, &md.file.tensors, mtp) catch |e| {
             if (e == error.OutOfMemory) return e;
@@ -2933,7 +2933,7 @@ pub const Model = struct {
         std.debug.print("draft head: the one trained for this pack, {d:.0} MB\n", .{@as(f64, @floatFromInt(total)) / 1e6});
     }
 
-    /// OPENMX_WEIGHTS (bench): files, separated by commas, whose tensors stand in for the pack's: u32 magic ("OWT1"), u32
+    /// PERMALLOY_WEIGHTS (bench): files, separated by commas, whose tensors stand in for the pack's: u32 magic ("OWT1"), u32
     /// count, then a tensor each: u32 bytes of the name, u32 type, u64 bytes of data, the name, the data.
     fn otherWeights(md: *Model, path: []const u8) !void {
         md.putWeights(path) catch |e| {
@@ -3043,9 +3043,9 @@ pub const Model = struct {
         return budget -| md.dev.currentAllocatedSize() -| fit.extra;
     }
 
-    /// OPENMX_FIT_WHOLE (bench): the context and the chunk are fitted to all that the scratch takes.
+    /// PERMALLOY_FIT_WHOLE (bench): the context and the chunk are fitted to all that the scratch takes.
     fn fitsWhole() bool {
-        return knob("OPENMX_FIT_WHOLE") != null;
+        return knob("PERMALLOY_FIT_WHOLE") != null;
     }
 
     fn fitRowBytes() usize {
@@ -3185,18 +3185,18 @@ pub const Model = struct {
         });
     }
 
-    /// OPENMX_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
-    /// OPENMX_TILE_MIN rows (1) up.
+    /// PERMALLOY_TILE: leaves (parts of their names, by commas) whose matvec over `m` rows runs as `dense_tile`, from
+    /// PERMALLOY_TILE_MIN rows (1) up.
     fn tiles(md: *const Model, leaf: []const u8, m: usize) bool {
-        // An OPENMX_AB variant's own list holds for its programs.
-        const list = (if (Trial.active != null) if (knob("OPENMX_TILE")) |v| std.mem.span(v) else md.tile else md.tile) orelse return false;
+        // An PERMALLOY_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("PERMALLOY_TILE")) |v| std.mem.span(v) else md.tile else md.tile) orelse return false;
         if (!md.nax or m < md.tile_min or m << @intFromBool(md.tile_lo) > md.tile_tm) return false;
         var it = std.mem.tokenizeScalar(u8, list, ',');
         while (it.next()) |part| if (std.mem.indexOf(u8, leaf, part) != null) return true;
         return false;
     }
 
-    /// The fewest rows of a forward in which a packed weight took less time than the file's (OPENMX_AB in the running
+    /// The fewest rows of a forward in which a packed weight took less time than the file's (PERMALLOY_AB in the running
     /// model, on 20 cores with matrix units), by parts of leaves; the others stay as they are.
     const mx_from = [_]struct { part: []const u8, rows: usize }{
         .{ .part = "attn_qkv_gate", .rows = 2 }, .{ .part = "shexp", .rows = 2 },
@@ -3205,7 +3205,7 @@ pub const Model = struct {
         .{ .part = "hc_", .rows = 2 },           .{ .part = "eh_proj", .rows = 1 },
     };
 
-    /// OPENMX_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "all": every weight; else parts of
+    /// PERMALLOY_MX: whether the weight `leaf` runs packed in a forward of `m` rows. "all": every weight; else parts of
     /// leaves, separated by commas, where the part "auto" is `mx_from`.
     fn mxTakes(list: []const u8, leaf: []const u8, m: usize) bool {
         if (std.mem.eql(u8, list, "all")) return true;
@@ -3265,8 +3265,8 @@ pub const Model = struct {
 
     /// Whether a forward of `m` rows runs `wt` packed.
     fn packs(md: *const Model, wt: Weight, m: usize) bool {
-        // An OPENMX_AB variant's own list holds for its programs.
-        const list = (if (Trial.active != null) if (knob("OPENMX_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return false;
+        // An PERMALLOY_AB variant's own list holds for its programs.
+        const list = (if (Trial.active != null) if (knob("PERMALLOY_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return false;
         // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
         if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return false;
         return m <= max_rows and mxTakes(list, wt.leaf, m) and md.ker.packs(wt.ty, wt.k);
@@ -3371,13 +3371,13 @@ pub const Model = struct {
         std.debug.print("packed {d} expert banks in place of the file's: {d:.0} MB, {d:.2} s\n", .{ md.banked.count(), @as(f64, @floatFromInt(bytes)) / 1e6, metal.hostSeconds() - start });
     }
 
-    /// OPENMX_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
-    /// (OPENMX_BANK_IQ2: an IQ2 bank), packed at load beside the file's, or null.
+    /// PERMALLOY_BANK (bench): the MoE bank `wt` as kernels/mx_bank.metal reads it in forwards of that many rows and more
+    /// (PERMALLOY_BANK_IQ2: an IQ2 bank), packed at load beside the file's, or null.
     fn bankOf(md: *Model, wt: Weight, m: usize) !?Weight {
         if (wt.banked) return wt;
-        const all = knob("OPENMX_BANK") orelse return null;
+        const all = knob("PERMALLOY_BANK") orelse return null;
         const own = switch (wt.ty) {
-            .iq2_xxs, .iq2_xs, .iq2_s => knob("OPENMX_BANK_IQ2"),
+            .iq2_xxs, .iq2_xs, .iq2_s => knob("PERMALLOY_BANK_IQ2"),
             else => null,
         };
         const from = std.fmt.parseInt(usize, std.mem.span(own orelse all), 10) catch 1;
@@ -3406,7 +3406,7 @@ pub const Model = struct {
         return out;
     }
 
-    /// OPENMX_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
+    /// PERMALLOY_TWICE: whether the weight `prefix` `leaf` ("blk.3." "ssm_out.weight") is one to dispatch twice. A part
     /// that starts with the block names that block's only: "blk.3.ssm_out" one layer's, "ssm_out" every layer's.
     fn twiceOf(md: *const Model, prefix: []const u8, leaf: []const u8) bool {
         const list = md.twice orelse return false;
@@ -3418,7 +3418,7 @@ pub const Model = struct {
         return false;
     }
 
-    /// OPENMX_PACK_OWN: whether `leaf` is the file's own tensor though the load repacked it: "1" for all, else parts of
+    /// PERMALLOY_PACK_OWN: whether `leaf` is the file's own tensor though the load repacked it: "1" for all, else parts of
     /// leaves by commas.
     fn ownWeight(list: ?[*:0]const u8, leaf: []const u8) bool {
         const text = std.mem.span(list orelse return false);
@@ -3459,7 +3459,7 @@ pub const Model = struct {
             try coarsened;
             try cmds.wait();
         }
-        s.low = try LowScreen.find(md, if (knob("OPENMX_SCREEN_FILE")) |n| std.mem.span(n) else null);
+        s.low = try LowScreen.find(md, if (knob("PERMALLOY_SCREEN_FILE")) |n| std.mem.span(n) else null);
         md.screen = s;
         if (s.low) |l| std.debug.print("coarse stage in {d} dims: {d:.0} MB\n", .{ l.dims, @as(f64, @floatFromInt(l.coarse.len())) / 1e6 });
         std.debug.print("output head in two stages: {d:.0} MB for the copy at 2 bits, {d} ids a row scored again, {d:.2} s\n", .{ @as(f64, @floatFromInt(s.coarse.len())) / 1e6, keep, metal.hostSeconds() - start });
@@ -3472,7 +3472,7 @@ pub const Model = struct {
         return md.weight("output.weight") catch md.weight("token_embd.weight");
     }
 
-    /// The weight `name` as the file has it, whatever OPENMX_REPACK made of it.
+    /// The weight `name` as the file has it, whatever PERMALLOY_REPACK made of it.
     fn fileWeight(md: *const Model, name: []const u8) !Weight {
         const t = md.file.tensors.get(name) orelse return error.MissingTensor;
         return md.windowed(name, t);
@@ -3487,7 +3487,7 @@ pub const Model = struct {
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
         if (md.banked.get(key)) |r| return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]), .banked = true };
-        if (md.repacked.get(key)) |r| if (!ownWeight(knob("OPENMX_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
+        if (md.repacked.get(key)) |r| if (!ownWeight(knob("PERMALLOY_PACK_OWN"), leaf)) return .{ .leaf = leaf, .buf = r.buf, .off = r.off, .ty = r.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
         return md.windowed(leaf, t);
     }
 
@@ -3518,13 +3518,13 @@ pub const Model = struct {
         /// The last block was a row family's MoE, whose output the next `streams` sums from its parts.
         moe_y: bool = false,
         steps: std.ArrayList(Step) = .empty,
-        /// OPENMX_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
+        /// PERMALLOY_TILE: the rows (their buffer's key plus their length) `ah` holds as halfs since the last step.
         halved: ?usize = null,
         /// The buffer the next weight is decoded into (`halfsOf`), by turns `Scratch.wh` and `Model.wh_other`.
         other_turn: bool = false,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
-        /// Experts a row's block runs, the best by the router (OPENMX_HEAD_PICKS; else all it picks).
+        /// Experts a row's block runs, the best by the router (PERMALLOY_HEAD_PICKS; else all it picks).
         picks: usize,
         /// A draft's readout over the output's first `short` rows and the specials only (0: every row).
         short: usize = 0,
@@ -3606,7 +3606,7 @@ pub const Model = struct {
                 };
             }
             if (b.md.tiles(wt.leaf, b.m) and !o.list and !o.picks and o.act == .none and o.gate == null and o.pair == null and o.per == 1 and !o.halfs and o.out_off == 0 and wt.k % 64 == 0) {
-                // OPENMX_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
+                // PERMALLOY_TILE: the weight decoded once into a tile, the rows multiplied by the matrix units. The rows
                 // as halfs are made once for the tiles that follow one another on the same rows.
                 const s = &b.md.scratch;
                 const same = if (b.halved) |h| h == x.key() + wt.k else false;
@@ -3628,8 +3628,8 @@ pub const Model = struct {
             if (wt.banked) return error.BankPacked;
             const n = if (o.picks) wt.rows / hp.experts else wt.rows;
             // The rows of all the tokens, which lie behind one another, go through the weight as many at a time as a
-            // matvec takes: it is read once for them, not once for each of a token's rows (OPENMX_PER_ONCE=0).
-            if (o.per > 1 and b.m <= slots and (if (knob("OPENMX_PER_ONCE")) |v| v[0] != '0' else true)) {
+            // matvec takes: it is read once for them, not once for each of a token's rows (PERMALLOY_PER_ONCE=0).
+            if (o.per > 1 and b.m <= slots and (if (knob("PERMALLOY_PER_ONCE")) |v| v[0] != '0' else true)) {
                 const all = b.m * o.per;
                 var at: usize = 0;
                 while (at < all) : (at += max_rows) try b.add(wt.leaf, try b.md.ker.matvec(.{ .ty = wt.ty, .k = wt.k, .n = n, .m = @min(max_rows, all - at) }), &.{
@@ -3687,7 +3687,7 @@ pub const Model = struct {
             try b.again(wt.leaf, out, x);
         }
 
-        /// OPENMX_TWICE: the step just added once more, when `leaf` is listed. Only for a step that writes `out` from
+        /// PERMALLOY_TWICE: the step just added once more, when `leaf` is listed. Only for a step that writes `out` from
         /// inputs it does not write: a matvec's or a tile's output is a plain store (kernels/matvec.metal), so the
         /// second dispatch leaves the same bytes. The conv's matvec, which moves the conv state, is not built here.
         fn again(b: *Builder, leaf: []const u8, out: Buf, x: Buf) !void {
@@ -3899,7 +3899,7 @@ pub const Model = struct {
                 fx(0, s.qkvz), try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, b.ctl),
             });
             const gdn_lanes = gdnLanes(hp);
-            const lazy = md.gdn_lazy and !turnedOff("OPENMX_GDN_LAZY");
+            const lazy = md.gdn_lazy and !turnedOff("PERMALLOY_GDN_LAZY");
             const step_binds = [_]Bind{
                 fx(0, s.qkvz),                         fx(1, s.ba),        try b.param(2, "ssm_a"), try b.param(3, "ssm_dt.bias"),
                 try b.param(4, "ssm_norm.weight"),     sl(5, .gdn, state), fx(6, s.gdn_out),        fx(7, b.ctl),
@@ -3907,7 +3907,7 @@ pub const Model = struct {
             };
             // The base and the log apart (kernels/gdn_rank.metal): 0.05 ms a forward less at 2 rows, 0.14 at 6, nothing at
             // one. The sums go in another order, so not in the exact profile. Nor where the GPU does not hold its threadgroup.
-            const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("OPENMX_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
+            const rank = lazy and b.m >= 2 and hp.dk % 128 == 0 and (if (knob("PERMALLOY_GDN_RANK")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else fast());
             const ranked: ?kernels.Launch = if (rank) try md.ker.gdnRank(hp.nk, hp.nv, hp.dk, qkvz.rows, b.m, hp.gdnState() / 4) else null;
             if (ranked != null and (ranked.?.pipeline.id == null or ranked.?.pipeline.holds(ranked.?.group))) try b.add("gdn_step", ranked.?, &step_binds) else try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes), mac("LAZY", @intFromBool(lazy)), mac("LOG", gdn_log) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, step_binds[0..if (lazy) 9 else 8]);
             try b.linear(try b.w("ssm_out.weight"), s.gdn_out, s.y, .{});
@@ -4025,16 +4025,16 @@ pub const Model = struct {
         }
 
         /// Whether a chunk's pairs go through the packed bank `wt` by kernels/mx_bank_runs.metal: in the programs of short
-        /// chunks and wide rounds. OPENMX_BANK_RUNS (bench): 0, none does; 2, in long chunks too.
+        /// chunks and wide rounds. PERMALLOY_BANK_RUNS (bench): 0, none does; 2, in long chunks too.
         fn byRuns(b: *const Builder, wt: Weight) bool {
-            const v = if (knob("OPENMX_BANK_RUNS")) |v| v[0] else '1';
+            const v = if (knob("PERMALLOY_BANK_RUNS")) |v| v[0] else '1';
             return wt.banked and v != '0' and (b.small or v == '2');
         }
 
-        /// The rows of an expert that a `byRuns` tile takes. OPENMX_BANK_TILE (bench): 32 or 64, which decode an expert
+        /// The rows of an expert that a `byRuns` tile takes. PERMALLOY_BANK_TILE (bench): 32 or 64, which decode an expert
         /// of many rows once for more of them.
         fn bankTile() usize {
-            const v = knob("OPENMX_BANK_TILE") orelse return kernels.MOE_BANK_TILE_ROWS;
+            const v = knob("PERMALLOY_BANK_TILE") orelse return kernels.MOE_BANK_TILE_ROWS;
             const tile = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return kernels.MOE_BANK_TILE_ROWS;
             return if (tile == 32 or tile == 64) tile else kernels.MOE_BANK_TILE_ROWS;
         }
@@ -4136,8 +4136,8 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             std.debug.assert(b.m <= max_rows);
-            // OPENMX_SCREEN_FULL: every dim though there is a file, to compare the two in one load (OPENMX_AB).
-            if (if (knob("OPENMX_SCREEN_FULL") == null) sc.low else null) |l| {
+            // PERMALLOY_SCREEN_FULL: every dim though there is a file, to compare the two in one load (PERMALLOY_AB).
+            if (if (knob("PERMALLOY_SCREEN_FULL") == null) sc.low else null) |l| {
                 try b.add("screen_down", try md.ker.mxMatvec(.{ .ty = .bf16, .k = hp.dim, .n = l.dims, .m = b.m }), &.{ fx(0, l.down), fx(1, s.x), fx(2, l.x) });
                 try b.add("screen_x", try md.ker.coarseX(l.dims, b.m), &.{ fx(0, l.x), fx(1, sc.x) });
                 try b.add("screen_coarse", try md.ker.coarseMatvec(l.dims, hp.vocab, b.m, hp.vocab, true), &.{ fx(0, l.coarse), fx(1, sc.x), fx(2, s.logits), fx(3, sc.most), fx(4, l.bias) });
@@ -4288,8 +4288,8 @@ pub const Model = struct {
         return .{ .name = name, .value = @intCast(value) };
     }
 
-    /// OPENMX_PROFILE: prints where the GPU time of the forwards since the last report went, slowest kernel first.
-    /// OPENMX_STEP_AB: its report (not `timingReport`'s: the timing itself waits for the status of a polled buffer).
+    /// PERMALLOY_PROFILE: prints where the GPU time of the forwards since the last report went, slowest kernel first.
+    /// PERMALLOY_STEP_AB: its report (not `timingReport`'s: the timing itself waits for the status of a polled buffer).
     pub fn report(md: *Model) void {
         if (md.step_trial) |*trial| trial.report(md.gpa) catch {};
         const tables = &(md.profile orelse return);
@@ -4315,7 +4315,7 @@ pub const Model = struct {
         }
     }
 
-    /// OPENMX_TIMING: the request's time by part, then reset.
+    /// PERMALLOY_TIMING: the request's time by part, then reset.
     pub fn timingReport(md: *Model) void {
         if (!clock.on) return;
         const t = &clock;
@@ -4396,9 +4396,9 @@ pub const Model = struct {
         return @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(@max(n, 1)));
     }
 
-    /// OPENMX_TIMING: one line a phase of the load, its wall time since `at` (then moved to now).
+    /// PERMALLOY_TIMING: one line a phase of the load, its wall time since `at` (then moved to now).
     pub fn loadPhase(comptime what: []const u8, at: *u64) void {
-        if (os.setting("OPENMX_TIMING") == null) return;
+        if (os.setting("PERMALLOY_TIMING") == null) return;
         std.debug.print("timing load: " ++ what ++ " {d:.0} ms\n", .{os.msSince(at.*)});
         at.* = os.nowNs();
     }
@@ -4412,12 +4412,12 @@ pub const Model = struct {
         if (md.links != null and (try md.program(.chain_short)).len >= link_steps) md.links = null;
     }
 
-    /// OPENMX_TURNS (bench): the settings a reply runs under, by turns, a letter each: `s` rows staged before the
+    /// PERMALLOY_TURNS (bench): the settings a reply runs under, by turns, a letter each: `s` rows staged before the
     /// forward is encoded, `a` beside it, `g` drafts drawn on the GPU too, `w` with the trunk
-    /// waited for by polling too, `r` as `g` under OPENMX_CHAIN=0.65 and OPENMX_LEAST=0.3,
-    /// a digit as `g` under that many tenths of OPENMX_CHAIN. Replies of one load compare better than two loads.
+    /// waited for by polling too, `r` as `g` under PERMALLOY_CHAIN=0.65 and PERMALLOY_LEAST=0.3,
+    /// a digit as `g` under that many tenths of PERMALLOY_CHAIN. Replies of one load compare better than two loads.
     pub fn takeTurn(md: *Model, reply: usize) void {
-        const list = std.mem.span(knob("OPENMX_TURNS") orelse return);
+        const list = std.mem.span(knob("PERMALLOY_TURNS") orelse return);
         if (list.len == 0) return;
         const c = list[reply % list.len];
         const cut: ?f32 = if (std.ascii.isDigit(c)) @as(f32, @floatFromInt(c - '0')) / 10 else null;
@@ -4434,7 +4434,7 @@ pub const Model = struct {
         std.debug.print("turn {c}\n", .{c});
     }
 
-    /// OPENMX_GPU_CHAIN: what `draftChain` works in.
+    /// PERMALLOY_GPU_CHAIN: what `draftChain` works in.
     pub fn makeLinks(md: *Model) !void {
         if (!md.hp.mtp or md.draft_below == 0) return;
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
@@ -4696,7 +4696,7 @@ pub const Model = struct {
         return made;
     }
 
-    /// OPENMX_SHORTCHECK (bench) where the drafts are drawn on the GPU: what the first pass of a run left (`d`, by `o`)
+    /// PERMALLOY_SHORTCHECK (bench) where the drafts are drawn on the GPU: what the first pass of a run left (`d`, by `o`)
     /// against the full head's pass on the same state. Prints `chaincheck <candidates> <1 if they are the full head's best
     /// of the shortlist's ids, best first, the lower id on a tie> <the widest gap of a chance's logarithm> <the largest
     /// chance of one that is missing>`.
@@ -4726,7 +4726,7 @@ pub const Model = struct {
         std.debug.print("chaincheck {d} {d} {e:.2} {e:.2}\n", .{ d.n, @intFromBool(same), worst, missing });
     }
 
-    /// OPENMX_HEAD_AB: the head's first pass behind `token`, plain and under each variant.
+    /// PERMALLOY_HEAD_AB: the head's first pass behind `token`, plain and under each variant.
     fn runHeadTrial(md: *Model, st: *State, token: u32) !void {
         const t = &md.head_trial.?;
         const timed = clock.on;
@@ -4749,8 +4749,8 @@ pub const Model = struct {
             if (v != 0) {
                 Trial.active = t.variants[v - 1];
                 std.mem.swap([Program.count]?[]const Step, &md.programs, &t.programs[v - 1]);
-                if (knob("OPENMX_DRAFT_SHORT")) |text| md.draft_below = @min(below, std.fmt.parseInt(usize, std.mem.span(text), 10) catch below);
-                if (keep != 0) if (knob("OPENMX_HEAD_SCREEN")) |text| {
+                if (knob("PERMALLOY_DRAFT_SHORT")) |text| md.draft_below = @min(below, std.fmt.parseInt(usize, std.mem.span(text), 10) catch below);
+                if (keep != 0) if (knob("PERMALLOY_HEAD_SCREEN")) |text| {
                     md.head_keep = @min(HeadScreen.most_kept, std.fmt.parseInt(usize, std.mem.span(text), 10) catch keep);
                 };
             }
@@ -4807,7 +4807,7 @@ pub const Model = struct {
         };
     }
 
-    /// OPENMX_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
+    /// PERMALLOY_DENSE_HALF: the weights `buildAll` listed, decoded to halfs now by the kernel the forwards ran
     /// (`dequantHalf`, so the halfs are the same bits), then the forwards built again to read them. If they do not
     /// fit the working set, the forwards stay as built and decode as before.
     fn keepDenseHalfs(md: *Model) !void {
@@ -4857,7 +4857,7 @@ pub const Model = struct {
         return bytes;
     }
 
-    /// The kept halfs of `wt` for a chunk or wide forward's matrix units (OPENMX_DENSE_HALF), else null: the
+    /// The kept halfs of `wt` for a chunk or wide forward's matrix units (PERMALLOY_DENSE_HALF), else null: the
     /// forward decodes it into the scratch each time. While collecting, it lists `wt` and gives null.
     fn halfOf(md: *Model, wt: Weight) !?Buf {
         switch (md.halfs_mode) {
@@ -4878,7 +4878,7 @@ pub const Model = struct {
         const s = &md.scratch;
         const small = which == .chunk_small or which == .wide;
         const tile: usize = if (small and md.moe_small_tile != 0) md.moe_small_tile else if (md.nax) (if (small) kernels.MOE_TILE_ROWS else kernels.moeLongRows()) else if (small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
-        const off_packed = if (knob("OPENMX_WIDE_PACKED")) |v| v[0] -| '0' else if (fast()) speed_profile.wide_packed else 0;
+        const off_packed = if (knob("PERMALLOY_WIDE_PACKED")) |v| v[0] -| '0' else if (fast()) speed_profile.wide_packed else 0;
         const packed_before = md.mx_bytes;
         defer md.packReport(packed_before);
         if (which.chunked() and overlaps() and md.wh_other == null) md.wh_other = try md.dev.buffer(s.wh.len());
@@ -4890,7 +4890,7 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             if (which == .draft_short or which == .chain_short) b.short = md.draft_below;
-            if (knob("OPENMX_HEAD_PICKS")) |v| b.picks = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks, 1, hp.picks);
+            if (knob("PERMALLOY_HEAD_PICKS")) |v| b.picks = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch hp.picks, 1, hp.picks);
             try b.head(true, if (which == .draft or which == .draft_short) sl(2, .hist, last) else fx(2, s.h));
             markWaits(b.steps.items);
             md.programs[@backingInt(which)] = try b.steps.toOwnedSlice(md.gpa);
@@ -4931,7 +4931,7 @@ pub const Model = struct {
             // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
             // output does: none is waiting there.
             try b.streams(true, null);
-            // Nothing but the readout needs them without the MTP head (or OPENMX_STREAMDUMP, which writes them out).
+            // Nothing but the readout needs them without the MTP head (or PERMALLOY_STREAMDUMP, which writes them out).
             if (!hp.mtp and md.stream_dump < 0) b.last().when = .logits;
             const from = b.steps.items.len;
             try b.kernel("last_row", &.{mac("XS", hp.hc * hp.dim)}, .{ (hp.hc * hp.dim + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.h), fx(1, s.y), fx(2, b.ctl) });
@@ -4949,8 +4949,8 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             const head_from = b.steps.items.len;
-            // OPENMX_ASIDE: beside the whole readout, none of which then waits for a step of the head's.
-            const aside = !which.chunked() and md.aside != null and (if (knob("OPENMX_ASIDE")) |v| v[0] != '0' else aside_default);
+            // PERMALLOY_ASIDE: beside the whole readout, none of which then waits for a step of the head's.
+            const aside = !which.chunked() and md.aside != null and (if (knob("PERMALLOY_ASIDE")) |v| v[0] != '0' else aside_default);
             if (aside) b.own = &md.aside.?;
             try b.head(false, sl(2, .hist, last));
             b.own = null;
@@ -5063,7 +5063,7 @@ pub const Model = struct {
             md.wide_ctl.as(u32)[1] = @intCast(out);
             md.dev.publish(md.wide_ctl, 0, @offsetOf(Ctl, "ids"));
         }
-        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("OPENMX_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids);
+        if (md.trial != null and (ids.len <= md.slots or (out == 0 and knob("PERMALLOY_AB_CHUNK") != null))) try md.runTrial(which, st, pos, ids);
         // A dumped chunk is read out too: its last row's candidates go with it, so a reader can check the streams.
         const dumped = bench and md.stream_dump >= 0 and which.chunked() and out == 0;
         try md.run(which, st, pos, ids.len, logits or dumped, out);
@@ -5078,7 +5078,7 @@ pub const Model = struct {
         if (which.chunked()) st.stands(0) else st.logged(ctl, @intCast(ids.len));
     }
 
-    /// OPENMX_STREAMDUMP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("SDP1"), u32 n,
+    /// PERMALLOY_STREAMDUMP (bench): a record of the chunk just run over `ids` at place `pos`: u32 magic ("SDP1"), u32 n,
     /// u32 pos, u32 ids[n], then the streams the last block left, f16 [n][hc * dim], before the output's own read, then
     /// the last row as the engine read it out: f32 log-sum-exp and `sample_cands` pairs (u32 id, f32 logit), best first.
     /// The readout of the last dumped streams must give these logits.
@@ -5104,7 +5104,7 @@ pub const Model = struct {
     /// What a dense weight's step read: its rows, their width, and whether they are halfs.
     const Input = struct { buf: Buf, width: usize, half: bool };
 
-    /// OPENMX_INPUTDUMP (bench): the input of the chunk step `name` that is written out once the step is done, or null.
+    /// PERMALLOY_INPUTDUMP (bench): the input of the chunk step `name` that is written out once the step is done, or null.
     fn inputOf(md: *const Model, name: []const u8) ?Input {
         const hp = md.hp;
         const s = &md.scratch;
@@ -5141,7 +5141,7 @@ pub const Model = struct {
         }
     }
 
-    /// OPENMX_AB: a forward plain and under each variant, in a random order, each from the same state. It
+    /// PERMALLOY_AB: a forward plain and under each variant, in a random order, each from the same state. It
     /// leaves the state as it found it for the forward that counts.
     fn runTrial(md: *Model, which: Program, st: *const State, pos: usize, ids: []const u32) !void {
         const n = ids.len;
@@ -5190,7 +5190,7 @@ pub const Model = struct {
                 Trial.active = null;
             };
             // A variant without the log starts from the state put together.
-            if (waits and turnedOff("OPENMX_GDN_LAZY")) md.copyRecurrent(cur, t.from_whole.?);
+            if (waits and turnedOff("PERMALLOY_GDN_LAZY")) md.copyRecurrent(cur, t.from_whole.?);
             try md.run(which, st, pos, n, true, 0);
             if (waits) {
                 md.copyRecurrent(st.recurrent(md, st.base), t.from_base.?);
@@ -5260,7 +5260,7 @@ pub const Model = struct {
         return n;
     }
 
-    /// OPENMX_SHORTCHECK (bench): the shortlist pass just run for `token` against the full head's pass on the same
+    /// PERMALLOY_SHORTCHECK (bench): the shortlist pass just run for `token` against the full head's pass on the same
     /// state. Prints `shortcheck <ahead> <candidates same: 0/1> <shortlist ids whose logit differs> <max |diff|>`:
     /// the shortlist's logits must be the full head's logits at the shortlist's ids, and `cands` (the shortlist's best)
     /// the full head's best among those ids, best first, the lower id on a tie.
@@ -5429,7 +5429,7 @@ pub const Model = struct {
 
     /// Whether the end of a forward is polled (`wake`).
     fn wakes(md: *const Model) bool {
-        return if (knob("OPENMX_WAKE")) |v| v[0] != '0' else md.wake;
+        return if (knob("PERMALLOY_WAKE")) |v| v[0] != '0' else md.wake;
     }
 
     /// Behind `cmds`, the last of a decode forward or a chain of drafts, about to be committed: some 0.4 ms of one
@@ -5459,7 +5459,7 @@ pub const Model = struct {
     /// same mark, still runs: the command buffer would wait for it. If that work keeps failing (`Awake.ended`), never again.
     fn awakeNow(md: *Model) bool {
         const a = if (md.awake) |*a| a else return false;
-        if (turnedOff("OPENMX_AWAKE")) return false;
+        if (turnedOff("PERMALLOY_AWAKE")) return false;
         const last = a.last[a.turn] orelse return true;
         if (!last.over()) return false;
         a.last[a.turn] = null;
@@ -5524,21 +5524,21 @@ pub const Model = struct {
         var cmds = md.dev.concurrent();
         // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
         var wait = false;
-        // Bench ablations, which break the output: OPENMX_DIAG_SKIP leaves out trunk steps by name (`skipped`),
-        // OPENMX_DIAG_NOWAIT the trunk's barriers ("1"), or those ahead of the steps so named.
-        const skip: ?[]const u8 = if (knob("OPENMX_DIAG_SKIP")) |v| std.mem.span(v) else null;
-        // OPENMX_WHOLE_HEAD (bench): the head over every id where OPENMX_SCREEN would run its two stages.
-        const whole_head = md.screen == null or md.whole_head or knob("OPENMX_WHOLE_HEAD") != null;
+        // Bench ablations, which break the output: PERMALLOY_DIAG_SKIP leaves out trunk steps by name (`skipped`),
+        // PERMALLOY_DIAG_NOWAIT the trunk's barriers ("1"), or those ahead of the steps so named.
+        const skip: ?[]const u8 = if (knob("PERMALLOY_DIAG_SKIP")) |v| std.mem.span(v) else null;
+        // PERMALLOY_WHOLE_HEAD (bench): the head over every id where PERMALLOY_SCREEN would run its two stages.
+        const whole_head = md.screen == null or md.whole_head or knob("PERMALLOY_WHOLE_HEAD") != null;
         const bans = !whole_head and md.screen.?.banned.as(u32)[0] != 0;
-        const nowait: ?[]const u8 = if (knob("OPENMX_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
+        const nowait: ?[]const u8 = if (knob("PERMALLOY_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
         var first_at: usize = 0;
         var middle: ?metal.Commands = null;
-        const middle_steps: usize = if (knob("OPENMX_MIDDLE")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_middle_steps else default_middle_steps;
+        const middle_steps: usize = if (knob("PERMALLOY_MIDDLE")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_middle_steps else default_middle_steps;
         // Where the end is polled, all but the last steps: this thread sleeps until those begin.
         var most: ?metal.Commands = null;
         const polled = n <= slots and !which.chunked() and md.profile == null and md.wakes();
-        // OPENMX_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
+        // PERMALLOY_TIMING: a wide round's readout in a command buffer of its own, for its GPU time.
         var trunk: ?metal.Commands = null;
         var bound: Binder = .{};
         // The steps ahead of the first that reads the n-gram rows go first, while the rows are still being copied.
@@ -5653,8 +5653,8 @@ pub const Model = struct {
         }
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
         // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes (M5
-        // Pro, OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
-        // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
+        // Pro, PERMALLOY_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
+        // wait sleeps unless PERMALLOY_SPIN: polling saves it 0.03 ms of 15.
         if (counted) |at| {
             // Asleep until the last but one buffer is done, then polling: a core for a millisecond, not for the whole
             // forward. (A nap by the clock overslept by more than that.)
@@ -5751,7 +5751,7 @@ pub const Model = struct {
         md.forwards[@backingInt(which)] += 1;
     }
 
-    /// OPENMX_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read
+    /// PERMALLOY_TIMING: a reference for the GPU's state between requests: the output projection of one row (417 MB read
     /// once, memory bound, as a decode forward is), five times, its GPU time each and the median, and this thread's
     /// QoS class. A slow period (clocks, heat, another GPU client) shows here, apart from any change to the code.
     fn reference(md: *Model) !void {
@@ -5788,7 +5788,7 @@ pub const Model = struct {
         return metal.hostSeconds() * 1000;
     }
 
-    /// OPENMX_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
+    /// PERMALLOY_ROWS: the rows of the next decode forward, 0 for the slot's own plan.
     pub fn forcedRows(md: *Model) usize {
         if (md.force_count == 0) return 0;
         defer md.force_at += 1;
@@ -5927,7 +5927,7 @@ pub const Model = struct {
             }.work;
             // In parallel even for a decode step's 16 rows: a row is a random page of a table far larger than the
             // file cache, mostly a disk read (some 70 us), and reads issued together overlap; a queue's workers wake
-            // in a few microseconds (OPENMX_TIMING: 1.15 ms a decode step one row after another).
+            // in a few microseconds (PERMALLOY_TIMING: 1.15 ms a decode step one row after another).
             os.parallelFor(count * hp.ple_heads, &ctx, row);
         } else if (md.table_fd >= 0 and md.readers != 0) {
             const heads = count * hp.ple_heads;
@@ -5967,7 +5967,7 @@ pub const Model = struct {
     /// them. Rows that were not in it kept the GPU idle for 180 to 220 ms a chunk of 4100 to 6100 tokens on an M5 Pro.
     fn readAhead(md: *Model) !void {
         const ids = md.to_come.ids;
-        if (ids.len == 0 or md.table_fd < 0 or md.readers == 0 or md.stage_serial or turnedOff("OPENMX_NGRAM_AHEAD")) return;
+        if (ids.len == 0 or md.table_fd < 0 or md.readers == 0 or md.stage_serial or turnedOff("PERMALLOY_NGRAM_AHEAD")) return;
         // The last one's rows are read by now, as a rule: they were the rows of the chunk that runs.
         md.reading.wait();
         const heads = md.hp.ple_heads;
@@ -6187,12 +6187,12 @@ test "the profile's repacked output head is not made where the heads run in two 
     try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec("out=q4_1", true, true));
 }
 
-test "in the bench build a knob that is set wins over the fast profile, and OPENMX_ROWS replaces the profile's rows; the product build reads none" {
+test "in the bench build a knob that is set wins over the fast profile, and PERMALLOY_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const names = [_][*:0]const u8{ "OPENMX_ROWS", "OPENMX_TILE", "OPENMX_REPACK", "OPENMX_CHAIN", "OPENMX_DRAFT_SHORT", "OPENMX_WIDE", "OPENMX_COPY_MAX", "OPENMX_LEAST", "OPENMX_GPU_CHAIN", "OPENMX_SCREEN", "OPENMX_HEAD_SCREEN" };
+    const names = [_][*:0]const u8{ "PERMALLOY_ROWS", "PERMALLOY_TILE", "PERMALLOY_REPACK", "PERMALLOY_CHAIN", "PERMALLOY_DRAFT_SHORT", "PERMALLOY_WIDE", "PERMALLOY_COPY_MAX", "PERMALLOY_LEAST", "PERMALLOY_GPU_CHAIN", "PERMALLOY_SCREEN", "PERMALLOY_HEAD_SCREEN" };
     for (names) |n| _ = c.unsetenv(n);
     defer for (names) |n| {
         _ = c.unsetenv(n);
@@ -6217,21 +6217,21 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     // Copied drafts past the draft rows are the exact profile's; fast sets its own rows.
     try std.testing.expectEqual(@as(usize, 0), plain.copy_max);
 
-    _ = c.setenv("OPENMX_ROWS", "2,3", 1);
-    _ = c.setenv("OPENMX_TILE", "ffn_down", 1);
-    _ = c.setenv("OPENMX_REPACK", "out=q8_0", 1);
-    _ = c.setenv("OPENMX_CHAIN", "0", 1);
-    _ = c.setenv("OPENMX_LEAST", "0", 1);
-    _ = c.setenv("OPENMX_GPU_CHAIN", "0", 1);
-    _ = c.setenv("OPENMX_SCREEN", "0", 1);
-    _ = c.setenv("OPENMX_HEAD_SCREEN", "64", 1);
-    _ = c.setenv("OPENMX_DRAFT_SHORT", "0", 1);
-    _ = c.setenv("OPENMX_WIDE", "0", 1);
+    _ = c.setenv("PERMALLOY_ROWS", "2,3", 1);
+    _ = c.setenv("PERMALLOY_TILE", "ffn_down", 1);
+    _ = c.setenv("PERMALLOY_REPACK", "out=q8_0", 1);
+    _ = c.setenv("PERMALLOY_CHAIN", "0", 1);
+    _ = c.setenv("PERMALLOY_LEAST", "0", 1);
+    _ = c.setenv("PERMALLOY_GPU_CHAIN", "0", 1);
+    _ = c.setenv("PERMALLOY_SCREEN", "0", 1);
+    _ = c.setenv("PERMALLOY_HEAD_SCREEN", "64", 1);
+    _ = c.setenv("PERMALLOY_DRAFT_SHORT", "0", 1);
+    _ = c.setenv("PERMALLOY_WIDE", "0", 1);
     const set = Tuning.resolve();
     if (!bench) {
         // The product build: the same settings as with no knob set.
         try std.testing.expectEqualDeep(plain, set);
-        try std.testing.expect(knob("OPENMX_ROWS") == null);
+        try std.testing.expect(knob("PERMALLOY_ROWS") == null);
         return;
     }
     try std.testing.expectEqual(@as(usize, 2), set.force_count);
@@ -6259,11 +6259,11 @@ test "in the bench build a knob that is set wins over the fast profile, and OPEN
     // No bit of the output hangs on these: on in both.
     try std.testing.expect(exact.wake and plain.wake);
     try std.testing.expectEqual(plain.awake, exact.awake);
-    _ = c.setenv("OPENMX_COPY_MAX", "0", 1);
+    _ = c.setenv("PERMALLOY_COPY_MAX", "0", 1);
     try std.testing.expectEqual(@as(usize, 0), Tuning.resolve().copy_max);
 }
 
-test "OPENMX_FAIL names a reply's forward, its sixth to hang, or its end" {
+test "PERMALLOY_FAIL names a reply's forward, its sixth to hang, or its end" {
     const list = "2:3,4:end,5:hang";
     try std.testing.expectEqual(Faults.Kind.fail, Faults.of(list, 2, 3, false));
     try std.testing.expectEqual(Faults.Kind.none, Faults.of(list, 2, 4, false));
@@ -6274,7 +6274,7 @@ test "OPENMX_FAIL names a reply's forward, its sixth to hang, or its end" {
     try std.testing.expectEqual(Faults.Kind.hang, Faults.of(list, 5, 5, false));
 }
 
-test "OPENMX_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {
+test "PERMALLOY_TWICE names leaves by parts of their names, and one layer's when the part starts with its block" {
     var md: Model = undefined;
     md.twice = null;
     try std.testing.expect(!md.twiceOf("", "output.weight"));
@@ -6591,7 +6591,7 @@ test "a chunk's dequants that take turns in two buffers run beside the product b
     for (two, [_]bool{ false, false, true, true, false, true }) |s, wait| try std.testing.expectEqual(wait, s.wait);
 }
 
-test "OPENMX_MX: which weights run packed, by leaf and rows" {
+test "PERMALLOY_MX: which weights run packed, by leaf and rows" {
     try std.testing.expect(Model.mxTakes("auto", "attn_qkv_gate.weight", 2));
     try std.testing.expect(!Model.mxTakes("auto", "hc_ffn_up.weight", 1));
     try std.testing.expect(Model.mxTakes("auto", "nextn.eh_proj.weight", 1));
@@ -6657,7 +6657,7 @@ test "the types a weight may run as: the file's, a router of floats as bf16, wha
     try std.testing.expectEqualSlices(quants.GgmlType, &.{ .q6_k, .i4s, .q8_0 }, Model.typesOf("attn_q.weight", .q6_k, "out=q4_1", false, true, &types));
 }
 
-test "OPENMX_PACK_OWN: every repacked weight's own tensor, or those named" {
+test "PERMALLOY_PACK_OWN: every repacked weight's own tensor, or those named" {
     try std.testing.expect(!Model.ownWeight(null, "output.weight"));
     try std.testing.expect(Model.ownWeight("1", "output.weight"));
     try std.testing.expect(Model.ownWeight("hc_,shexp", "hc_ffn_up.weight"));
@@ -6692,7 +6692,7 @@ test "a trial leaves out the pairs of which either forward had no GPU stamps, an
     try std.testing.expectEqualSlices(HeadTrial.Sample, &.{.{ .variant = 0, .base = 1.25, .ms = 1.5 }}, samples.items);
 }
 
-test "OPENMX_AB's divergence: none for a shifted row, the closed form for two tokens" {
+test "PERMALLOY_AB's divergence: none for a shifted row, the closed form for two tokens" {
     const same = Trial.divergence(&.{ 1, 2, 3 }, &.{ 11, 12, 13 });
     try std.testing.expectApproxEqAbs(@as(f64, 0), same.kl, 1e-12);
     try std.testing.expect(same.same_best);
@@ -6701,7 +6701,7 @@ test "OPENMX_AB's divergence: none for a shifted row, the closed form for two to
     try std.testing.expectApproxEqAbs(0.5 * @log(4.0 / 3.0), far.kl, 1e-6);
 }
 
-test "OPENMX_HEAD_AB's price of a draft: what top_p and top_k leave of a row, and the chance that a draw from one row stands against another" {
+test "PERMALLOY_HEAD_AB's price of a draft: what top_p and top_k leave of a row, and the chance that a draw from one row stands against another" {
     // Shares 0.6, 0.3 and 0.1 (e^-20 beside them): the third is past the 0.95.
     const row = [_]f32{ @log(3.0), -20, @log(6.0), 0 };
     const p = HeadTrial.cut(&row, {}, HeadTrial.sameId, true);
@@ -6718,25 +6718,25 @@ test "OPENMX_HEAD_AB's price of a draft: what top_p and top_k leave of a row, an
     try std.testing.expectApproxEqAbs(0.2, third.stands(&p, 0.5), 1e-6);
 }
 
-test "OPENMX_AB's variants, and their settings ahead of the environment's while one is active" {
+test "PERMALLOY_AB's variants, and their settings ahead of the environment's while one is active" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try Trial.parse(arena.allocator(), "OPENMX_A=1 OPENMX_B=x,y;;OPENMX_A=");
+    const v = try Trial.parse(arena.allocator(), "PERMALLOY_A=1 PERMALLOY_B=x,y;;PERMALLOY_A=");
     try std.testing.expectEqual(@as(usize, 3), v.len);
     try std.testing.expectEqual(@as(usize, 2), v[0].len);
-    try std.testing.expectEqualStrings("OPENMX_B", v[0][1].name);
+    try std.testing.expectEqualStrings("PERMALLOY_B", v[0][1].name);
     try std.testing.expectEqualStrings("x,y", v[0][1].value);
     try std.testing.expectEqual(@as(usize, 0), v[1].len);
     try std.testing.expectEqualStrings("", v[2][0].value);
-    try std.testing.expectError(error.BadSetting, Trial.parse(arena.allocator(), "OPENMX_A"));
+    try std.testing.expectError(error.BadSetting, Trial.parse(arena.allocator(), "PERMALLOY_A"));
     if (!bench) return;
     Trial.active = v[0];
     defer Trial.active = null;
-    try std.testing.expectEqualStrings("1", std.mem.span(knob("OPENMX_A").?));
-    try std.testing.expect(knob("OPENMX_AB_NOT_SET") == null);
+    try std.testing.expectEqualStrings("1", std.mem.span(knob("PERMALLOY_A").?));
+    try std.testing.expect(knob("PERMALLOY_AB_NOT_SET") == null);
 }
 
-test "OPENMX_DIAG_SKIP names steps by parts, or with a plus the only ones to keep" {
+test "PERMALLOY_DIAG_SKIP names steps by parts, or with a plus the only ones to keep" {
     try std.testing.expect(skipped("_exps,hc_mix", "ffn_down_exps.weight"));
     try std.testing.expect(!skipped("_exps,hc_mix", "hc"));
     try std.testing.expect(skipped("=hc", "hc"));
@@ -6768,7 +6768,7 @@ test "the paging counters read the system's vm statistics in their layout" {
 test "steps are timed under the settings their block began with, and a block's first step is left out" {
     const gpa = std.testing.allocator;
     defer Trial.active = null;
-    const set = [_]Trial.Setting{.{ .name = "OPENMX_A", .value = "1" }};
+    const set = [_]Trial.Setting{.{ .name = "PERMALLOY_A", .value = "1" }};
     var t = StepTrial{ .variants = &.{&set} };
     defer t.samples.deinit(gpa);
     var at: f64 = 100;
@@ -7031,7 +7031,7 @@ test "the whole memory fit counts a longer context's scores: the scratch stays i
     md.gdn_lazy = true;
     md.gpu_chain = false;
     md.draft_seen = 0;
-    const set = [_]Trial.Setting{.{ .name = "OPENMX_FIT_WHOLE", .value = "1" }};
+    const set = [_]Trial.Setting{.{ .name = "PERMALLOY_FIT_WHOLE", .value = "1" }};
     Trial.active = &set;
     defer Trial.active = null;
     // 4 GB for the rows, beside a conversation and what the scratch takes whatever its rows.
@@ -7042,7 +7042,7 @@ test "the whole memory fit counts a longer context's scores: the scratch stays i
     try std.testing.expect(try md.scratchBytes(md.chunk_rows) - try md.scratchBytes(0) <= left);
 }
 
-test "OPENMX_MX=all packs the weights the GPU holds, not the tables read from the mapping" {
+test "PERMALLOY_MX=all packs the weights the GPU holds, not the tables read from the mapping" {
     const names = [_][]const u8{ "output.weight", "blk.0.attn_q.weight", "blk.40.attn_q.weight" };
     var f = try testModelFile(&.{ .{ "token_embd.weight", null }, .{ "per_layer_token_embd.weight", null } }, &.{
         .{ .name = "token_embd.weight", .dims = &.{ 32, 1 } },

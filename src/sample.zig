@@ -8,7 +8,7 @@ const fast = @import("model.zig").fast;
 const model = @import("model.zig");
 const speed_repeat_run = @import("model.zig").speed_profile.repeat_run;
 
-/// The bench build's OPENMX_LENIENT, OPENMX_LENIENT_REPEAT and OPENMX_LENIENT_TV, read once: null where the knob is
+/// The bench build's PERMALLOY_LENIENT, PERMALLOY_LENIENT_REPEAT and PERMALLOY_LENIENT_TV, read once: null where the knob is
 /// not set.
 var lenient_knob: ?f32 = null;
 var repeat_run_knob: ?usize = null;
@@ -21,19 +21,19 @@ var knobs_read = false;
 fn readKnobs() void {
     if (knobs_read) return;
     knobs_read = true;
-    if (knob("OPENMX_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
-    if (knob("OPENMX_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
-    if (knob("OPENMX_KEEP_REPEATS")) |t| keep_repeats_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 2;
-    if (knob("OPENMX_BEND_BELOW")) |t| bend_below_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
-    if (knob("OPENMX_BEND")) |t| bend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
-    if (knob("OPENMX_LENIENT_TV")) |t| {
+    if (knob("PERMALLOY_LENIENT")) |t| lenient_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
+    if (knob("PERMALLOY_LENIENT_REPEAT")) |t| repeat_run_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 0;
+    if (knob("PERMALLOY_KEEP_REPEATS")) |t| keep_repeats_knob = std.fmt.parseInt(usize, std.mem.span(t), 10) catch 2;
+    if (knob("PERMALLOY_BEND_BELOW")) |t| bend_below_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 1;
+    if (knob("PERMALLOY_BEND")) |t| bend_knob = std.fmt.parseFloat(f32, std.mem.span(t)) catch 0;
+    if (knob("PERMALLOY_LENIENT_TV")) |t| {
         // A cap below 0 would let drafts stand less often than the exact rule: the draw would again not be p.
         const v = std.fmt.parseFloat(f32, std.mem.span(t)) catch -1;
         lenient_tv_knob = if (v >= 0) v else null;
     }
 }
 
-/// OPENMX_LENIENT_TV (bench): the most a lenient row's draw may differ from the row's own distribution, as a total
+/// PERMALLOY_LENIENT_TV (bench): the most a lenient row's draw may differ from the row's own distribution, as a total
 /// variation distance; null: no bound. A lenient rule moves exactly as much mass as it adds to the chance that the
 /// draft stands (`speculateAt`), so the bound caps that added chance at this value.
 fn lenientTv() ?f32 {
@@ -41,7 +41,7 @@ fn lenientTv() ?f32 {
     return lenient_tv_knob;
 }
 
-/// OPENMX_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
+/// PERMALLOY_LENIENT_REPEAT (bench): the shortest repeat (in tokens, the draft included) whose next token, as a draft, is
 /// held to all of q whatever `lenient` says; 0: none is. The `fast` profile's is `model.speed_profile.repeat_run`.
 /// A knob that is set wins over the profile, as in `model.Tuning`.
 fn repeatRun() usize {
@@ -59,27 +59,27 @@ pub fn share(run: usize) f32 {
     return lenient();
 }
 
-/// How far a row is bent towards the draft's distribution, 0: not at all. OPENMX_BEND (bench) wins over `--bend`.
+/// How far a row is bent towards the draft's distribution, 0: not at all. PERMALLOY_BEND (bench) wins over `--bend`.
 fn bendBy() f32 {
     readKnobs();
     return bend_knob orelse model.bend_by;
 }
 
-/// The best candidate's chance from which a row keeps its own distribution: OPENMX_BEND_BELOW (bench), else `--bend`'s
-/// limit, and every row (1) under OPENMX_BEND.
+/// The best candidate's chance from which a row keeps its own distribution: PERMALLOY_BEND_BELOW (bench), else `--bend`'s
+/// limit, and every row (1) under PERMALLOY_BEND.
 fn bendBelow() f32 {
     readKnobs();
     return bend_below_knob orelse if (bend_knob == null) model.bend_below else 1;
 }
 
-/// Whether a row's distribution is bent towards the draft's (`--bend`, OPENMX_BEND): not where the draft goes on with a repeat of
+/// Whether a row's distribution is bent towards the draft's (`--bend`, PERMALLOY_BEND): not where the draft goes on with a repeat of
 /// the text of `run` tokens or more, as there it would feed a loop.
 pub fn bendsAt(run: usize) bool {
     const least = repeatRun();
     return least == 0 or run < least;
 }
 
-/// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or OPENMX_LENIENT (bench) where
+/// The share of q a draft is held to in `speculate`, 1 where it is exact: `model.accept`, or PERMALLOY_LENIENT (bench) where
 /// that is set.
 fn lenient() f32 {
     readKnobs();
@@ -92,7 +92,7 @@ pub const max_cands = 64;
 /// A step of the sampler chain, as llama.cpp's `samplers` names them.
 pub const Stage = enum { top_k, top_p, min_p, temperature };
 
-/// openmx's own order: top-k, then the temperature, then top-p over what top-k kept.
+/// permalloy's own order: top-k, then the temperature, then top-p over what top-k kept.
 pub const default_order = [_]Stage{ .top_k, .temperature, .top_p };
 
 pub const Sampler = struct {
@@ -469,7 +469,7 @@ pub fn textTail(ids: []const u32, last_n: usize) struct { at: usize, n: usize } 
     return .{ .at = at, .n = n };
 }
 
-/// The chance that the draft at `at` stands under OPENMX_LENIENT_TV (`speculateAt`): the exact rule's min(1, p / q),
+/// The chance that the draft at `at` stands under PERMALLOY_LENIENT_TV (`speculateAt`): the exact rule's min(1, p / q),
 /// moved towards the lenient rule's min(1, p / (held q)) as far as the bound `most` allows. Over a draw of the
 /// draft from q the lenient rule adds sum min(q, p / held) - sum min(p, q) to the chance that a draft stands, and
 /// its draw differs from p by exactly that much (total variation): the tokens it favours are those with p < q,
@@ -534,7 +534,7 @@ fn repeating(said: []const u32, cands: []const Cand, n: usize) Repeats {
     return out;
 }
 
-/// OPENMX_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that makes it sum to 1.
+/// PERMALLOY_BEND=k (bench, lossy): p becomes q held between c p and c k p, with the c in [1/k, 1] that makes it sum to 1.
 /// Of all distributions this one gives the draft the most chance to stand, sum min(p', q), for its distance KL(p' || p):
 /// where p' < q a token's gain is the same per unit, so p' / p is one constant there (c k), and another where p' > q (c).
 /// No token gets more than k times its chance under p, and one that p gives nothing stays at nothing. The draft is then
@@ -706,7 +706,7 @@ test "top-p first takes its share of the whole vocabulary's mass, as llama.cpp's
     try std.testing.expectEqual(@as(usize, 3), s.cut(&cands, null).n);
 }
 
-test "openmx's order: top-k, the temperature, then top-p over what top-k kept" {
+test "permalloy's order: top-k, the temperature, then top-p over what top-k kept" {
     const cands = testCands(64, 1);
     var s = Sampler{ .temperature = 0.5, .top_k = 20, .top_p = 0.95, .rng = .init(1) };
     // At temperature 0.5 the steps are two logits apart: two tokens hold 0.95 of the 20's mass.
@@ -1150,7 +1150,7 @@ test "the head's penalties read the text tokens alone, past any picture, as p's 
     try std.testing.expectEqual(@as(usize, 6), textTail(&ids, 0).at);
 }
 
-test "OPENMX_LENIENT_TV bounds how far a lenient row's draw is from the row's own distribution" {
+test "PERMALLOY_LENIENT_TV bounds how far a lenient row's draw is from the row's own distribution" {
     const before = .{ lenient_tv_knob, knobs_read };
     defer {
         lenient_tv_knob = before[0];

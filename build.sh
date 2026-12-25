@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build and test with a Zig that is already installed. This script never downloads anything.
 #
-#   ./build.sh            product build (--profile exact|fast, fast by default) -> out/openmx
-#   ./build.sh bench      bench build (reads the OPENMX_* knobs)   -> out/openmx-bench
+#   ./build.sh            product build (--profile exact|fast, fast by default) -> out/permalloy
+#   ./build.sh bench      bench build (reads the PERMALLOY_* knobs)   -> out/permalloy-bench
 #   ./build.sh test       unit tests (no model, no GPU); with words after it, only the tests whose names hold one
 #   ./build.sh kernels    kernel tests (GPU, synthetic weights, no model)
 #   ./build.sh check      all of build, bench, test and kernels, then the Python tests; one summary line
@@ -15,7 +15,7 @@ set -eu
 cd "$(dirname "$0")"
 
 ZIG_VERSION=0.17.1
-NAME=openmx
+NAME=permalloy
 OUT=out
 FW="-lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 
@@ -139,8 +139,8 @@ test)
     MODE="-O ReleaseSafe"
     [ $# = 0 ] || MODE="-O Debug"
     mkdir -p "$OUT"
-    # The bench build's tests read the OPENMX_* knobs: one set in the shell would change what they see.
-    for knob in $(env | sed -n 's/^\(OPENMX_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$knob"; done
+    # The bench build's tests read the PERMALLOY_* knobs: one set in the shell would change what they see.
+    for knob in $(env | sed -n 's/^\(PERMALLOY_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$knob"; done
     failed=""
     # The bench build's tests, then the product build's: `model.bench` is true in one and false in the other.
     for build in bench product; do
@@ -153,7 +153,7 @@ test)
     if [ $# = 0 ]; then
         echo "== tests/quants.zig (its CPU reference)"
         # shellcheck disable=SC2086
-        "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig --test-runner tests/bench_runner.zig --test-filter "CPU reference matches ggml" $FW $MODE --test-no-exec -femit-bin="$OUT/tests-quants"
+        "$ZIG" test --dep permalloy -Mroot=tests/quants.zig -Mpermalloy=src/main.zig --test-runner tests/bench_runner.zig --test-filter "CPU reference matches ggml" $FW $MODE --test-no-exec -femit-bin="$OUT/tests-quants"
         "$OUT/tests-quants" "CPU reference matches ggml" || failed="$failed quants"
     fi
     if [ -n "$failed" ]; then
@@ -163,6 +163,6 @@ test)
     ;;
 kernels)
     # shellcheck disable=SC2086
-    OPENMX_KERNELS="$PWD/kernels" "$ZIG" test --dep openmx -Mroot=tests/quants.zig -Mopenmx=src/main.zig -O "$ZIG_MODE" $FW
+    PERMALLOY_KERNELS="$PWD/kernels" "$ZIG" test --dep permalloy -Mroot=tests/quants.zig -Mpermalloy=src/main.zig -O "$ZIG_MODE" $FW
     ;;
 esac

@@ -1,11 +1,11 @@
 //! Every ggml type through every shape kernel against the CPU reference, on the ggml-checked fixtures
-//! and (OPENMX_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
+//! and (PERMALLOY_TEST_GGUF=<first shard>) on rows sampled from a real pack through the no-copy mapping.
 //! Run with `./build.sh kernels`.
 const std = @import("std");
-const openmx = @import("openmx");
-const quants = openmx.quants;
-const metal = openmx.metal;
-const kernels = openmx.kernels;
+const permalloy = @import("permalloy");
+const quants = permalloy.quants;
+const metal = permalloy.metal;
+const kernels = permalloy.kernels;
 const GgmlType = quants.GgmlType;
 const gpa = std.testing.allocator;
 
@@ -342,9 +342,9 @@ test "the expert gather equals a CPU dot product: every type, ragged runs, each 
     try expertGather(kernels.MOE_TILE_ROWS);
     try expertGather(kernels.MOE_SIMD_TILE_ROWS);
     try expertGather(kernels.MOE_SMALL_TILE_ROWS);
-    // OPENMX_MOE_SMALL_TILE's other value.
+    // PERMALLOY_MOE_SMALL_TILE's other value.
     try expertGather(16);
-    // OPENMX_MOE_LONG_TILE's.
+    // PERMALLOY_MOE_LONG_TILE's.
     try expertGather(2 * kernels.MOE_TILE_ROWS);
 }
 
@@ -759,7 +759,7 @@ test "gemm and its split-K equal a CPU dot product of the same halfs: ragged row
     if (!g.dev.matrixUnits()) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(29);
     const rng = prng.random();
-    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    const ctl = try g.dev.buffer(@sizeOf(permalloy.model.Ctl));
     defer ctl.deinit();
     // More rows than the tile of either K takes (`kernels.gemmRows`).
     const most = 135;
@@ -783,7 +783,7 @@ test "gemm and its split-K equal a CPU dot product of the same halfs: ragged row
             const part = try g.dev.buffer(4 * most * n * 4);
             defer part.deinit();
             for ([_]usize{ 1, 7, 64, 70, most }) |rows| {
-                ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
+                ctl.as(permalloy.model.Ctl)[0].n = @intCast(rows);
                 const Way = struct { act: kernels.Act, half: bool, split: bool, block: usize = 0 };
                 const ways = [_]Way{ .{ .act = .none, .half = false, .split = false, .block = 2 }, .{ .act = .swiglu, .half = true, .split = false, .block = 8 }, .{ .act = .none, .half = false, .split = false }, .{ .act = .none, .half = true, .split = false }, .{ .act = .swiglu, .half = false, .split = false }, .{ .act = .none, .half = false, .split = true }, .{ .act = .swiglu, .half = true, .split = true } };
                 for (ways) |way| {
@@ -891,8 +891,8 @@ test "hc_mix equals the CPU's mean over the streams of sigmoid(a . up) times the
 
 /// A forward's control block with `n` rows from position `pos`.
 fn control(g: *Gpu, pos: u32, n: u32) !metal.Buffer {
-    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
-    const c = &ctl.as(openmx.model.Ctl)[0];
+    const ctl = try g.dev.buffer(@sizeOf(permalloy.model.Ctl));
+    const c = &ctl.as(permalloy.model.Ctl)[0];
     c.pos = pos;
     c.n = n;
     return ctl;
@@ -1201,7 +1201,7 @@ test "gdn_step runs GatedDeltaNet's recurrence and output gate as the CPU does: 
         const cur: u32 = 1;
         const ctl = try control(g, 0, n);
         defer ctl.deinit();
-        ctl.as(openmx.model.Ctl)[0].cur = cur;
+        ctl.as(permalloy.model.Ctl)[0].cur = cur;
         @memcpy(state.as(f32)[0 .. slots * slot], s0);
         @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
         const macros = [_]kernels.Macro{
@@ -1274,12 +1274,12 @@ const LazyRig = struct {
     const xs = (2 * nk + 2 * nv) * dk;
     const layers = 2;
     const most = 8;
-    const State = openmx.model.State;
+    const State = permalloy.model.State;
 
     /// The recurrent state's slots, one a row of a forward that may be cut (`Model.slots`).
     live: usize = 3,
     g: *Gpu,
-    md: openmx.model.Model,
+    md: permalloy.model.Model,
     prng: std.Random.DefaultPrng,
     full: State,
     lazy: State,
@@ -1367,7 +1367,7 @@ const LazyRig = struct {
         st.where.deinit(gpa);
     }
 
-    fn recurrent(r: *LazyRig) !openmx.model.Recurrent {
+    fn recurrent(r: *LazyRig) !permalloy.model.Recurrent {
         return .{ .gdn = try r.md.dev.buffer(r.md.hp.gdnState()), .hist = try r.md.dev.buffer(r.md.hp.histBytes()) };
     }
 
@@ -1385,7 +1385,7 @@ const LazyRig = struct {
     }
 
     /// `state` holds what the full conversation stands on.
-    fn expect(r: *LazyRig, got: openmx.model.Recurrent, what: []const u8) !void {
+    fn expect(r: *LazyRig, got: permalloy.model.Recurrent, what: []const u8) !void {
         const want = r.full.recurrent(&r.md, r.full.cur);
         const s = r.md.hp.gdnState();
         const h = r.md.hp.histBytes();
@@ -1405,18 +1405,18 @@ const LazyRig = struct {
         const layer = md.hp.gdnBytes();
         for (r.qkvz.as(f32)[0 .. n * xs]) |*v| v.* = rng.float(f32) * 2 - 1;
         for (r.ba.as(f32)[0 .. n * 2 * nv]) |*v| v.* = rng.float(f32) * 4 - 2;
-        const c = &r.ctl.as(openmx.model.Ctl)[0];
+        const c = &r.ctl.as(permalloy.model.Ctl)[0];
         try std.testing.expectEqual(r.full.cur, r.lazy.cur);
         c.n = n;
         c.cur = r.lazy.cur;
         r.lazy.logCtl(r.live, c);
         if (c.log_flush != 0) r.flushed += 1;
-        if (c.log_at + c.log_n + n > openmx.model.gdn_log) r.wrapped += 1;
+        if (c.log_at + c.log_n + n > permalloy.model.gdn_log) r.wrapped += 1;
         for (0..layers) |i| for ([_]*State{ &r.full, &r.lazy }, 0..) |st, mode| {
             const l = if (r.rank and mode == 1) try g.ks.gdnRank(nk, nv, dk, xs, n, whole / 4) else kernels.Launch{ .pipeline = try g.ks.get("gdn_step", &.{
                 .{ .name = "NK", .value = nk },                     .{ .name = "NV", .value = nv },      .{ .name = "DK", .value = dk },
                 .{ .name = "XS", .value = xs },                     .{ .name = "LANES", .value = 4 },    .{ .name = "LAZY", .value = @intCast(mode) },
-                .{ .name = "LOG", .value = openmx.model.gdn_log },  .{ .name = "SLOTS", .value = @intCast(r.live) }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
+                .{ .name = "LOG", .value = permalloy.model.gdn_log },  .{ .name = "SLOTS", .value = @intCast(r.live) }, .{ .name = "SLOT", .value = @intCast(whole / 4) },
             }), .groups = .{ nv, 1, 1 }, .group = .{ dk * 4, 1, 1 } };
             const binds = [_]metal.Buffer{ r.qkvz, r.ba, r.heads, r.heads, r.w, st.gdn, r.out[mode], r.ctl, st.log };
             const offs = [_]usize{ 0, 0, 0, 0, 0, i * layer, 0, 0, i * md.hp.gdnLogBytes() };
@@ -1512,7 +1512,7 @@ test "a lazy GatedDeltaNet state: prompt and reply marks hold it whole, and a sl
     var r: LazyRig = undefined;
     try r.init(49, 3);
     defer r.deinit();
-    var slot: openmx.state.Slot = .{ .st = undefined };
+    var slot: permalloy.state.Slot = .{ .st = undefined };
     defer {
         for (slot.marks.items) |m| {
             m.state.gdn.deinit();
@@ -1520,7 +1520,7 @@ test "a lazy GatedDeltaNet state: prompt and reply marks hold it whole, and a sl
         }
         slot.marks.deinit(std.heap.page_allocator);
     }
-    const wants = [2]openmx.model.Recurrent{ try r.recurrent(), try r.recurrent() };
+    const wants = [2]permalloy.model.Recurrent{ try r.recurrent(), try r.recurrent() };
     defer for (wants) |x| {
         x.gdn.deinit();
         x.hist.deinit();
@@ -1621,7 +1621,7 @@ test "a lazy GatedDeltaNet state: rows of a picture run as text's do, and forget
     const kept = try r.recurrent();
     defer kept.gdn.deinit();
     defer kept.hist.deinit();
-    var cache: openmx.state.Cache = .{ .md = &r.md, .interval = 8192 };
+    var cache: permalloy.state.Cache = .{ .md = &r.md, .interval = 8192 };
     try r.forward(&.{ 1, 2, 3 });
     r.md.copyRecurrent(kept, r.full.recurrent(&r.md, r.full.cur));
     cache.slots[0] = .{ .st = r.lazy };
@@ -1708,7 +1708,7 @@ test "gdn_scan runs GatedDeltaNet's recurrence over a forward's rows as the CPU'
         const keep = nk_[1];
         const ctl = try control(g, 0, n);
         defer ctl.deinit();
-        ctl.as(openmx.model.Ctl)[0].keep = keep;
+        ctl.as(permalloy.model.Ctl)[0].keep = keep;
         @memcpy(state.as(f32)[0 .. nv * dk * dk], s0);
         @memset(kept.bytes()[0 .. nv * dk * dk * 4], 0xff);
         @memset(out.bytes()[0 .. most * nv * dk * 4], 0xff);
@@ -1907,7 +1907,7 @@ test "GatedDeltaNet's chunk kernels (gdn_prep, gdn_keep, gdn_gate) and the row f
         const keep = nkp[1];
         const ctl = try control(g, 0, n);
         defer ctl.deinit();
-        ctl.as(openmx.model.Ctl)[0].keep = keep;
+        ctl.as(permalloy.model.Ctl)[0].keep = keep;
         @memcpy(state.as(f32)[0 .. ch * hist], s0[0 .. ch * hist]);
         @memset(gin.bytes()[0 .. most * ch * 2], 0xff);
         @memset(kept.bytes()[0 .. ch * hist * 4], 0xff);
@@ -2006,7 +2006,7 @@ test "GatedDeltaNet's chunk kernels (gdn_prep, gdn_keep, gdn_gate) and the row f
     for ([_]u32{ 1, 2, 5 }) |n| {
         const ctl = try control(g, 0, n);
         defer ctl.deinit();
-        ctl.as(openmx.model.Ctl)[0].cur = 1;
+        ctl.as(permalloy.model.Ctl)[0].cur = 1;
         for (rowsf.as(f32)[0 .. most * xs], xv) |*to, v| to.* = v;
         @memcpy(state.as(f32)[0 .. slots * slot], s0);
         try g.run(.{ .pipeline = try g.ks.get("gdn_conv", &conv_macros), .groups = .{ (ch + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } }, &.{ rowsf, w, state, ctl }, &.{ 0, 0, 0, 0 });
@@ -2208,7 +2208,7 @@ test "mx_wide off a packed weight equals a CPU dot product of the same halfs: ev
     if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(141);
     const rng = prng.random();
-    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    const ctl = try g.dev.buffer(@sizeOf(permalloy.model.Ctl));
     defer ctl.deinit();
     const most = 134;
     const room = std.mem.alignForward(usize, most, 16);
@@ -2256,7 +2256,7 @@ test "mx_wide off a packed weight equals a CPU dot product of the same halfs: ev
             defer gpa.free(first);
             for (ways) |way| for ([_]usize{ most, 2, 10, 64, 70 }) |rows| {
                 if (way.act == .hc and k != 8192) continue;
-                ctl.as(openmx.model.Ctl)[0].n = @intCast(rows / way.per);
+                ctl.as(permalloy.model.Ctl)[0].n = @intCast(rows / way.per);
                 @memset(out.bytes()[0 .. most * n * 4], 0xff);
                 @memset(sums.bytes(), 0xff);
                 var ls = try g.ks.mxWideSums(k, way.per);
@@ -2308,7 +2308,7 @@ test "mx_wide_hc equals the CPU's mean over the streams of sigmoid(a . up) times
     if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(142);
     const rng = prng.random();
-    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    const ctl = try g.dev.buffer(@sizeOf(permalloy.model.Ctl));
     defer ctl.deinit();
     const low = 256;
     const hc = 4;
@@ -2336,7 +2336,7 @@ test "mx_wide_hc equals the CPU's mean over the streams of sigmoid(a . up) times
         const half = try g.dev.buffer(most * dim * 2);
         defer half.deinit();
         for ([_]usize{ 1, 9, 32, most }) |rows| {
-            ctl.as(openmx.model.Ctl)[0].n = @intCast(rows);
+            ctl.as(permalloy.model.Ctl)[0].n = @intCast(rows);
             @memset(out.bytes(), 0xff);
             var ls = try g.ks.mxWideSums(low, 1);
             ls.groups[1] = rows;
@@ -2408,7 +2408,7 @@ test "mx_matvec's own outputs equal the CPU's: GatedDeltaNet's conv with its sta
             const m = rows[0];
             const ctl = try control(g, 0, @intCast(rows[1]));
             defer ctl.deinit();
-            ctl.as(openmx.model.Ctl)[0].cur = cur;
+            ctl.as(permalloy.model.Ctl)[0].cur = cur;
             const before = try gpa.alloc(f32, state_slots * slot);
             defer gpa.free(before);
             for (before) |*v| v.* = rng.float(f32) - 0.5;
@@ -2468,12 +2468,12 @@ test "mx_matvec's own outputs equal the CPU's: GatedDeltaNet's conv with its sta
 }
 
 test "real tensors: one of each type in the pack, rows sampled through the no-copy mapping" {
-    const path = std.mem.span(openmx.os.setting("OPENMX_TEST_GGUF") orelse return error.SkipZigTest);
+    const path = std.mem.span(permalloy.os.setting("PERMALLOY_TEST_GGUF") orelse return error.SkipZigTest);
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
     defer g.deinit();
-    var f = try openmx.gguf.File.open(gpa, path);
+    var f = try permalloy.gguf.File.open(gpa, path);
     defer f.deinit();
     const page = std.heap.pageSize();
     const shard = try g.dev.bufferNoCopy(f.maps[0][0 .. f.maps[0].len / page * page]);
@@ -2505,19 +2505,19 @@ fn distinctPicks(ids: []const u32) usize {
     return distinct;
 }
 
-test "OPENMX_SHARE's count of distinct experts in a forward equals the CPU's: 1-6 rows, no, some and full sharing" {
+test "PERMALLOY_SHARE's count of distinct experts in a forward equals the CPU's: 1-6 rows, no, some and full sharing" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
     defer g.deinit();
     const picks = 8;
-    const rows = openmx.model.slots;
+    const rows = permalloy.model.slots;
     const p = try g.ks.get("moe_share", &.{.{ .name = "PICKS", .value = picks }});
     const pick = try g.dev.buffer(rows * picks * 8);
     defer pick.deinit();
     const counts = try g.dev.buffer((rows + 1) * 64 * 4);
     defer counts.deinit();
-    const ctl = try g.dev.buffer(@sizeOf(openmx.model.Ctl));
+    const ctl = try g.dev.buffer(@sizeOf(permalloy.model.Ctl));
     defer ctl.deinit();
     var prng = std.Random.DefaultPrng.init(29);
     const rng = prng.random();
@@ -2647,8 +2647,8 @@ test "draft_screen keeps the best places of the head's shortlist down to a step 
 }
 
 test "draft_pick draws from the distribution the sampler's chain leaves over the shortlist's best, or over those draft_screen kept, as the CPU does, and hands the next pass its token row and its grids or none" {
-    const model = openmx.model;
-    const sample = openmx.sample;
+    const model = permalloy.model;
+    const sample = permalloy.sample;
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -2771,7 +2771,7 @@ test "draft_pick draws from the distribution the sampler's chain leaves over the
     }
 }
 
-test "a token's rows through one matvec (OPENMX_PER_ONCE) leave the outputs of a matvec a row, bit for bit: every type, 4 and 8 rows" {
+test "a token's rows through one matvec (PERMALLOY_PER_ONCE) leave the outputs of a matvec a row, bit for bit: every type, 4 and 8 rows" {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -2926,8 +2926,8 @@ test "screen_ban takes a request's banned ids out of every row and off their spa
 }
 
 test "logits that are not finite numbers: draft_screen keeps no place, draft_pick makes no draft and ends the run, screen_pick lists the first id; some among finite ones are passed over" {
-    const model = openmx.model;
-    const cands = openmx.sample.max_cands;
+    const model = permalloy.model;
+    const cands = permalloy.sample.max_cands;
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -3029,7 +3029,7 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
     if (!g.ks.packs(.q8_0, 256)) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(23);
     const k = 1024;
-    var weights: std.ArrayList(openmx.units.Weight) = .empty;
+    var weights: std.ArrayList(permalloy.units.Weight) = .empty;
     defer weights.deinit(gpa);
     defer for (weights.items) |w| gpa.free(w.data);
     inline for (packed_types) |ty| for ([_]usize{ 260, 512 }) |rows| for ([_]bool{ false, true }) |hc| {
@@ -3041,7 +3041,7 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         // A hyper-connection's rank is 256: the first of the same bytes.
         try weights.append(gpa, .{ .ty = ty, .k = if (hc) 256 else k, .rows = rows, .data = bytes, .hc = hc });
     };
-    var banks: std.ArrayList(openmx.units.Bank) = .empty;
+    var banks: std.ArrayList(permalloy.units.Bank) = .empty;
     defer banks.deinit(gpa);
     defer for (banks.items) |b| {
         gpa.free(b.data);
@@ -3059,7 +3059,7 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         }
         try banks.append(gpa, .{ .ty = ty, .k = bk, .data = halves[0], .up = if (pair) halves[1] else null });
     };
-    try std.testing.expectEqual(@as(?[]const u8, null), try openmx.units.differs(gpa, &g.ks, weights.items, banks.items, 4, k, true));
+    try std.testing.expectEqual(@as(?[]const u8, null), try permalloy.units.differs(gpa, &g.ks, weights.items, banks.items, 4, k, true));
 
     // Each kernel with the elements of its result read in another order: the sources are the engine's but for that.
     for ([_]struct { file: []const u8, from: []const u8, to: []const u8, name: []const u8 }{
@@ -3074,7 +3074,7 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         const src = try other.ks.source(swap.file);
         try std.testing.expect(std.mem.indexOf(u8, src, swap.from) != null);
         try other.ks.sources.put(other.arena.allocator(), swap.file, try std.mem.replaceOwned(u8, other.arena.allocator(), src, swap.from, swap.to));
-        const found = try openmx.units.differs(gpa, &other.ks, weights.items, banks.items, 4, k, true);
+        const found = try permalloy.units.differs(gpa, &other.ks, weights.items, banks.items, 4, k, true);
         try std.testing.expectEqualStrings(swap.name, found orelse "none");
     }
 }

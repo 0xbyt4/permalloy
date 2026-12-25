@@ -17,7 +17,7 @@ Without a profile, these are the defaults:
   files beside them (see `MODEL_DIR` below) and its kernels. Pictures come in the request: it fetches no URL and opens no path
   that a request names. Its log has counts, sizes and speeds, and no text of a prompt or a reply.
 - Two things outside the server do more. The download of a pack, which asks on a terminal first, runs `/usr/bin/curl`
-  (https only) and writes to `~/.openmx/models`. It compares the size of each file, not a checksum. The `tower` tool writes
+  (https only) and writes to `~/.permalloy/models`. It compares the size of each file, not a checksum. The `tower` tool writes
   the output file you name.
 - The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
 
@@ -34,7 +34,7 @@ symlinks, except for `KERNELS_LINK`.
 
 | Parameter | Value |
 |---|---|
-| `BINARY` | the binary, for example `out/openmx` |
+| `BINARY` | the binary, for example `out/permalloy` |
 | `KERNELS` | the real path of the `kernels` folder beside the binary |
 | `KERNELS_LINK` | `<the binary's folder>/kernels`. `./build.sh` makes this path a symlink to the repository's `kernels` folder. The engine opens its kernels through it. If it is a real folder, give the same path as `KERNELS`. |
 | `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`), the n-gram table (`ngram/`), and, where there are any, the trained draft head (`.head`) and the file for `--weights` |
@@ -45,7 +45,7 @@ symlinks, except for `KERNELS_LINK`.
 3. Run the server:
 
 ```sh
-BIN=$(realpath out/openmx)
+BIN=$(realpath out/permalloy)
 MODELS=$(realpath models/qwen4)
 CACHE=$(realpath "$(getconf DARWIN_USER_CACHE_DIR)")
 sandbox-exec -f sandbox/server.sb \

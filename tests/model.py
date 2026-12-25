@@ -1,11 +1,11 @@
-"""openmx against mlx-serve serving the same GGUF, under teacher forcing.
+"""permalloy against mlx-serve serving the same GGUF, under teacher forcing.
 
-    python3 -I tests/model.py <openmx binary> <model.gguf> <mlx-serve port> <text file>
+    python3 -I tests/model.py <permalloy binary> <model.gguf> <mlx-serve port> <text file>
 
-mlx-serve continues a prompt greedily and reports its top 5 log-probabilities per token; openmx then reads the prompt
+mlx-serve continues a prompt greedily and reports its top 5 log-probabilities per token; permalloy then reads the prompt
 plus that continuation and must rank and weigh the same tokens. Exact equality is not the bar: the two differ in
 arithmetic (and mlx-serve keeps bf16 streams unless run with MLX_SERVE_DIAG=qwen4-stream-f32), which moves tail
-log-probabilities by a few tenths of a nat and can flip a near-tied MoE route: rounding openmx's own weights to
+log-probabilities by a few tenths of a nat and can flip a near-tied MoE route: rounding permalloy's own weights to
 halfs moves its top 5 by 0.23 on average and its pick at one position in twelve, and on the long prompt the Q8_0
 pack reads 0.38 to 0.43 against mlx-serve. The bars below sit above that noise and far below what any wrong kernel
 produces (a missing n-gram embedding: 1.5; a wrong GatedDeltaNet pairing: 2.5).
@@ -78,7 +78,7 @@ def against_oracle(name, text_tokens, row_counts):
         check(
             f"{name}, {len(prompt)} tokens, {rows} rows a forward",
             hits == len(oracle) and mean < 0.6 and mean1 < 0.2,
-            f"mlx-serve's pick in openmx's top 5 at {hits}/{len(oracle)}; |d logprob| mean {mean:.3f} over {len(deltas)} shared, {mean1:.4f} on the pick",
+            f"mlx-serve's pick in permalloy's top 5 at {hits}/{len(oracle)}; |d logprob| mean {mean:.3f} over {len(deltas)} shared, {mean1:.4f} on the pick",
         )
     # The same tokens through forwards of different widths are the same model: to the bit in rows, to the rounding
     # of the halfs its matrix units multiply in chunks.

@@ -32,7 +32,7 @@ It is built twice, and all tests run in both:
 
 | Root | Build |
 |---|---|
-| `tests/bench_runner.zig` | The bench build: `model.bench` is true, and the `OPENMX_*` knobs are read. |
+| `tests/bench_runner.zig` | The bench build: `model.bench` is true, and the `PERMALLOY_*` knobs are read. |
 | `tests/product_runner.zig` | The product build, as with `src/main.zig` as the root: `model.bench` is false. |
 
 What the files test:
@@ -68,7 +68,7 @@ To run some of the tests, give words of their names. This takes a Debug build, s
 ```
 
 A word that no test's name holds is an error. Do not use `zig test --test-filter`: it does not match the tests of the
-imported files, and says that all tests passed. The script takes the `OPENMX_*` variables of the shell away, because
+imported files, and says that all tests passed. The script takes the `PERMALLOY_*` variables of the shell away, because
 the bench build's tests would read them.
 
 The tests in `state.zig` run the real slot loop over a fake model.
@@ -90,27 +90,27 @@ The weights come from `tests/fixtures/*.bin`.
 No model file is read.
 
 One case reads rows from a real model file.
-It is skipped unless `OPENMX_TEST_GGUF` names the first file of a model:
+It is skipped unless `PERMALLOY_TEST_GGUF` names the first file of a model:
 
 ```sh
-OPENMX_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
+PERMALLOY_TEST_GGUF=/path/to/model-00001-of-00002.gguf ./build.sh kernels
 ```
 
 ### `tests/test_start.py`
 
-What the product build (`out/openmx`) says and how it exits on a wrong command line, a missing file or a port in use. No
+What the product build (`out/permalloy`) says and how it exits on a wrong command line, a missing file or a port in use. No
 model and no GPU. Build first: `./build.sh && python3 -I -B tests/test_start.py`.
 
 ### `tests/test_docs.py`
 
-`python3 -I -B tests/test_docs.py` holds the documents to the code: every option and every `OPENMX_*` variable is described
+`python3 -I -B tests/test_docs.py` holds the documents to the code: every option and every `PERMALLOY_*` variable is described
 and exists, the `fast` profile's values are the ones in the code, links and file names lead somewhere, tables have the
 columns of their head. No model, no GPU, under a second.
 
 ## Tests that need the model
 
 These scripts take the path of the model's first file.
-Each one builds the product build first (`./build.sh`) and uses `out/openmx`.
+Each one builds the product build first (`./build.sh`) and uses `out/permalloy`.
 They start it with `--profile exact`, so that no lossy setting changes the results.
 
 | Script | What it checks | What it needs besides the model |
@@ -119,7 +119,7 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 | `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve: `~/code/mlx-serve/zig-out/bin/mlx-serve`, or the second argument. For the vision part, `numpy`, `torch`, `transformers` and `pillow` 13 or later in the `venv/` folder of that mlx-serve checkout. Port 8793 must be free. |
 | `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | `node`, llmprobe and mlx-serve. `LLMPROBE` and `MLX_SERVE` give their paths; without them the script looks in `~/code/llmprobe` and `~/code/mlx-serve`. Port 8795 must be free. |
 
-`tests/faults.py` checks what a client gets when the GPU fails. It uses the bench build, whose `OPENMX_FAIL`
+`tests/faults.py` checks what a client gets when the GPU fails. It uses the bench build, whose `PERMALLOY_FAIL`
 setting makes named forwards count as failed and overwrites the state of the conversation. It covers a failure
 at the first token, in the middle and at the end of a reply, a forward that never ends, and 5 failures in a
 row, which end the server. It runs at temperature 0 and 1. Run it once for each profile:
@@ -127,7 +127,7 @@ row, which end the server. It runs at temperature 0 and 1. Run it once for each 
 ```sh
 ./build.sh bench
 log=$(mktemp)
-OPENMX_FAIL=$(python3 -I tests/faults.py --faults) ./out/openmx-bench <model.gguf> --slots 2 --port 8794 --profile fast 2>"$log" &
+PERMALLOY_FAIL=$(python3 -I tests/faults.py --faults) ./out/permalloy-bench <model.gguf> --slots 2 --port 8794 --profile fast 2>"$log" &
 python3 -I tests/faults.py 8794 "$log"
 ```
 
@@ -150,15 +150,15 @@ cost what they took on an M5 Pro. Use it to compare rules, not as a speed of the
 ## Quality cost of the fast profile
 
 `tests/quality.py` measures what the lossy parts of `--profile fast` and the lenient rule of `--accept 0.5` change, against the exact model.
-It uses the bench build (`./build.sh bench`, `out/openmx-bench`).
+It uses the bench build (`./build.sh bench`, `out/permalloy-bench`).
 `python3 -I tests/test_quality.py` tests its arithmetic without a model, and `python3 -I tests/test_draft_head.py` the
 files that `tools/draft_head.py` reads and writes.
 
 | Command | What it measures |
 |---|---|
-| `tests/quality.py logits out/openmx-bench <model.gguf> <ids file> [rows]` | The output head in q4_1 and the dense tiles, alone and together, against the exact model on the same tokens: how often the top token changes, how far its log-probability moves, and a lower bound of the KL divergence over the top 5. It loads the model four times, one after the other. |
-| `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `OPENMX_PQLOG=1` and `--profile fast --accept 0.5` sampling at a temperature above 0. |
-| `tests/quality.py rules <server log>` | On the same log: the exact rule, lenient 0.5, lenient with a cap on the distance (`OPENMX_LENIENT_TV`) and lenient only for drafts that the row gives a chance of 0.1 to 0.3 or more. For each: the chance that a draft stands, the distance from the model's draw, and the tokens a forward would bring against lenient 0.5. |
-| `tests/quality.py widetwin <server log>` | Wide copy rounds against the row family: top-token changes and KL divergence per row. The log comes from the bench build run with `OPENMX_WIDE_TWIN=1`. |
+| `tests/quality.py logits out/permalloy-bench <model.gguf> <ids file> [rows]` | The output head in q4_1 and the dense tiles, alone and together, against the exact model on the same tokens: how often the top token changes, how far its log-probability moves, and a lower bound of the KL divergence over the top 5. It loads the model four times, one after the other. |
+| `tests/quality.py pq <server log>` | Lenient acceptance: for each verified draft, the total variation distance between the distribution the rule draws from and the model's own. The log comes from the bench build run with `PERMALLOY_PQLOG=1` and `--profile fast --accept 0.5` sampling at a temperature above 0. |
+| `tests/quality.py rules <server log>` | On the same log: the exact rule, lenient 0.5, lenient with a cap on the distance (`PERMALLOY_LENIENT_TV`) and lenient only for drafts that the row gives a chance of 0.1 to 0.3 or more. For each: the chance that a draft stands, the distance from the model's draw, and the tokens a forward would bring against lenient 0.5. |
+| `tests/quality.py widetwin <server log>` | Wide copy rounds against the row family: top-token changes and KL divergence per row. The log comes from the bench build run with `PERMALLOY_WIDE_TWIN=1`. |
 
 The ids file holds token ids separated by spaces, for example from the server's `POST /tokenize`.

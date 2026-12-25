@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What sandbox/server.sb lets a process do, shown on small system programs that stand in for the server: each runs
-as BINARY under the profile. No model and no GPU. What openmx itself needs of Metal is not covered here.
+as BINARY under the profile. No model and no GPU. What permalloy itself needs of Metal is not covered here.
 
     python3 -I -B tests/test_sandbox.py
 """

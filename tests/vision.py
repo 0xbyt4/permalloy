@@ -1,13 +1,13 @@
 """The vision tower against transformers' own on the same weights (tests/model.sh runs it).
 
-    python -I tests/vision.py <openmx binary> <mmproj.gguf>      with torch, transformers (qwen4_exp) and pillow 13 or later
+    python -I tests/vision.py <permalloy binary> <mmproj.gguf>      with torch, transformers (qwen4_exp) and pillow 13 or later
 
-Pictures made here go through `openmx tower` and through `Qwen4ExpVisionModel` holding the mmproj's tensors (as
-`openmx weights` decodes them), fed by the release's image processor within openmx's pixel bounds. Every row of every
+Pictures made here go through `permalloy tower` and through `Qwen4ExpVisionModel` holding the mmproj's tensors (as
+`permalloy weights` decodes them), fed by the release's image processor within permalloy's pixel bounds. Every row of every
 picture must point the way the reference's does: a cosine of 0.99 at least. They cover a picture taken as it is,
 one enlarged, one shrunk, one under the least size, and two that their files say to turn.
 
-Pillow's resize goes down before across for some sizes since 13.0, as openmx's does (the 1700 x 1100 picture); an older
+Pillow's resize goes down before across for some sizes since 13.0, as permalloy's does (the 1700 x 1100 picture); an older
 one makes other pixels of them. The last picture is resized down first as it lies, across first once turned.
 """
 

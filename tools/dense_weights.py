@@ -1,7 +1,7 @@
-"""Writes the dense weights of a Qwen4-35B-A3B pack again at 4.3 bits, rounded to the inputs that they meet, for OPENMX_WEIGHTS. Needs numpy.
+"""Writes the dense weights of a Qwen4-35B-A3B pack again at 4.3 bits, rounded to the inputs that they meet, for PERMALLOY_WEIGHTS. Needs numpy.
 docs/DENSE_WEIGHTS.md tells the steps and what the result costs.
 
-  inputs  asks a running openmx-bench (OPENMX_INPUTDUMP) for the inputs over texts of 1025 ids
+  inputs  asks a running permalloy-bench (PERMALLOY_INPUTDUMP) for the inputs over texts of 1025 ids
   round   writes the file off the dump
 
 An error of a weight is carried on to the weights of its row that are not rounded yet, so that the output over the real inputs moves least (GPTQ).

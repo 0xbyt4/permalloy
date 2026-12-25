@@ -10,15 +10,15 @@ port=8794
 ctx=16384
 
 ./build.sh
-./out/openmx selftest "$model" tests/fixtures/oracle.json
+./out/permalloy selftest "$model" tests/fixtures/oracle.json
 # The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
-logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-api.XXXXXX")
+logs=$(mktemp -d "${TMPDIR:-/tmp}/permalloy-api.XXXXXX")
 echo "logs: $logs"
 log=$logs/server.log
 # serve <log> <option ...>: the server, ready. One at a time: two models need twice the memory.
 serve() {
     out=$1; shift
-    ./out/openmx "$model" --profile exact --port $port --ctx $ctx "$@" >"$out" 2>&1 &
+    ./out/permalloy "$model" --profile exact --port $port --ctx $ctx "$@" >"$out" 2>&1 &
     trap "kill $!" EXIT
     curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 }

@@ -8,7 +8,7 @@ You can train the head's dense weights (52 million) to the pack's own model. The
 
 ## What the engine does with the file
 
-- In the `fast` profile, openmx looks for a file with the pack's name and `.head` in the pack's folder:
+- In the `fast` profile, permalloy looks for a file with the pack's name and `.head` in the pack's folder:
   `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.head` beside `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`.
 - The file holds a SHA-256 of the pack's own head: names, types, shapes and data (64 KB of each expert tensor). If it is not
   the hash of the pack that you load, the engine does not use the file.
@@ -90,7 +90,7 @@ You need the bench build, Python 3 with `numpy` and `mlx`, and 32 GB of free dis
 3. Start the bench build with a file for the dump, then send the texts. The engine writes the model's state at each token.
 
    ```sh
-   OPENMX_STREAMDUMP=3 ./out/openmx-bench <model.gguf> --profile fast 3>train.str
+   PERMALLOY_STREAMDUMP=3 ./out/permalloy-bench <model.gguf> --profile fast 3>train.str
    python3 tools/draft_head.py streams train.jsonl
    ```
 

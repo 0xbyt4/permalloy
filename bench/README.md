@@ -1,7 +1,7 @@
 # bench
 
 `bench.py` measures how fast a running chat server reads a prompt and generates a reply. It works with
-any server that offers the OpenAI chat completions API with streaming, so you can compare openmx with
+any server that offers the OpenAI chat completions API with streaming, so you can compare permalloy with
 other engines on the same prompts. It needs only Python 3 and its standard library (tested with Python 3.15).
 
 ## Run it
@@ -78,7 +78,7 @@ Each run of a workload sends two streamed requests with the same messages:
    client's.
 
 The server's own clock gives a second pair of rates, when the stream carries a llama-server `timings`
-object (openmx sends one in the last chunk). `server_generate_tok_s` is `predicted_n / predicted_ms` of the
+object (permalloy sends one in the last chunk). `server_generate_tok_s` is `predicted_n / predicted_ms` of the
 full request: the server starts that clock at its first generated token, so it leaves out the prompt, HTTP
 and the client. `server_prompt_tok_s` is `prompt_n / prompt_ms` of the probe. Both are `null` when the
 server sends no timings. The client rates stay the main result: they include everything a user waits for.
@@ -102,7 +102,7 @@ Limits of the method:
   `--thinking` or the workload asks for it (`mixed`).
 - The thought of the `mixed` workload has no fixed length, so its reply length varies more than the others'.
 - The temperature changes how some engines draft. At temperature 0, sampling is greedy, and a draft
-  mechanism that weighs the draft head's probabilities may not act at all. In openmx, the `fast` profile's
+  mechanism that weighs the draft head's probabilities may not act at all. In permalloy, the `fast` profile's
   chain cut is such a mechanism. Thus a result at temperature 0 does not show the speed at the temperature
   that clients send. Measure at both when you compare profiles or engines.
 - A reply can end before its limit. Compare runs only when `completion_tokens` are close.
@@ -115,7 +115,7 @@ reply length. The summary rounds every value to two decimals.
 
 ```json
 {
-  "tool": "openmx-bench",
+  "tool": "permalloy-bench",
   "version": 1,
   "url": "http://127.0.0.1:8080",
   "model": "<model name>",
@@ -160,10 +160,10 @@ reply length. The summary rounds every value to two decimals.
 `drafts` and `draft_accept_rate` appear only when the server reports draft counters for the reply:
 `draft_n`, `draft_n_accepted`, `draft_repeat_n` or `draft_repeat_n_accepted`, in `usage` or in a
 llama-server-style `timings` object of the stream. `draft_accept_rate` is `draft_n_accepted / draft_n`, and the
-summary then has its median and range too. openmx reports these counters in `usage` and `timings` when a
+summary then has its median and range too. permalloy reports these counters in `usage` and `timings` when a
 reply verified a draft.
 
-`first_output_s` is the time to the first streamed text. openmx sends a tool call whole when it is
+`first_output_s` is the time to the first streamed text. permalloy sends a tool call whole when it is
 complete, so for the `copy` workload this time is close to the total time.
 
 ## The turns workload
@@ -186,7 +186,7 @@ Each run sends turn 1 in full, then turn 2 with a reply limit of 1 token. The ru
 | `turn2_prompt_s` | Turn 2's wall time: it reads the new tokens and makes 1 token. |
 
 The reply is sent back as the stream gave it: `content`, `reasoning_content` and `tool_calls`. With
-`--drop-reasoning` the thought is left out. A server does not run the last token of a reply (openmx does
+`--drop-reasoning` the thought is left out. A server does not run the last token of a reply (permalloy does
 not), so that token is not in its cache: a perfect result shows a share just under 1.
 
 ### Turn scenarios
@@ -200,7 +200,7 @@ The `turns_*` workloads change one thing between turn 1 and turn 2, as clients d
 | `turns_sysline` | Turn 2 puts a line (a time) before the system message. | A client that changes the start of its system prompt in every turn: the cache serves almost nothing. |
 
 Each run also reports `turn2_read_tokens`: turn 2's prompt tokens that the server read rather than took from
-its cache (`turn2_prompt_tokens - turn2_cached_tokens`). For openmx, `OPENMX_MARK_INTERVAL` (bench build) sets
+its cache (`turn2_prompt_tokens - turn2_cached_tokens`). For permalloy, `PERMALLOY_MARK_INTERVAL` (bench build) sets
 how far apart the saved states are that an edit falls back to (docs/TUNING.md).
 
 ## The agent workload
@@ -243,7 +243,7 @@ Limits:
 
 - The split between thought and text is an estimate. Tokenizing the thought's text again can give a few
   tokens more or less than the model generated.
-- openmx sends a tool call whole when it is complete. Thus `text_tok_s` counts the time from the end of the
+- permalloy sends a tool call whole when it is complete. Thus `text_tok_s` counts the time from the end of the
   thought to the end of the call, not the time of each token.
 - The draft counters cover the whole reply, thought and text together.
 
@@ -294,7 +294,7 @@ the server's options. A number without these conditions cannot be compared.
 
 ## Run several engine configurations
 
-`sweep.py` starts openmx itself, once per configuration and launch, and runs `bench.py` against each start:
+`sweep.py` starts permalloy itself, once per configuration and launch, and runs `bench.py` against each start:
 
 ```sh
 python3 -I bench/sweep.py plan.json --out-dir results/first
@@ -302,8 +302,8 @@ python3 -I bench/sweep.py plan.json --out-dir results/first
 
 The plan is a JSON file. The top of `sweep.py` shows its fields. In short:
 
-- `binary` and `model`: the engine build (usually `out/openmx-bench`) and the model's first file.
-- `configs`: a list of named configurations, each with a `profile`, the `env` settings (`OPENMX_*`) and,
+- `binary` and `model`: the engine build (usually `out/permalloy-bench`) and the model's first file.
+- `configs`: a list of named configurations, each with a `profile`, the `env` settings (`PERMALLOY_*`) and,
   if needed, extra `bench_args` and `server_args`.
 - `bench_args`: the `bench.py` options for every configuration, for example the sampling that your clients send.
 - `launches` (default 2): how many times each configuration starts. The runner starts them in turn
@@ -312,7 +312,7 @@ The plan is a JSON file. The top of `sweep.py` shows its fields. In short:
 Rules that the runner applies:
 
 1. Every launch runs under `sandbox/server.sb` with `--no-warm --slots 1`.
-2. The server gets only the plan's `OPENMX_*` settings. The runner drops the ones in its own
+2. The server gets only the plan's `PERMALLOY_*` settings. The runner drops the ones in its own
    environment.
 3. Before anything starts, the runner looks for every setting name in the binary. If one is missing, it
    stops: a build without the setting ignores it and measures the default.
@@ -321,8 +321,8 @@ Rules that the runner applies:
 The runner prints one table: the client and the server generation rates of every workload as
 median[min-max] over all runs of all launches. Below the table, one line for each configuration gives the
 totals of the server log's evidence lines: prompt token counts (every request, the probes and the warm-up
-included), drafts by phase, `OPENMX_DRAFTLOG` ranks of the missed drafts, `OPENMX_STALLS` lines, barriers
-for each decode forward, and `OPENMX_WIDE_TWIN` rows. The server logs, the `bench.py` results and
+included), drafts by phase, `PERMALLOY_DRAFTLOG` ranks of the missed drafts, `PERMALLOY_STALLS` lines, barriers
+for each decode forward, and `PERMALLOY_WIDE_TWIN` rows. The server logs, the `bench.py` results and
 `sweep.json` stay in the output folder. `--dry-run` prints the launches without running them.
 
 ## Test the tool
@@ -343,9 +343,9 @@ python3 -I bench/bench.py --url http://127.0.0.1:8099 --runs 1
 
 ## Where a forward's time goes by its rows
 
-`bench/profile_rows.py` reads a server log of the bench build run with `OPENMX_PROFILE=1`. It prints, for each
+`bench/profile_rows.py` reads a server log of the bench build run with `PERMALLOY_PROFILE=1`. It prints, for each
 kernel or weight, the milliseconds of a decode forward at each number of rows, and how much one more row adds.
-Give it a second log from the same build run with `OPENMX_TIMING=1` to scale the profile's milliseconds to the
+Give it a second log from the same build run with `PERMALLOY_TIMING=1` to scale the profile's milliseconds to the
 real GPU time of each forward. The profile alone runs each dispatch on its own and is 1.3 to 3 times slower.
 
 ```sh

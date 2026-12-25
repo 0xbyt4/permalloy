@@ -559,7 +559,7 @@ test "a tensor off the file's alignment, an alignment that is no multiple of 8, 
 
 test "an empty, an unreadable and a missing file are told apart, and one that does not parse leaves no mapping behind" {
     const gpa = std.testing.allocator;
-    var name = "/tmp/openmx-gguf-XXXXXX".*;
+    var name = "/tmp/permalloy-gguf-XXXXXX".*;
     const fd = struct {
         extern "c" fn mkstemp(template: [*:0]u8) c_int;
     }.mkstemp(&name);
@@ -572,7 +572,7 @@ test "an empty, an unreadable and a missing file are told apart, and one that do
     for (0..4096) |_| try std.testing.expectError(error.BadMagic, File.open(gpa, &name));
     try std.testing.expectEqual(0, std.c.fchmod(fd, 0));
     try std.testing.expectError(error.AccessDenied, File.open(gpa, &name));
-    try std.testing.expectError(error.FileNotFound, File.open(gpa, "/tmp/openmx-gguf-none"));
+    try std.testing.expectError(error.FileNotFound, File.open(gpa, "/tmp/permalloy-gguf-none"));
 }
 
 test "mutated and cut files parse or fail with an error, and their arrays read or give null" {
@@ -696,7 +696,7 @@ test "a pack's n-gram table is the one named, else the one beside the model or a
         extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
         extern "c" fn rmdir(path: [*:0]const u8) c_int;
     };
-    var template = "/tmp/openmx-pack-XXXXXX".*;
+    var template = "/tmp/permalloy-pack-XXXXXX".*;
     const root = std.mem.span(c.mkdtemp(&template) orelse return error.SkipZigTest);
     defer _ = c.rmdir(root.ptr);
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -778,7 +778,7 @@ test "a pack's n-gram table is the one named, else the one beside the model or a
 }
 
 test "the architecture is read off a file's first key, where that is what it holds" {
-    var template = "/tmp/openmx-arch-XXXXXX".*;
+    var template = "/tmp/permalloy-arch-XXXXXX".*;
     const c = struct {
         extern "c" fn mkstemp(template: [*:0]u8) c_int;
     };

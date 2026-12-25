@@ -1,4 +1,4 @@
-"""Holds the documents to the code: options, OPENMX_* variables, the fast profile's values, links, file names and tables.
+"""Holds the documents to the code: options, PERMALLOY_* variables, the fast profile's values, links, file names and tables.
 Needs neither a model nor a build.
 
     python3 -I -B tests/test_docs.py
@@ -11,7 +11,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PAGES = [ROOT / "README.md", ROOT / "bench/README.md", *sorted((ROOT / "docs").glob("*.md"))]
 # Named by the unit tests alone.
-NOT_SETTINGS = {"OPENMX_A", "OPENMX_B", "OPENMX_AB_NOT_SET", "OPENMX_SETTING_TEST"}
+NOT_SETTINGS = {"PERMALLOY_A", "PERMALLOY_B", "PERMALLOY_AB_NOT_SET", "PERMALLOY_SETTING_TEST"}
 # Made by the build; part of a benchmark's made-up project.
 NOT_HERE = {"src/kernel_sums.txt", "tools/report.py"}
 
@@ -52,18 +52,18 @@ def described():
     out = {}
     for table in tables(read("docs/TUNING.md")):
         for row in table[2:]:
-            for name in re.findall(r"`(OPENMX_\w+)`", row[0]):
+            for name in re.findall(r"`(PERMALLOY_\w+)`", row[0]):
                 out[name] = dict(zip(table[0], row))
     return out
 
 
 class Docs(unittest.TestCase):
     def test_every_variable_is_described_and_exists(self):
-        used = {n for f in (ROOT / "src").glob("*.zig") for n in re.findall(r'"(OPENMX_\w+)"', f.read_text(encoding="utf-8"))}
+        used = {n for f in (ROOT / "src").glob("*.zig") for n in re.findall(r'"(PERMALLOY_\w+)"', f.read_text(encoding="utf-8"))}
         self.assertEqual(used - NOT_SETTINGS, set(described()))
 
     def test_the_variables_of_every_build(self):
-        used = {n for f in (ROOT / "src").glob("*.zig") for n in re.findall(r'\bos\.setting\("(OPENMX_\w+)"', f.read_text(encoding="utf-8"))}
+        used = {n for f in (ROOT / "src").glob("*.zig") for n in re.findall(r'\bos\.setting\("(PERMALLOY_\w+)"', f.read_text(encoding="utf-8"))}
         section = read("docs/TUNING.md").split("## Read by every build")[1].split("\n## ")[0]
         self.assertEqual(used - NOT_SETTINGS, {row[0].strip("`") for row in tables(section)[0][2:]})
 
@@ -85,7 +85,7 @@ class Docs(unittest.TestCase):
             want = code[const].strip('"')
             if "<<" in want:
                 want = str(int(want.split("<<")[0]) << int(want.split("<<")[1]))
-            said = rows["OPENMX_" + name]["`fast`"].strip("`")
+            said = rows["PERMALLOY_" + name]["`fast`"].strip("`")
             self.assertEqual({"on": "true", "1": "true"}.get(said, said) if want == "true" else said, want, name)
 
     def test_links_lead_somewhere(self):

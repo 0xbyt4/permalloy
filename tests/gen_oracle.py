@@ -3,7 +3,7 @@
     python -I tests/gen_oracle.py <Qwen4-35B-A3B release dir> <mlx-serve qwen4_chat_template.json> <out.json>
 
 Needs `tiktoken`. The release dir supplies tiktoken.model, tokenizer_config.json and encoding_qwen4.py (the
-reference `Qwen4ChatEncoder`); the mlx-serve fixture supplies conversation shapes. `openmx selftest` replays the
+reference `Qwen4ChatEncoder`); the mlx-serve fixture supplies conversation shapes. `permalloy selftest` replays the
 result with no Python.
 """
 
@@ -76,7 +76,7 @@ cases = []
 fixture = json.load(open(cases_path))["cases"]
 extra_cases = [
     {
-        "id": "openmx/tool_reorder",
+        "id": "permalloy/tool_reorder",
         "messages": [
             {"role": "user", "content": "weather in Paris and Rome?"},
             {
@@ -100,7 +100,7 @@ extra_cases = [
         "extra": {"reasoning_effort": "low"},
     },
     {
-        "id": "openmx/image_parts",
+        "id": "permalloy/image_parts",
         "messages": [
             {"role": "developer", "content": "Be brief."},
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text", "text": "What is this?"}]},

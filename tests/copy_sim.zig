@@ -3,13 +3,13 @@
 //! counts rounds, rows and time by kind of edit. Its tokens a second compare rules; they are not a speed of the engine.
 //!
 //!     python3 -I -B tests/copy_texts.py > texts.txt
-//!     zig build-exe --dep openmx -Mroot=tests/copy_sim.zig -Mopenmx=src/state.zig -O ReleaseSafe $FW --name copy_sim
+//!     zig build-exe --dep permalloy -Mroot=tests/copy_sim.zig -Mpermalloy=src/state.zig -O ReleaseSafe $FW --name copy_sim
 //!     ./copy_sim texts.txt [resume level] [wide rows] [a kind of edit: one line for each of its texts]
 //!
 //! ($FW: the frameworks build.sh links.) The head's drafts come as often as they did on real replies: 0.96 where the
 //! text repeats, 0.75 elsewhere.
 const std = @import("std");
-const state = @import("openmx");
+const state = @import("permalloy");
 const model = state.model;
 const sample = state.sample;
 const Slot = state.Slot;

@@ -1,4 +1,4 @@
-// GatedDeltaNet's updates kept apart from its state (OPENMX_GDN_LAZY). A forward over several rows would else write the
+// GatedDeltaNet's updates kept apart from its state (PERMALLOY_GDN_LAZY). A forward over several rows would else write the
 // whole state after each row, megabytes a layer, for a cut back to it that rarely comes. Here the state after a row is
 // the base, the state in one slot, with the updates of the log's `log_n` entries from `log_at` on done to it in turn.
 // An entry is a row's: each value head's decay, each key head's raw keys, then each value dim's step along them. LOG

@@ -1,4 +1,4 @@
-"""Trains the draft head (the MTP block) of a Qwen4-35B-A3B pack to the pack's own trunk, and writes the file that openmx
+"""Trains the draft head (the MTP block) of a Qwen4-35B-A3B pack to the pack's own trunk, and writes the file that permalloy
 loads from beside the pack. docs/DRAFT_HEAD.md tells the steps. `train` and `targets` need numpy and MLX; `texts` and
 `streams` need Python alone."""
 import argparse
@@ -17,7 +17,7 @@ PICKS, THETA = 8, 10000000.0
 TOP_P, TOP_K = 0.95, 20                         # the sampling the drafts are trained for
 SHORTLIST = 32768                               # the ids the engine's head drafts over first
 STREAM_MAGIC, HEAD_MAGIC = 0x31504453, 0x32545048
-STREAM_TAIL = 4 + 64 * 8                        # an OPENMX_STREAMDUMP record's end: a float, 64 candidates
+STREAM_TAIL = 4 + 64 * 8                        # an PERMALLOY_STREAMDUMP record's end: a float, 64 candidates
 WARM_ROWS = 8192                                # the engine's own warm-up chunk, not a text
 TYPES = {0: ('f32', 1, 4), 1: ('f16', 1, 2), 3: ('q4_1', 32, 20), 12: ('q4_k', 256, 144), 14: ('q6_k', 256, 210), 30: ('bf16', 1, 2)}
 Q4_1, F16, I32 = 3, 1, 26
@@ -157,7 +157,7 @@ def texts(a):
 
 
 def send_streams(a):
-    """Each text as a prompt, so that an engine started with OPENMX_STREAMDUMP writes the trunk's streams for it."""
+    """Each text as a prompt, so that an engine started with PERMALLOY_STREAMDUMP writes the trunk's streams for it."""
     for i, line in enumerate(open(a.texts)):
         post(a.url, '/completion', {'prompt': json.loads(line)['ids'], 'n_predict': 1})
         print(i, flush=True)

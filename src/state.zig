@@ -133,7 +133,7 @@ pub const Slot = struct {
     wide_out: usize = 0,
     /// Tests: a round that can be wide is, with this many rows read out at most (0: as `wideOut` weighs it).
     force_wide: usize = 0,
-    /// OPENMX_WIDE_TWIN (bench): the row family's logits rows of the last wide round's read-out rows (`wideTwin`).
+    /// PERMALLOY_WIDE_TWIN (bench): the row family's logits rows of the last wide round's read-out rows (`wideTwin`).
     wide_twin_rows: []f32 = &.{},
     /// The request's sampler while it decodes here: above temperature 0 the head's drafts are drawn by it, not
     /// taken greedily.
@@ -159,7 +159,7 @@ pub const Slot = struct {
     /// forwards whose drafts were the text's since the head last drafted in their place.
     head_comes: [copy_buckets][model.slots - 1]f32 = @splat(@splat(0.9)),
     copy_runs: usize = 0,
-    /// OPENMX_COPY_RESUME (`Model.copy_resume`): the copy followed through its changes; and whether the last round's
+    /// PERMALLOY_COPY_RESUME (`Model.copy_resume`): the copy followed through its changes; and whether the last round's
     /// drafts are told apart by their own place in the repeat, `copy_since` tokens long since its last change (`draftBucket`).
     track: copying.Track = .{},
     staged: bool = false,
@@ -173,10 +173,10 @@ pub const Slot = struct {
     /// runs that made one.
     by_chance: [10]f32 = .{ 0.3, 0.45, 0.5, 0.55, 0.57, 0.58, 0.6, 0.65, 0.7, 0.9 },
     first_comes: f32 = 0.8,
-    /// Each draft's chance under the head that drew it and the head's best chance, for OPENMX_DRAFTLOG.
+    /// Each draft's chance under the head that drew it and the head's best chance, for PERMALLOY_DRAFTLOG.
     chance: [model.slots - 1]f32 = undefined,
     top_chance: [model.slots - 1]f32 = undefined,
-    /// OPENMX_TWIN (bench, `twin`): a spare copy of the recurrent state, and the 1-row forwards' logits rows.
+    /// PERMALLOY_TWIN (bench, `twin`): a spare copy of the recurrent state, and the 1-row forwards' logits rows.
     twin_save: ?model.Recurrent = null,
     twin_rows: []f32 = &.{},
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
@@ -348,7 +348,7 @@ pub const Slot = struct {
             // room. The draft is copied from the text where a copy makes more tokens a millisecond than the head's
             // draft (no pass of the head to pay for), else it is the head's. Without the head, a copy or none.
             const limit = @min(room, md.draft_rows);
-            // `Model.copy_max` (the exact profile's, or OPENMX_COPY_MAX): the copy may fill more rows than the head's
+            // `Model.copy_max` (the exact profile's, or PERMALLOY_COPY_MAX): the copy may fill more rows than the head's
             // drafts do (no pass of the head).
             const copy_limit = if (md.copy_max != 0 and limit >= 2) @min(room, md.copy_max) else limit;
             const by_head = if (!md.hp.mtp or limit < 2) Plan{ .n = 1, .rate = 1 } else self.fastest(&self.comes, self.draftMs(), limit);
@@ -367,7 +367,7 @@ pub const Slot = struct {
         const forced = md.forcedRows();
         if (forced != 0 and md.hp.mtp) {
             n = @max(1, @min(forced, room));
-            // OPENMX_ROWS_ADAPT (bench): the set rows are the most a forward takes, not the count. The head's drafts
+            // PERMALLOY_ROWS_ADAPT (bench): the set rows are the most a forward takes, not the count. The head's drafts
             // fill as many rows as make the most tokens a millisecond by the slot's own rates and times (`fastest`):
             // all of them while the drafts come, two or one while they do not. Not where the text repeats: the copy
             // weighs its rows itself below. `greedy`: only while the drafts are not drawn, as above temperature 0 the
@@ -401,7 +401,7 @@ pub const Slot = struct {
             }
         }
         const stepwise = model.bench and md.policy == .stepwise and md.hp.mtp and !self.copying and forced == 0;
-        // OPENMX_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
+        // PERMALLOY_CHAIN (bench) or the `fast` profile: the chance that the drafts made so far all come, by the head's chances for them.
         var chain: f32 = 1;
         if (self.copying) {
             @memcpy(ids[1..n], copy[0 .. n - 1]);
@@ -699,7 +699,7 @@ pub const Slot = struct {
         self.wide_comes[b] = 1 - broke / (self.wide_seen[b] + wide_prior_rows);
     }
 
-    /// A wide round's draft at `row`, verified: the copy's chance of going on, and OPENMX_TIMING's counts.
+    /// A wide round's draft at `row`, verified: the copy's chance of going on, and PERMALLOY_TIMING's counts.
     fn wideVerified(self: *Slot, came: bool) void {
         self.copyCame(came);
         if (!model.clock.on) return;
@@ -735,7 +735,7 @@ pub const Slot = struct {
         self.chunked = false;
     }
 
-    /// OPENMX_WIDE_TWIN (bench): runs `ids` (a wide round's, from the state it starts from) on the row family, in
+    /// PERMALLOY_WIDE_TWIN (bench): runs `ids` (a wide round's, from the state it starts from) on the row family, in
     /// forwards of up to 5 rows (the narrow rounds' widest in the speed profile), keeps the logits of its last `out`
     /// rows, and puts the state back as it was. The wide forward that follows overwrites the keys, values and head
     /// history these wrote.
@@ -760,7 +760,7 @@ pub const Slot = struct {
         md.putState(st, cur, self.twin_save.?);
     }
 
-    /// OPENMX_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
+    /// PERMALLOY_WIDE_TWIN: each read-out row of the wide round just run against the row family's (`wideTwin`). A line a
     /// row: `widetwin <position of its token> <row> <best ids the same 0/1> <largest |logit difference| among either
     /// path's best 64> <KL(row family || wide) over the whole vocabulary, nats> <best id, row family> <best id, wide>
     /// <the row family's gap between its best two logits>`.
@@ -805,7 +805,7 @@ pub const Slot = struct {
 
     const Plan = struct { n: usize, rate: f32 };
 
-    /// OPENMX_TWIN (bench): runs `ids` (the token and its draft) as two forwards of one row from the slot's state, keeps
+    /// PERMALLOY_TWIN (bench): runs `ids` (the token and its draft) as two forwards of one row from the slot's state, keeps
     /// each one's logits, and puts the state back as it was: the 2-row forward that follows starts from the same
     /// state, so its rows can be compared with these (`twinCompare`). The 2-row forward overwrites the keys, values
     /// and head history the 1-row forwards wrote.
@@ -827,7 +827,7 @@ pub const Slot = struct {
         md.putState(st, cur, self.twin_save.?);
     }
 
-    /// OPENMX_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
+    /// PERMALLOY_TWIN: each row of the 2-row forward just run against the 1-row forward of the same token on the same
     /// state. A line a row: `twin <position> <row> <logits whose bits differ> <max |diff|> <argmax 1-row> <argmax
     /// 2-row> <1-row gap between its best two logits>`.
     fn twinCompare(self: *Slot, md: *model.Model, pos: usize) void {
@@ -873,7 +873,7 @@ pub const Slot = struct {
         return out;
     }
 
-    /// OPENMX_GPU_CHAIN: up to `n - 1` drafts behind `ids[0]` drawn on the GPU, one pass of the head behind another
+    /// PERMALLOY_GPU_CHAIN: up to `n - 1` drafts behind `ids[0]` drawn on the GPU, one pass of the head behind another
     /// (`model.Model.draftChain`), into `ids[1..]`: how many. Null where it cannot: the sampler's chain does
     /// not run there (`Sampler.forGpu`), or the head drafts over every id here.
     fn draftOnGpu(self: *Slot, md: anytype, ids: *[model.slots]u32, n: usize) !?usize {
@@ -995,7 +995,7 @@ pub const Slot = struct {
     }
 
     /// The place of `token` among the head's candidates by their chance (0: its best; -1: not among them), for
-    /// OPENMX_DRAFTLOG: how often the token that came was the head's second or third pick says what drafting more
+    /// PERMALLOY_DRAFTLOG: how often the token that came was the head's second or third pick says what drafting more
     /// than one candidate at a place could gain.
     fn rankIn(q: *const sample.Proposal, token: u32) i32 {
         const w = for (q.ids[0..q.n], q.p[0..q.n]) |id, p| {
@@ -1239,12 +1239,12 @@ pub const Cache = struct {
         return .{ .md = md, .interval = markInterval(md.ctx) };
     }
 
-    /// OPENMX_MARK_INTERVAL (bench): the tokens between periodic marks, 512 at least. A mark holds the recurrent
+    /// PERMALLOY_MARK_INTERVAL (bench): the tokens between periodic marks, 512 at least. A mark holds the recurrent
     /// state (`Hparams.gdnState` + `histBytes`: about 66 MB for Qwen4-35B-A3B), and a prompt forward ends at each,
     /// so a short interval costs memory and splits the prompt's chunks.
     fn markInterval(ctx: usize) usize {
         const default = @max(8192, ctx / 16);
-        const v = model.knob("OPENMX_MARK_INTERVAL") orelse return default;
+        const v = model.knob("PERMALLOY_MARK_INTERVAL") orelse return default;
         const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return default;
         return if (n == 0) default else @max(512, n);
     }
@@ -1253,8 +1253,8 @@ pub const Cache = struct {
     /// weights are slow the first time the GPU takes them, which is now rather than in a request. A slot left out
     /// takes its memory when a conversation first needs it.
     pub fn warm(self: *Cache, count: usize) !void {
-        // OPENMX_WARM_ROWS (bench): a shorter forward than the longest, which takes seconds of the load.
-        const rows = if (model.knob("OPENMX_WARM_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch self.md.chunk_rows else self.md.chunk_rows;
+        // PERMALLOY_WARM_ROWS (bench): a shorter forward than the longest, which takes seconds of the load.
+        const rows = if (model.knob("PERMALLOY_WARM_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch self.md.chunk_rows else self.md.chunk_rows;
         const ids = try gpa.alloc(u32, @min(@max(1, @min(rows, self.md.chunk_rows)) + 1, self.md.ctx));
         defer gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(1000 + 7 * i);
@@ -1732,7 +1732,7 @@ const RH = struct {
         };
         // A new forward's drafts, and how long a repeat of the text each goes on with (`Sampler` holds some to less of
         // q by it): the text's own next tokens lengthen the run behind the token, any other draft ends it. A copy followed
-        // past a change (OPENMX_COPY_RESUME) goes on where this search finds none.
+        // past a change (PERMALLOY_COPY_RESUME) goes on where this search finds none.
         if (s.temperature == 0 and row == 0 and slot.drafted != 0 and fm.copy_resume == 0) {
             var next_ones: [model.max_wide - 1]u32 = undefined;
             const m = Slot.copied(ids[0 .. ids.len - 1], ids[ids.len - 1], &next_ones, fm.copy_window);
@@ -1849,7 +1849,7 @@ test "the real slot loop with speculative sampling keeps the sequences' distribu
         .{ .name = "rows 5 chain and least T1.0 slots6 nocopy", .temperature = 1.0, .top_k = 0, .top_p = 1, .slots = 6, .copy = false, .forced = 5, .chain = 0.12, .least = 0.2 },
         .{ .name = "stepwise T0.9 top_p0.95 slots4 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 4, .copy = true, .policy = .stepwise },
         .{ .name = "stepwise T1.0 top_k4 slots6 nocopy", .temperature = 1.0, .top_k = 4, .top_p = 1, .slots = 6, .copy = false, .policy = .stepwise },
-        // Set rows as the most a forward takes (OPENMX_ROWS_ADAPT).
+        // Set rows as the most a forward takes (PERMALLOY_ROWS_ADAPT).
         .{ .name = "rows 5 adapt T0.9 top_p0.95 slots6 copy", .temperature = 0.9, .top_k = 0, .top_p = 0.95, .slots = 6, .copy = true, .forced = 5, .rows_adapt = .always },
     };
     const trials = 400_000;
@@ -1974,7 +1974,7 @@ test "adapted rows take all set rows while the drafts come, and two or one while
 }
 
 test "greedy adapted rows leave drawn drafts as the set rows run them" {
-    // OPENMX_ROWS_ADAPT=greedy at temperature 1: the same plan as without it, so the same tokens from the same draws.
+    // PERMALLOY_ROWS_ADAPT=greedy at temperature 1: the same plan as without it, so the same tokens from the same draws.
     var tokens: [2][600]u32 = undefined;
     var forwards: [2]usize = undefined;
     for ([_]model.RowsAdapt{ .off, .greedy }, 0..) |mode, k| {
@@ -2262,7 +2262,7 @@ test "wide copy rounds keep the sequences' distribution: breaks, the drafts that
 }
 
 test "copied drafts past the draft rows keep the sequences' distribution" {
-    // The copy toy under the fixed policy (no set rows, no wide rounds) with OPENMX_COPY_MAX: the copy's rates start
+    // The copy toy under the fixed policy (no set rows, no wide rounds) with PERMALLOY_COPY_MAX: the copy's rates start
     // high every reply, so forwards of 3 and more rows run and their later drafts are verified.
     const Case = struct { name: []const u8, temperature: f32, top_k: usize, top_p: f32 };
     const cases = [_]Case{
@@ -2742,28 +2742,28 @@ test "a slot grows and shrinks with its conversation and keeps its bytes, also w
     try std.testing.expectEqual(@as(usize, 16 * 4), st.kv_k.bytes().len);
 }
 
-test "OPENMX_MARK_INTERVAL sets the tokens between periodic marks, 512 at least; unset, 0 or unreadable keeps the default" {
+test "PERMALLOY_MARK_INTERVAL sets the tokens between periodic marks, 512 at least; unset, 0 or unreadable keeps the default" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    defer _ = c.unsetenv("OPENMX_MARK_INTERVAL");
-    _ = c.unsetenv("OPENMX_MARK_INTERVAL");
+    defer _ = c.unsetenv("PERMALLOY_MARK_INTERVAL");
+    _ = c.unsetenv("PERMALLOY_MARK_INTERVAL");
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(32768));
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
     try std.testing.expectEqual(@as(usize, 16384), Cache.markInterval(262144));
-    _ = c.setenv("OPENMX_MARK_INTERVAL", "2048", 1);
+    _ = c.setenv("PERMALLOY_MARK_INTERVAL", "2048", 1);
     if (!model.bench) {
         // The product build does not read the variable.
         try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
         return;
     }
     try std.testing.expectEqual(@as(usize, 2048), Cache.markInterval(131072));
-    _ = c.setenv("OPENMX_MARK_INTERVAL", "100", 1);
+    _ = c.setenv("PERMALLOY_MARK_INTERVAL", "100", 1);
     try std.testing.expectEqual(@as(usize, 512), Cache.markInterval(131072));
-    _ = c.setenv("OPENMX_MARK_INTERVAL", "0", 1);
+    _ = c.setenv("PERMALLOY_MARK_INTERVAL", "0", 1);
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
-    _ = c.setenv("OPENMX_MARK_INTERVAL", "x", 1);
+    _ = c.setenv("PERMALLOY_MARK_INTERVAL", "x", 1);
     try std.testing.expectEqual(@as(usize, 8192), Cache.markInterval(131072));
 }
 

@@ -1,9 +1,9 @@
-//! The few OS services openmx needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
+//! The few OS services permalloy needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
 const std = @import("std");
 
-/// An environment setting: `name`, which starts with OPENMX_.
+/// An environment setting: `name`, which starts with PERMALLOY_.
 pub fn setting(comptime name: [:0]const u8) ?[*:0]const u8 {
-    comptime if (!std.mem.startsWith(u8, name, "OPENMX_")) @compileError("a setting's name starts with OPENMX_: " ++ name);
+    comptime if (!std.mem.startsWith(u8, name, "PERMALLOY_")) @compileError("a setting's name starts with PERMALLOY_: " ++ name);
     return std.c.getenv(name);
 }
 
@@ -156,7 +156,7 @@ pub fn makeDirs(path: [:0]u8) void {
 }
 
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
-/// puts `bin/openmx` beside `libexec/openmx`, and `kernels/` is beside the binary, not the link.
+/// puts `bin/permalloy` beside `libexec/permalloy`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
     var n: u32 = buf.len;
     if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
@@ -488,10 +488,10 @@ test "onlyFile takes the one match, none, or refuses to choose among several" {
             return std.mem.startsWith(u8, name, "mmproj") and std.mem.endsWith(u8, name, ".gguf");
         }
     }.f;
-    var template = "/tmp/openmx-onlyfile-XXXXXX".*;
+    var template = "/tmp/permalloy-onlyfile-XXXXXX".*;
     const dir = std.mem.span(c.mkdtemp(&template) orelse return error.SkipZigTest);
     defer _ = c.rmdir(dir.ptr);
-    try std.testing.expect(try onlyFile(a, "/nonexistent-openmx-dir", isTower, "--mmproj") == null);
+    try std.testing.expect(try onlyFile(a, "/nonexistent-permalloy-dir", isTower, "--mmproj") == null);
     try std.testing.expect(try onlyFile(a, dir, isTower, "--mmproj") == null);
     var paths: [3][std.fs.max_path_bytes]u8 = undefined;
     const names = [_][]const u8{ "notes.txt", "mmproj-b.gguf", "mmproj-a.gguf" };
@@ -528,16 +528,16 @@ test "text of a file is printed without its control characters, and the rest of 
     }) |c| try std.testing.expectEqualStrings(c[1], try std.fmt.bufPrint(&buf, "{f}", .{plain(c[0])}));
 }
 
-test "a setting is read under its OPENMX_ name" {
+test "a setting is read under its PERMALLOY_ name" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    _ = c.unsetenv("OPENMX_SETTING_TEST");
-    try std.testing.expect(setting("OPENMX_SETTING_TEST") == null);
-    _ = c.setenv("OPENMX_SETTING_TEST", "set", 1);
-    try std.testing.expectEqualStrings("set", std.mem.span(setting("OPENMX_SETTING_TEST").?));
-    _ = c.unsetenv("OPENMX_SETTING_TEST");
+    _ = c.unsetenv("PERMALLOY_SETTING_TEST");
+    try std.testing.expect(setting("PERMALLOY_SETTING_TEST") == null);
+    _ = c.setenv("PERMALLOY_SETTING_TEST", "set", 1);
+    try std.testing.expectEqualStrings("set", std.mem.span(setting("PERMALLOY_SETTING_TEST").?));
+    _ = c.unsetenv("PERMALLOY_SETTING_TEST");
 }
 
 test "a span of a file reads whole on several threads, and one past its end does not" {

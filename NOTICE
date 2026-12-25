@@ -1,10 +1,10 @@
-openmx
-Copyright (c) 2026 The openmx contributors
+permalloy
+Copyright (c) 2026 The permalloy contributors
 
-openmx is a modified version of Mote. It starts from Mote at commit e1a6e36
+permalloy is a modified version of Mote. It starts from Mote at commit e1a6e36
 and adds its own changes on top.
 
-openmx as a whole is distributed under the MIT License (see LICENSE). It
+permalloy as a whole is distributed under the MIT License (see LICENSE). It
 incorporates third-party work that remains under its own license, listed below.
 Those licenses continue to apply to those portions. A copy of the Apache
 License, Version 2.0 ships with this distribution as LICENSE-APACHE-2.0.
@@ -13,7 +13,7 @@ The source comments at each site name their upstream too. Where an entry below
 says "Licensed under the MIT License", the terms are the permission notice and
 the disclaimer in LICENSE, under the copyright lines of that entry.
 
-The authors named here have not reviewed or endorsed openmx.
+The authors named here have not reviewed or endorsed permalloy.
 
 --------------------------------------------------------------------------------
 Mote
@@ -21,9 +21,9 @@ https://github.com/ddalcu/mote
 Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
-openmx is built on Mote: the engine, the Metal kernels, the server and the
+permalloy is built on Mote: the engine, the Metal kernels, the server and the
 tests come from Mote. The attributions in Mote's NOTICE are carried over below,
-but for that of its agent mode, which openmx removed; others are added.
+but for that of its agent mode, which permalloy removed; others are added.
 
 --------------------------------------------------------------------------------
 mlx-serve

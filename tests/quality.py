@@ -1,6 +1,6 @@
 """What the lossy parts of the fast profile cost in quality, measured against the exact model.
 
-    python3 -I tests/quality.py logits <openmx-bench> <model.gguf> <ids file> [rows]
+    python3 -I tests/quality.py logits <permalloy-bench> <model.gguf> <ids file> [rows]
     python3 -I tests/quality.py pq <server log>
     python3 -I tests/quality.py rules <server log>
     python3 -I tests/quality.py widetwin <server log>
@@ -12,18 +12,18 @@ run's: how often the pick changes, how far the pick's log-probability moves, and
 over the tokens both top 5 lists hold. Its ids file holds token ids separated by spaces (from the server's
 `POST /tokenize`). It loads the model once per run, one run at a time.
 
-`pq` reads a server log written with OPENMX_PQLOG=1 (bench build, `--profile fast --accept 0.5`) and computes, for each verified draft, the
+`pq` reads a server log written with PERMALLOY_PQLOG=1 (bench build, `--profile fast --accept 0.5`) and computes, for each verified draft, the
 distribution the lenient acceptance rule actually draws from against the model's own (`sample.zig`
 `speculateAt`), and their total variation distance. The exact rule gives 0, and so do copied drafts, which fast
 holds to the exact rule. No model run is needed beyond the one
 that wrote the log.
 
 `rules` reads the same log and compares acceptance rules on its rows: the exact rule, lenient 0.5, lenient with a
-bound on the distance (OPENMX_LENIENT_TV, `sample.zig` `boundedStand`) and lenient only for drafts the row gives at
+bound on the distance (PERMALLOY_LENIENT_TV, `sample.zig` `boundedStand`) and lenient only for drafts the row gives at
 least a chance. For each: how often a draft stands, how far the row's draw is from the model's (for these rules
 the distance is exactly the chance they add), and the tokens a forward would bring against lenient 0.5's.
 
-`widetwin` reads a server log written with OPENMX_WIDE_TWIN=1 (bench build) and sums its per-row comparison of
+`widetwin` reads a server log written with PERMALLOY_WIDE_TWIN=1 (bench build) and sums its per-row comparison of
 wide copy rounds against the row family: how often the pick differs, and the KL divergence.
 """
 
@@ -37,11 +37,11 @@ LENIENT = 0.5
 REPEAT_RUN = 16
 # The fast profile's lossy settings as bench knobs (src/model.zig speed_profile; docs/TUNING.md).
 NUMERIC = [
-    ("output head q4_1", {"OPENMX_REPACK": "out=q4_1"}),
-    ("dense tiles from 3 rows", {"OPENMX_TILE": "attn_qkv_gate,attn_q.,output.weight", "OPENMX_TILE_MIN": "3"}),
+    ("output head q4_1", {"PERMALLOY_REPACK": "out=q4_1"}),
+    ("dense tiles from 3 rows", {"PERMALLOY_TILE": "attn_qkv_gate,attn_q.,output.weight", "PERMALLOY_TILE_MIN": "3"}),
     (
         "both",
-        {"OPENMX_REPACK": "out=q4_1", "OPENMX_TILE": "attn_qkv_gate,attn_q.,output.weight", "OPENMX_TILE_MIN": "3"},
+        {"PERMALLOY_REPACK": "out=q4_1", "PERMALLOY_TILE": "attn_qkv_gate,attn_q.,output.weight", "PERMALLOY_TILE_MIN": "3"},
     ),
 ]
 
@@ -91,7 +91,7 @@ def compare_logits(exact, other):
 def run_logits(binary, model, ids_path, rows, env):
     full = dict(os.environ)
     for k in list(full):
-        if k.startswith("OPENMX_"):
+        if k.startswith("PERMALLOY_"):
             del full[k]
     full.update(env)
     out = subprocess.run([binary, "logits", model, ids_path, str(rows)], capture_output=True, text=True, check=True, env=full)
@@ -196,7 +196,7 @@ def lenient_report(lines, lenient=LENIENT, repeat_run=REPEAT_RUN):
 
 def acceptance(p, q, held, rule):
     """The chance that a draft drawn from q stands on a row with distribution p (`speculateAt`), under `rule`:
-    ("exact",), ("lenient",), ("bound", most) as OPENMX_LENIENT_TV, or ("from", least): lenient only for a draft
+    ("exact",), ("lenient",), ("bound", most) as PERMALLOY_LENIENT_TV, or ("from", least): lenient only for a draft
     whose p is at least `least`. Its gain over the exact rule is also the distance of the row's draw from p."""
     exact = sum(min(p.get(t, 0.0), qt) for t, qt in q.items())
     if held >= 1 or rule[0] == "exact":

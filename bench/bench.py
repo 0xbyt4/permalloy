@@ -468,7 +468,7 @@ class Endpoint:
                     raise ServerError(f"error in the stream: {chunk['error']}")
                 if chunk.get("usage"):
                     usage = chunk["usage"]
-                # llama.cpp-style servers add a `timings` object; openmx sends one in the last chunk.
+                # llama.cpp-style servers add a `timings` object; permalloy sends one in the last chunk.
                 if isinstance(chunk.get("timings"), dict):
                     timings = chunk["timings"]
                 for choice in chunk.get("choices") or []:
@@ -1449,7 +1449,7 @@ def main(argv=None):
         return 1
 
     result = {
-        "tool": "openmx-bench",
+        "tool": "permalloy-bench",
         "version": VERSION,
         "url": args.url,
         "model": args.model,

@@ -8251,7 +8251,7 @@
 ]
 },
 {
-"id": "openmx/tool_reorder",
+"id": "permalloy/tool_reorder",
 "messages": [
 {
 "role": "user",
@@ -8827,7 +8827,7 @@
 ]
 },
 {
-"id": "openmx/image_parts",
+"id": "permalloy/image_parts",
 "messages": [
 {
 "role": "developer",

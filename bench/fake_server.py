@@ -4,15 +4,15 @@
 
 It counts one token per word, sleeps as long as a server with the given speeds would take, and streams
 made-up words. With `tools` in the request it answers with one call of the first tool, sent whole at the
-end as openmx sends tool calls. `POST /tokenize` is there unless `no_tokenize` (see below). Its prefix cache
-works as openmx's: a prompt's tokens that equal the start of an
+end as permalloy sends tool calls. `POST /tokenize` is there unless `no_tokenize` (see below). Its prefix cache
+works as permalloy's: a prompt's tokens that equal the start of an
 earlier request's tokens (its prompt and its reply, the reply as a client sends it back) are cached and cost
 no prompt time; one token is always read. With `drafts` it adds llama-server's `timings` draft counters to
-the last chunk; with `timings` it adds openmx's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
+the last chunk; with `timings` it adds permalloy's own clock (prompt_n, prompt_ms, predicted_n, predicted_ms)
 there too; with `reasoning_tokens` it streams that many words of `reasoning_content` before the reply;
 with `slots` it keeps only the last that many requests' tokens for its cache.
 
-It also offers llama-server's `/tokenize`, `/detokenize` and `/completion`, as openmx does. Its tokenizer gives each word an id,
+It also offers llama-server's `/tokenize`, `/detokenize` and `/completion`, as permalloy does. Its tokenizer gives each word an id,
 and with `parse_special` it splits control tokens (`<|...|>`, `<think>`, `<tool_call>` and their ends) off as
 words of their own. `/completion` reads ids, caches them as the chat path does, and streams one id a chunk: the
 thought's words, then `</think>`, then the reply's words, as the first parameter of a call of the first tool

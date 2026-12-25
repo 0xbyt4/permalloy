@@ -1,4 +1,4 @@
-"""The chat endpoint end to end, against a running openmx server.
+"""The chat endpoint end to end, against a running permalloy server.
 
     python3 -I tests/api.py <port> <context tokens the server was started with> <the server's log>
     python3 -I tests/api.py <port> --undrafted <the first run's log>

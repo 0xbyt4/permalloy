@@ -62,13 +62,13 @@ The rules the engine follows (`src/gguf.zig`, `src/main.zig`):
 Start the engine with the path of part 1:
 
 ```
-out/openmx <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
+out/permalloy <model dir>/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
 ```
 
 ### If you give no model path
 
 Without a `.gguf` path the engine searches these directories under your home directory, down to four levels:
-`.openmx/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
+`.permalloy/models`, `.mlx-serve/models`, `.cache/huggingface/hub`, `.lmstudio/models`, `.cache/lm-studio/models`.
 It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
 
 If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
@@ -78,17 +78,17 @@ Enter alone takes the pack it suggests: the measured one, GSQ-RCO-IQ3_XXS, where
 that fits. Type the number of another pack to take that one. You can also name the pack when you start:
 
 ```sh
-out/openmx GSQ-RCO-IQ3_XXS
+out/permalloy GSQ-RCO-IQ3_XXS
 ```
 
 This takes the pack from the folders above if it is there. Otherwise it asks, downloads the measured weights and vision
 tower with the Q8_0 n-gram table (38.2 GB in all), and starts the server. For the GSQ-RCO packs the downloader always
 takes the Q8_0 table, not the measured BF16 one.
 
-A download goes to `~/.openmx/models/` with `/usr/bin/curl`. If it stops, run the same command again. The engine
+A download goes to `~/.permalloy/models/` with `/usr/bin/curl`. If it stops, run the same command again. The engine
 compares the size of each file, not its SHA-256: see [How to check the files](#how-to-check-the-files).
 
-`out/openmx models` lists all packs, which of them fit and which are on your Mac. On a terminal it then asks which to
+`out/permalloy models` lists all packs, which of them fit and which are on your Mac. On a terminal it then asks which to
 download; Enter downloads none. "Fits" counts the weights, the vision tower and 1 GiB more, not the copies that the
 `fast` profile makes on an M5 ([README](../README.md#what-the-fast-profile-changes)).
 
@@ -114,7 +114,7 @@ The rest of this section is about the GSQ-RCO repository.
   engine.
 - Makers and licence: Qwen4-35B-A3B is by the Qwen team (Alibaba Cloud), the GSQ-RCO packs by the Deep Algorithms and
   Systems Lab at ISTA, the other packs by Unsloth. All three state the Apache License 2.0 (read on 2026-12-25). Read the
-  licence on the model card before you use the files. The makers have no part in openmx.
+  licence on the model card before you use the files. The makers have no part in permalloy.
 
 ### Download the files by hand
 
@@ -154,7 +154,7 @@ same command again (`--continue-at -`).
 
    ```sh
    cd <the folder of this repository>
-   out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
+   out/permalloy ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
    ```
 
 The folder name `~/models/qwen4-gsq-rco` is an example. Any folder works, if the three files keep this layout.
