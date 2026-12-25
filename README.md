@@ -185,7 +185,6 @@ An older build with the lenient rule, which was the default at that time.
 | API chat requests with tool calls | 122 to 150 tok/s |
 | An API tool call that writes a file again (copy drafting) | 492 to 520 tok/s |
 | Memory footprint | 24.4 GB (context size and slot count not recorded) |
-| An internal set of 30 hard single-answer tasks | 29 of 30, on two seeds |
 
 We did not measure any other Mac or memory size, the Q8_0 n-gram table, any other model or quant, or the speed of
 the `exact` profile.
@@ -267,5 +266,6 @@ bench/     a measurement tool for any OpenAI-compatible server
 
 ## License
 
-MIT, see [LICENSE](LICENSE). openmx keeps mote's copyright. Third-party work keeps its own license:
+MIT, see [LICENSE](LICENSE). openmx keeps mote's copyright. One kernel and the encoder of the chat format come from work
+under the Apache License 2.0. Third-party work keeps its own license:
 [NOTICE](NOTICE) lists it.

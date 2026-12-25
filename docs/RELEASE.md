@@ -52,11 +52,11 @@ What is in the commits goes public with them, and only a rewrite of the history 
 
 ## 3. Licences
 
-1. `LICENSE` keeps upstream's copyright line, `LICENSE-APACHE-2.0` is there, and `NOTICE` names upstream at `e1a6e36`.
+1. `LICENSE` holds the MIT text and nothing else, with upstream's copyright line, `LICENSE-APACHE-2.0` is there, and `NOTICE` names upstream at `e1a6e36`.
 2. Each project that a source comment names as the origin of code is in `NOTICE`:
 
    ```sh
-   git grep -n -i -E 'ported|adapted|lifted|taken by way|values from|after (mlx|llama)' HEAD -- src kernels
+   git grep -n -i -E 'port of|ported|adapted|lifted|taken by way|values from|follows|transformers|pillow|after (mlx|llama)' HEAD -- src kernels
    ```
 
 3. `docs/MODELS.md` states no more about the model's licence than the model card.
@@ -92,11 +92,8 @@ one chat request and one with a picture. Each gap that you find is a fix to the 
 
 ## Open when this page was written (2026-12-24)
 
-- One Mac was measured. The oldest macOS that works is not known, and no GPU without matrix units has run the kernels
+- One Mac was measured. Apple's headers give macOS 26 as the oldest that can work; it was not tried, and no GPU without matrix units has run the kernels
   ([HARDWARE.md](HARDWARE.md)).
-- `tests/vision.py` fails on one of its five pictures, the one of 1700 x 1100: 3 of its 1,802 rows have a cosine of 0.971
-  to 0.987 to the reference's, under the test's 0.99 (2026-12-25). The build of 2026-12-23 gives the same values. Half
-  precision alone does not explain it: the reference with its linear steps rounded so keeps these rows above 0.9998.
 - The Q8_0 n-gram table, which the engine prefers and the downloader fetches, was not measured.
 - No OpenAI client library was run against the server ([API.md](API.md#using-openai-client-libraries)).
 - The files that make the `fast` profile faster are not published, and `screen.proj` has no documented way to make its input.

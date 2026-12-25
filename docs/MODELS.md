@@ -14,7 +14,7 @@ The setup that all published numbers were measured with uses three files:
 
 | File | Bytes | What it is | Required |
 |---|---|---|---|
-| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 | The model weights: a community quant of about 3 bits a weight. | Yes |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 | The model weights at about 3 bits each, a quant by the Deep Algorithms and Systems Lab at ISTA. | Yes |
 | `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | The n-gram embedding table (PLE in the names of the options and tensors). The model's second part. | Yes |
 | `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 | The vision tower. It turns images into rows the model reads. | No: only for image input |
 
@@ -114,8 +114,9 @@ The rest of this section is about the GSQ-RCO repository.
 - The downloader also offers the packs IQ2_S, Q2_K_XL and IQ3_S. They have the sizes in `src/models.zig` at this
   revision. The repository holds more packs, which the downloader does not offer. None of these was measured with this
   engine.
-- Licence: the GSQ-RCO repository and the base Qwen4-35B-A3B model are under the Apache License 2.0. Read the
-  licence on the model card before you use the files.
+- Makers and licence: Qwen4-35B-A3B is by the Qwen team (Alibaba Cloud), the GSQ-RCO packs by the Deep Algorithms and
+  Systems Lab at ISTA, the other packs by Unsloth. All three state the Apache License 2.0 (read on 2026-12-25). Read the
+  licence on the model card before you use the files. The makers have no part in openmx.
 
 ### Download the files by hand
 
