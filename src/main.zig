@@ -45,7 +45,7 @@ const usage =
     \\
     \\Speed against exactness:
     \\  --profile fast|exact fast unless given: the fastest settings measured, some of which change the output a little;
-    \\                       exact: none of them, the model's own output
+    \\                       exact: no shortcut, the model's own output; only the order of sums may differ
     \\  --accept S           above 0, at most 1: the share of the draft head's chance that a draft is held to. 1, the exact
     \\                       rule, unless given; lower is faster, and the output changes (not shown harmless)
     \\  --bend K             above 1: where the model is unsure, move a token's chances towards the draft's by at most K times.
@@ -55,8 +55,9 @@ const usage =
     \\                       (--accept below 1, --bend and --weights are not for --profile exact)
     \\  --no-mtp             no drafts from the model's draft head
     \\  --no-copy            no drafts copied from the text (or PERMALLOY_NO_COPY set)
-    \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact, where drafts copied
-    \\                       from the text may fill up to 6 rows (the fast profile sets its own rows)
+    \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact on M1 to M4 or before
+    \\                       macOS 27, where drafts copied from the text may fill up to 6 rows (elsewhere the profiles
+    \\                       set their own rows, up to 8)
     \\
     \\Other commands:
     \\  permalloy models                               the packs: which this Mac has, which it can hold; download one

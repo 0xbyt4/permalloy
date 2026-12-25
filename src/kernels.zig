@@ -430,7 +430,7 @@ pub const Kernels = struct {
 
     /// `matvec` of a packed bank: the same buffers.
     pub fn mxBank(self: *Kernels, o: Mat) !Launch {
-        const upto = if (model.knob("PERMALLOY_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else BANK_LANES;
+        const upto = if (model.knob("PERMALLOY_BANK_LANES")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch BANK_LANES else if (model.fast()) BANK_LANES else 0;
         return self.mxBankBy(o, if (o.m <= upto) .lanes else .matrix);
     }
 
@@ -444,8 +444,9 @@ pub const Kernels = struct {
                 return if (model.knob(name)) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch default else default;
             }
         }.of;
-        // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows.
-        const split: usize = if (o.pair) num("PERMALLOY_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and o.m == 8) 4 else 8) else num("PERMALLOY_BANK_SPLIT", 4);
+        // The largest codebook leaves threadgroup memory for the sums of half as many simdgroups at 8 rows. The `exact` profile
+        // splits K alike in every forward: a row's sums must not depend on how many rows it has.
+        const split: usize = if (o.pair) num("PERMALLOY_BANK_SPLIT_PAIR", if (o.ty == .iq2_s and (o.m == 8 or !model.fast())) 4 else 8) else num("PERMALLOY_BANK_SPLIT", 4);
         const macros = [_]Macro{
             .{ .name = "TY", .value = @intFromEnum(o.ty) },
             .{ .name = "K", .value = @intCast(o.k) },                    .{ .name = "N", .value = @intCast(o.n) },

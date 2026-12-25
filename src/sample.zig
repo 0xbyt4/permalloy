@@ -469,6 +469,13 @@ pub fn textTail(ids: []const u32, last_n: usize) struct { at: usize, n: usize } 
     return .{ .at = at, .n = n };
 }
 
+/// The chance of the first of `cands`, the best, among them at temperature 1.
+pub fn bestChance(cands: []const Cand) f32 {
+    var sum: f32 = 0;
+    for (cands) |c| sum += @exp(c.logit - cands[0].logit);
+    return 1 / sum;
+}
+
 /// The chance that the draft at `at` stands under PERMALLOY_LENIENT_TV (`speculateAt`): the exact rule's min(1, p / q),
 /// moved towards the lenient rule's min(1, p / (held q)) as far as the bound `most` allows. Over a draw of the
 /// draft from q the lenient rule adds sum min(q, p / held) - sum min(p, q) to the chance that a draft stands, and

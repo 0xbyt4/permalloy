@@ -160,11 +160,11 @@ Select a profile with `--profile`:
 | Profile | Output | Use it when |
 |---|---|---|
 | `fast` (default) | lossy | you want the measured speed |
-| `exact` | that of the model file, with no speed shortcut | you compare outputs, or want no change to them |
+| `exact` | that of the model file: its weights at their own precision, no shortcut; only the order in which floats are added may differ | you compare outputs, or want no change to them |
 
 "Lossy" means that `fast` changes the probabilities of the next token a little.
 [What the fast profile changes](#what-the-fast-profile-changes) lists each change with its measured size. `exact` is
-slower: see [Measurements](#measurements).
+slower: see [Measurements](#measurements), and [What the exact profile promises](#what-the-exact-profile-promises).
 
 Both profiles use drafts, and both accept a draft by the exact rule, so drafts do not change the output distribution.
 Three options trade more of it for speed, and are off unless you give them: `--accept` below 1, `--bend` and `--weights`.
@@ -185,7 +185,7 @@ Three options trade more of it for speed, and are off unless you give them: `--a
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load, also where the memory holds it |
-| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 6 rows; 1: no drafts. The `fast` profile sets its own rows (8), so there only 1 has an effect |
+| `--draft-rows 1\|2` | the rows of a decode forward. 1: no drafts. Both profiles set their own rows (up to 8) on an M5 with macOS 27, so there 2 has no effect. On M1 to M4 and before macOS 27, `exact` takes 2 (one draft a step) unless given, and drafts copied from the text may fill up to 6 rows |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 | `--conversations DIR` | [keep the conversations across restarts](#keep-conversations-across-restarts) in this folder; nothing is written unless given |
 
@@ -294,7 +294,8 @@ machines or two builds, run `bench/bench.py` on each with the same options.
 
 ## What the fast profile changes
 
-Four parts of the `fast` profile change the output distribution of the model. The KL divergence says how far: 0 is no change.
+Four parts of the `fast` profile change the numbers that the model puts out. The first two, and the third before macOS 27, take a
+shortcut; the rest is the rounding of sums. The KL divergence says how far: 0 is no change.
 
 1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
    2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
@@ -307,15 +308,14 @@ Four parts of the `fast` profile change the output distribution of the model. Th
    path. They run only on GPUs with matrix units.
 3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
    weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
-   these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
+   these weights on the matrix units. The sums are not bit-identical to those of the plain kernels, but
    they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.3 GB of
-   memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
+   memory. `exact` does this too (below). On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
 4. On GPUs with matrix units and Metal 4.1, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
-   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
-   activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
-   logits. Smaller forwards and prompts keep their precision.
+   order, with the same values. The GPU holds one copy, about 0.4 GB larger than the file's banks. The sums are added in another
+   order: a mean KL divergence of 1.2e-5 over 1,600 rows of logits in forwards of 8 rows. `exact` does this too (below).
 
 All four need the matrix units, so on M1 to M4 no part of `fast` changes the output distribution.
 
@@ -324,6 +324,27 @@ draft.
 
 `--accept` with a value below 1 selects a lenient rule for the `fast` profile: more drafts stand and replies are faster, but
 the output distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
+
+## What the exact profile promises
+
+`exact` uses every weight at the file's own precision, holds every draft to the exact rule and takes no shortcut. Only the order in
+which floats are added may differ from one path to another.
+
+- **The file's weights.** Every weight is used with the values the file gives it. On an M5 with macOS 27 (matrix units and Metal 4.1) the
+  load lays the large ones out in another order, without a change of a value.
+- **Activations are not cut down to 16 bits in the forwards that write the reply.** The matrix units multiply 16-bit halfs, so an activation goes in as
+  two: its rounded value and what the rounding left out. Together they keep about 22 bits of it, where a 32-bit float
+  has 24. At most 1 part in 4 million of an activation is lost, less than the rounding of the sums.
+- **Every draft is held to the exact rule**, so drafts do not change the output distribution. A row's sums do not depend on
+  how many drafts run beside it: at temperature 0 the reply is the same with drafts and without. Above it, a seed
+  gives other tokens with drafts than without, from the same distribution.
+- **What is left is the order in which floats are added.** It differs between GPU generations too. Against the plain kernels
+  on an M5 Pro, each forward from the same state, no best token changed: a mean KL divergence of 1.7e-7 over 4,000 rows of logits in
+  forwards of 5 rows, and of 1.4e-5 over 1,600 in forwards of 8. Nearly all of the second is one row in which a near tie fell the
+  other way. That row falls the same way when every activation stays a float and only the order of the sums changes.
+- **Prompts** are read in chunks whose activations are 16-bit halfs, in both profiles. `exact` does not take logits
+  from that path for text that the model gives back, as the wide copy rounds of `fast` do.
+- **The conversation's keys and values** of the attention layers are kept as 16-bit halfs, in both profiles.
 
 [docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
 Settings in the environment are named `PERMALLOY_*`. The product build (`out/permalloy`) reads only four of

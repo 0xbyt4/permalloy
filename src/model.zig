@@ -134,8 +134,8 @@ pub const speed_profile = struct {
     pub const wide_packed: u8 = 0;
     /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
     pub const head_file = true;
-    /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`). From 4 rows on
-    /// a bank's activations go in as halfs: a mean KL of 1.1e-3 a row of logits.
+    /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`), the values as they
+    /// are.
     pub const bank_one = true;
 };
 
@@ -152,11 +152,24 @@ pub const default_copy_window: usize = 8192;
 const wake_default = true;
 const awake_default: u32 = 30_000;
 
-/// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
+/// The `exact` profile's settings. Every weight keeps the file's precision, no activation of a reply's forwards goes in as a
+/// single half, every draft is held to the exact rule: what is left is the order in which floats are added. A row's sums
+/// do not depend on the rows beside it, so a greedy reply is the same with drafts and without.
 pub const exact_profile = struct {
-    /// The most rows of a forward whose drafts are copied from the text (`Model.copy_max`). A copied draft needs no
-    /// pass of the head, and every draft is verified, so the output stays the same. Measured on an M5 Pro: replies
-    /// that copy text came faster, byte for byte the same at temperature 0; others did not change.
+    /// The weights packed for the matrix units, in forwards of every row count: one that ran packed from 2 rows on alone
+    /// (`speed_profile.mx`) would give a row other last bits with a draft than without.
+    pub const mx = "attn_qkv_gate,shexp,ssm_out,attn_q.,attn_output,output.weight,hc_,eh_proj";
+    /// As `speed_profile.bank_one`; the matrix units multiply in forwards of every row count (`Kernels.mxBank`).
+    pub const bank_one = true;
+    /// The copy of the output head at 2 bits serves the drafts alone (`speed_profile.head_keep`); the reply's logits are all the
+    /// file's head's.
+    pub const head_keep: usize = speed_profile.head_keep;
+    pub const rows: u8 = 8;
+    /// Where the banks run packed a row more is cheap (about 1 ms of 11), and runs of drafts are cut as in `fast`.
+    pub const chain: f32 = 0.65;
+    pub const least: f32 = 0.3;
+    /// Where they do not (M1 to M4, macOS 26, a pack of other types) a row more takes 4 ms or was never timed: one draft of the
+    /// head a forward, or this many rows of copied ones (`Model.copy_max`).
     pub const copy_max: usize = 6;
 };
 
@@ -192,6 +205,8 @@ pub const Tuning = struct {
     wide: usize = 0,
     repack: ?[]const u8 = null,
     screen: usize = 0,
+    /// The two stages are for the draft head alone, with no `screen`.
+    screen_drafts: bool = false,
     wake: bool = wake_default,
     awake: u32 = awake_default,
     head_keep: usize = 0,
@@ -199,9 +214,27 @@ pub const Tuning = struct {
     head_file: bool = false,
     bank_one: bool = false,
 
-    pub fn resolve() Tuning {
+    /// `banks`: the expert banks run packed, as far as is known.
+    pub fn resolve(banks: bool) Tuning {
         var t: Tuning = .{};
-        if (!fast()) t.copy_max = exact_profile.copy_max;
+        if (!fast()) {
+            t.mx = exact_profile.mx;
+            t.bank_one = exact_profile.bank_one;
+            if (!banks) t.copy_max = exact_profile.copy_max else {
+                t.force_rows[0] = exact_profile.rows;
+                t.force_count = 1;
+                t.chain = exact_profile.chain;
+                t.least = exact_profile.least;
+                t.gpu_chain = speed_profile.gpu_chain;
+                t.head_keep = exact_profile.head_keep;
+                t.screen_drafts = true;
+                t.draft_below = speed_profile.draft_below;
+                t.draft_seen = speed_profile.draft_seen;
+                t.seen_far = speed_profile.seen_far;
+                t.copy_rows = speed_profile.copy_rows;
+                t.copy_window = speed_profile.copy_window;
+            }
+        }
         if (fast()) {
             t.draft_below = speed_profile.draft_below;
             t.draft_seen = speed_profile.draft_seen;
@@ -254,6 +287,10 @@ pub const Tuning = struct {
         return t;
     }
 };
+
+/// PERMALLOY_AB_ROWS (bench): a row of logits further than this from the plain forward's, as KL, gets a line of its own. The mean
+/// over some thousand rows is mostly that of a few, in which one or the other forward's sums picked another expert.
+const ab_far = 1e-6;
 
 /// PERMALLOY_AB (bench): each decode forward also runs under other settings, from the same state on the same tokens, before
 /// it runs for real: "PERMALLOY_A=1 PERMALLOY_B=x;PERMALLOY_C=2" is two variants, of two settings and of one. A variant's
@@ -2330,6 +2367,8 @@ pub const Model = struct {
     /// PERMALLOY_SCREEN=<n>: the trunk's output head in two stages, in forwards that do not ask for every logit
     /// (`whole_head`).
     screen: ?Screen = null,
+    /// `screen` serves the draft head's shortlist alone (`exact_profile.head_keep`): the trunk's logits are the whole head's.
+    screen_drafts: bool = false,
     /// The next forwards' logits are all exact: a request that reads more than the best of them (`api.Run.readsAll`).
     whole_head: bool = true,
     /// `links` were made: a state keeps the embedding's rows of its own ids for them (`State.far_embd`).
@@ -2370,7 +2409,7 @@ pub const Model = struct {
     /// (`state.Slot.next`). Off: every such forward takes the set rows. PERMALLOY_ROWS_ADAPT=greedy: only while the
     /// drafts are not drawn (temperature 0, or PERMALLOY_SPEC=0); any other value: always.
     rows_adapt: RowsAdapt = .off,
-    /// With no set rows (the `exact` profile: `exact_profile.copy_max`; PERMALLOY_COPY_MAX in the bench build), the most
+    /// With no set rows (the `exact` profile without packed banks: `exact_profile.copy_max`; PERMALLOY_COPY_MAX in the bench build), the most
     /// rows of a forward whose drafts are copied from the text (0: `draft_rows`, as the head's drafts). A copied draft
     /// needs no pass of the head, and every draft is verified.
     copy_max: usize = 0,
@@ -2459,7 +2498,7 @@ pub const Model = struct {
             std.debug.print("a context of {d} tokens: --ctx takes 1 to {d}\n", .{ n, most_ctx });
             return error.BadContext;
         };
-        const tuning = Tuning.resolve();
+        var tuning = Tuning.resolve(true);
         loadPhase("open the file and the GPU", &phase);
 
         const md = try gpa.create(Model);
@@ -2504,6 +2543,7 @@ pub const Model = struct {
         }
         md.nax = dev.matrixUnits();
         try md.packBanks();
+        tuning = Tuning.resolve(md.banked.count() != 0);
         loadPhase("wait for the trial of the matrix units", &phase);
         // Only where the specials start at `special_from`, as in this tokenizer.
         if (hp.mtp and hp.vocab > special_from and hp.vocab - special_from <= 512) {
@@ -2585,7 +2625,8 @@ pub const Model = struct {
         if (knob("PERMALLOY_TWICE")) |v| md.twice = std.mem.span(v);
         loadPhase("the settings", &phase);
         const patch: ?TrainedHead = if (tuning.head_file and md.hp.mtp) try md.trainedHead(path) else null;
-        if (tuning.screen != 0) try md.makeScreen(tuning.screen);
+        md.screen_drafts = tuning.screen == 0 and tuning.screen_drafts and tuning.head_keep != 0 and md.draft_below != 0;
+        if (tuning.screen != 0 or md.screen_drafts) try md.makeScreen(if (md.screen_drafts) speed_profile.screen else tuning.screen);
         // The file's ids need the two stages, and a shortlist that no setting asks for by its size.
         if (patch) |p| if (md.draft_below != 0 and md.screen != null and tuning.head_keep != 0 and knob("PERMALLOY_DRAFT_SHORT") == null) try md.listDrafts(p.ids);
         try md.makeHeadScreen(tuning.head_keep);
@@ -2776,7 +2817,7 @@ pub const Model = struct {
                 if (b.ty == t.ty and (b.up == null) == (up == null)) break;
             } else try banks.append(gpa, .{ .ty = t.ty, .k = @intCast(t.dims[0]), .data = t.data, .up = up });
         };
-        return units.differs(gpa, ker, forms.items, banks.items, hp.hc, hp.dim, tuning.screen != 0 and ker.coarsens(hp.dim));
+        return units.differs(gpa, ker, forms.items, banks.items, hp.hc, hp.dim, (tuning.screen != 0 or tuning.screen_drafts) and ker.coarsens(hp.dim));
     }
 
     /// Whether `table` bytes stay in the file cache of a machine whose GPU may hold `working_set` bytes, beside the
@@ -3309,7 +3350,7 @@ pub const Model = struct {
         // An PERMALLOY_AB variant's own list holds for its programs.
         const list = (if (Trial.active != null) if (knob("PERMALLOY_MX")) |v| std.mem.span(v) else md.mx else md.mx) orelse return false;
         // Under `screen` no forward of some rows reads the output head whole, but for the rare request (`whole_head`).
-        if (md.screen != null and std.mem.eql(u8, wt.leaf, "output.weight")) return false;
+        if (md.screen != null and !md.screen_drafts and std.mem.eql(u8, wt.leaf, "output.weight")) return false;
         return m <= max_rows and mxTakes(list, wt.leaf, m) and md.ker.packs(wt.ty, wt.k);
     }
 
@@ -4163,7 +4204,7 @@ pub const Model = struct {
             const from = b.steps.items.len;
             try b.linear(out, s.x, s.logits, .{});
             // The trunk's own forwards of a few rows: `add_y` is off in a chunk's, which reads out one row a prompt.
-            if (add_y and b.prefix.len == 0) if (md.screen) |sc| {
+            if (add_y and b.prefix.len == 0 and !md.screen_drafts) if (md.screen) |sc| {
                 for (b.steps.items[from..]) |*step| step.when = .whole;
                 const rest = b.steps.items.len;
                 try b.screened(sc);
@@ -4473,7 +4514,7 @@ pub const Model = struct {
         md.links = if (level >= 2) md.links_kept else null;
         md.stage_serial = level == 0;
         md.spin = level == 3;
-        const tuning = Tuning.resolve();
+        const tuning = Tuning.resolve(md.banked.count() != 0);
         md.chain = cut orelse if (level == 4) 0.65 else tuning.chain;
         md.least = if (level == 4) 0.3 else tuning.least;
         std.debug.print("turn {c}\n", .{c});
@@ -5271,6 +5312,7 @@ pub const Model = struct {
             };
             const far = Trial.divergence(a, b);
             t.kl[v] += far.kl;
+            if (knob("PERMALLOY_AB_ROWS") != null and far.kl > ab_far) std.debug.print("ab {d}: row {d} of {d} at {d}: KL {e:.2}\n", .{ v + 1, r + 1, read, pos + r, far.kl });
             t.flips[v] += @intFromBool(!far.same_best);
             for (Trial.chains, &t.sets[v], &t.apart[v]) |stages, *sets, *apart| {
                 const d = Trial.drawn(a, b, stages);
@@ -5573,7 +5615,7 @@ pub const Model = struct {
         // PERMALLOY_DIAG_NOWAIT the trunk's barriers ("1"), or those ahead of the steps so named.
         const skip: ?[]const u8 = if (knob("PERMALLOY_DIAG_SKIP")) |v| std.mem.span(v) else null;
         // PERMALLOY_WHOLE_HEAD (bench): the head over every id where PERMALLOY_SCREEN would run its two stages.
-        const whole_head = md.screen == null or md.whole_head or knob("PERMALLOY_WHOLE_HEAD") != null;
+        const whole_head = md.screen == null or md.screen_drafts or md.whole_head or knob("PERMALLOY_WHOLE_HEAD") != null;
         const bans = !whole_head and md.screen.?.banned.as(u32)[0] != 0;
         const nowait: ?[]const u8 = if (knob("PERMALLOY_DIAG_NOWAIT")) |v| std.mem.span(v) else null;
         var first: ?metal.Commands = null;
@@ -6315,7 +6357,7 @@ test "in the bench build a knob that is set wins over the fast profile, and PERM
     defer profile = before;
 
     profile = .fast;
-    const plain = Tuning.resolve();
+    const plain = Tuning.resolve(true);
     try std.testing.expectEqual(@as(usize, 1), plain.force_count);
     try std.testing.expectEqual(speed_profile.rows, plain.force_rows[0]);
     try std.testing.expect(plain.repack == null);
@@ -6341,7 +6383,7 @@ test "in the bench build a knob that is set wins over the fast profile, and PERM
     _ = c.setenv("PERMALLOY_HEAD_SCREEN", "64", 1);
     _ = c.setenv("PERMALLOY_DRAFT_SHORT", "0", 1);
     _ = c.setenv("PERMALLOY_WIDE", "0", 1);
-    const set = Tuning.resolve();
+    const set = Tuning.resolve(true);
     if (!bench) {
         // The product build: the same settings as with no knob set.
         try std.testing.expectEqualDeep(plain, set);
@@ -6363,18 +6405,28 @@ test "in the bench build a knob that is set wins over the fast profile, and PERM
 
     profile = .exact;
     for (names) |n| _ = c.unsetenv(n);
-    const exact = Tuning.resolve();
-    try std.testing.expectEqual(@as(usize, 0), exact.force_count);
-    try std.testing.expect(exact.repack == null);
+    const exact = Tuning.resolve(true);
+    // Nothing that rounds or leaves out: no dense tiles, no wide rounds, no head in two stages, no weights made again.
+    try std.testing.expect(exact.repack == null and exact.tile == null);
     try std.testing.expectEqual(@as(usize, 0), exact.screen);
-    try std.testing.expectEqual(@as(usize, 0), exact.head_keep);
-    try std.testing.expect(exact.draft_below == null);
-    try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
+    try std.testing.expect(exact.screen_drafts and !plain.screen_drafts);
+    try std.testing.expectEqual(@as(usize, 0), exact.wide);
+    // A weight that runs packed does so in every forward: a row's bits do not hang on its draft.
+    for ([_][]const u8{ "attn_qkv_gate.weight", "ffn_up_shexp.weight", "ssm_out.weight", "attn_q.weight", "attn_output.weight", "output.weight", "hc_ffn_up.weight", "nextn.eh_proj.weight", "ffn_gate_inp.weight" }) |leaf| {
+        for (2..max_rows + 1) |m| try std.testing.expectEqual(Model.mxTakes(exact.mx.?, leaf, 1), Model.mxTakes(exact.mx.?, leaf, m));
+    }
+    try std.testing.expectEqual(exact_profile.rows, exact.force_rows[0]);
+    try std.testing.expectEqual(@as(usize, 0), exact.copy_max);
+    // Where the banks do not run packed: one draft of the head a forward, and more of the text's.
+    const slow = Tuning.resolve(false);
+    try std.testing.expectEqual(@as(usize, 0), slow.force_count);
+    try std.testing.expect(slow.draft_below == null and !slow.gpu_chain and !slow.copy_rows);
+    try std.testing.expectEqual(exact_profile.copy_max, slow.copy_max);
     // No bit of the output hangs on these: on in both.
     try std.testing.expect(exact.wake and plain.wake);
     try std.testing.expectEqual(plain.awake, exact.awake);
     _ = c.setenv("PERMALLOY_COPY_MAX", "0", 1);
-    try std.testing.expectEqual(@as(usize, 0), Tuning.resolve().copy_max);
+    try std.testing.expectEqual(@as(usize, 0), Tuning.resolve(false).copy_max);
 }
 
 test "PERMALLOY_FAIL names a reply's forward, its sixth to hang, or its end" {

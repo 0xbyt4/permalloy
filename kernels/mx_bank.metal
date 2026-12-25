@@ -3,8 +3,11 @@
 // looks its 32 weights of a step up in the codebook as halfs, straight into the matrix units' registers; a row's scale
 // is applied to the step's sums. So a token more costs the lanes nothing and reads only the experts nobody else picked.
 //
+// The left operand is mx_walk.h's: rows 0-7 the activations rounded to halfs, rows 8-15 what the rounding left out. The
+// units multiply 16 rows whatever the forward has, so the second half costs them nothing, and an activation keeps about
+// 22 bits. A row's sums do not depend on how many rows there are, nor on who else picked its experts.
+//
 // The packed layout: mx_bank.h.
-// The activations go in as halfs: a product is within 3e-4 of matvec.metal's (relative).
 // Macros: TY (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s), K, N, M (at most 8), PICKS (8), PAIR (matvec.metal's), SPLIT (simdgroups that share K), XDIV (as matvec.metal's).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -53,18 +56,14 @@ kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [
     auto r = op.get_destination_cooperative_tensor<L, Q, float>();
     auto a = op.get_left_input_cooperative_tensor<half, half, float>();
     auto b = op.get_right_input_cooperative_tensor<half, half, float>();
-    // Runs of 4: of the left operand (4 of them) and of the result.
-#define RUNS 4
+    // A lane holds a row's sums of its rounded activations and, 4 elements on, those of what the rounding left (mx_left):
+    // of the group's rows rn[0] and rn[1], in fours, for token `tm`.
     const uint first = sg % SPLIT * (K / 32 / SPLIT);
-    const device float *xm[RUNS]; bool live[RUNS]; uint rn[RUNS], rm[RUNS];
-    for (uint i = 0; i < RUNS; i++) {
-        const uint2 aat = at_(a, 4 * i), rat = at_(r, 4 * i);
-        const uint am = aat.y;
-        const uint abits = am * 8 < 32 ? (lo >> (am * 8)) & 255 : (hi >> (am * 8 - 32)) & 255;
-        live[i] = am < M && abits != 0;
-        xm[i] = x + size_t(XDIV == 1 ? am * 8 + ctz(abits | 256) : am) * K + first * 32 + aat.x;
-        rn[i] = rat.x / 4; rm[i] = rat.y;
-    }
+    const uint2 rat = at_(r, 0);
+    const uint tm = rat.y, rn[2] = { rat.x / 4, rat.x / 4 + 4 };
+    const uint tbits = tm * 8 < 32 ? (lo >> (tm * 8)) & 255 : (hi >> (tm * 8 - 32)) & 255;
+    const bool live = tm < M && tbits != 0;
+    const device float *xm = x + size_t(XDIV == 1 ? tm * 8 + ctz(tbits | 256) : tm) * K + first * 32 + at_(a, 0).x;
 #if PAIR
     const device uchar *bank = sg >= SPLIT ? up : w;
 #else
@@ -76,16 +75,18 @@ kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [
 #if SC16
     const uint r0 = at_(b, 0).y & 7;
 #endif
-    float4 v[RUNS], d[RUNS];
-    for (uint i = 0; i < RUNS; i++) v[i] = 0;
+    float4 v[2] = { 0, 0 }, d[2];
     for (uint s = 0; s < K / 32 / SPLIT; s++) {
-        if (s == 0 || (in + s) % 8 == 0) { for (uint i = 0; i < RUNS; i++) d[i] = PART * float4(((const device half4 *)p)[rn[i]]); p += 64 + (s == 0 ? in * STEP : 0); }
+        if (s == 0 || (in + s) % 8 == 0) { for (uint i = 0; i < 2; i++) d[i] = PART * float4(((const device half4 *)p)[rn[i]]); p += 64 + (s == 0 ? in * STEP : 0); }
 #pragma unroll
-        for (uint i = 0; i < RUNS; i++) {
-            float4 f = live[i] ? *(const device float4 *)(xm[i] + s * 32) : float4(0);
-            const half4 h = half4(f);
+        for (uint i = 0; i < 2; i++) {
+            const float4 f = live ? *(const device float4 *)(xm + s * 32 + 16 * i) : float4(0);
+            const half4 h = half4(f), l = half4(f - float4(h));
 #pragma unroll
-            for (uint e = 0; e < 4; e++) a[4 * i + e] = h[e];
+            for (uint e = 0; e < 4; e++) {
+                a[8 * i + e] = h[e];
+                a[8 * i + 4 + e] = l[e];
+            }
         }
 #if GRID8
         const uint at8 = lane / 2;
@@ -122,8 +123,9 @@ kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [
         }
         op.run(a, b, r);
 #pragma unroll
-        for (uint i = 0; i < RUNS; i++) {
-            const float4 got = float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+        for (uint i = 0; i < 2; i++) {
+            const uint e = 8 * i;
+            const float4 got = float4(r[e], r[e + 1], r[e + 2], r[e + 3]) + float4(r[e + 4], r[e + 5], r[e + 6], r[e + 7]);
 #if SC16
             v[i] += d[i] * got;
 #else
@@ -134,7 +136,7 @@ kernel void mx_bank(const device uchar *w [[buffer(0)]], const device float *x [
         p += STEP;
     }
     threadgroup float part[SPLIT * (1 + PAIR)][M][32];
-    for (uint i = 0; i < RUNS; i++) if (rm[i] < M) *(threadgroup float4 *)&part[sg][rm[i]][rn[i] * 4] = v[i];
+    if (tm < M) for (uint i = 0; i < 2; i++) *(threadgroup float4 *)&part[sg][tm][rn[i] * 4] = v[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
     const uint row = tg.x * 32 + lane;
