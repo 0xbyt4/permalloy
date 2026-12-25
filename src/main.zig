@@ -45,7 +45,7 @@ const usage =
     \\
     \\Speed against exactness:
     \\  --profile fast|exact fast unless given: the fastest settings measured, some of which change the output a little;
-    \\                       exact: none of them, the model's own output
+    \\                       exact: no shortcut, the model's own output; only the order of sums may differ
     \\  --accept S           above 0, at most 1: the share of the draft head's chance that a draft is held to. 1, the exact
     \\                       rule, unless given; lower is faster, and the output changes (not shown harmless)
     \\  --bend K             above 1: where the model is unsure, move a token's chances towards the draft's by at most K times.

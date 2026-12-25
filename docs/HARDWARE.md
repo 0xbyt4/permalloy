@@ -94,8 +94,8 @@ fast it is.
 | Decode attention: `attn_tile` (tensor ops) with matrix units, else `attn_walk`. | src/model.zig `attention` | attn_walk | attn_walk |
 | MoE chunk tile: 64 rows with matrix units. Without them, 32 rows (8x8 simdgroup matrices), and 8 rows in short chunks. | src/model.zig `program`; src/kernels.zig `MOE_TILE_ROWS`, `MOE_SIMD_TILE_ROWS`, `MOE_SMALL_TILE_ROWS` | 32, 8 in short chunks | 32, 8 in short chunks |
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig `nax_small_chunk_rows`, `small_chunk_rows` | 256 | 256 |
-| Packed weights (`PERMALLOY_MX`, `mx_matvec`, `mx_hc`; `auto` in the `fast` profile): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off |
-| Packed expert banks (`PERMALLOY_BANK_ONE`, on in the `fast` profile): matrix units and Metal 4.1. Without them the kernels read the file's banks. | src/kernels.zig `banks`; src/model.zig `packBanks` | Off | Off |
+| Packed weights (`PERMALLOY_MX`, `mx_matvec`, `mx_hc`; in both profiles, under `exact` for every row count): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off |
+| Packed expert banks (`PERMALLOY_BANK_ONE`, on in both profiles): matrix units and Metal 4.1. Without them the kernels read the file's banks. | src/kernels.zig `banks`; src/model.zig `packBanks` | Off | Off |
 | The output head in two stages (`PERMALLOY_SCREEN`, on in the `fast` profile): matrix units and Metal 4.1. Without them the file's own head scores every token ([below](#the-output-head-without-the-two-stages)). | src/kernels.zig `coarsens`; src/model.zig `makeScreen` | Off | Off |
 | The last tokens of a prompt, 24 at most, go through decode forwards: matrix units. Without them, as many as one decode forward takes. | src/model.zig `short_read` | 8 (4 on a small machine) | 8 (4 on a small machine) |
 | Idle work that keeps the GPU awake between forwards (`PERMALLOY_AWAKE`): matrix units and 20 cores, where it was timed. | src/model.zig `load` | Off | Off |

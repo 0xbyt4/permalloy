@@ -680,6 +680,58 @@ test "a packed bank equals the CPU's products: every packed type, 1-8 tokens, sh
     };
 }
 
+test "a packed bank gives a row the same bits in a forward of 1 to 8 rows, as the exact profile runs it" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const picks = 8;
+    if (!g.ks.banks(.iq3_s, 512, 32, picks)) return error.SkipZigTest;
+    try std.testing.expect(!permalloy.model.fast());
+    var prng = std.Random.DefaultPrng.init(31);
+    const rng = prng.random();
+    const experts = 13;
+    const Case = struct { k: usize, n: usize, pair: bool };
+    const cases = [_]Case{ .{ .k = 2048, .n = 64, .pair = true }, .{ .k = 512, .n = 160, .pair = false } };
+    inline for (.{ GgmlType.iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for (cases) |c| {
+        var mx: [2]metal.Buffer = undefined;
+        for (&mx) |*b| {
+            const file = try g.dev.buffer(kernels.rowBytes(ty, c.k) * c.n * experts);
+            defer file.deinit();
+            const ref = try gpa.alloc(f32, experts * c.n * c.k);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, c.k, experts * c.n, file.bytes(), ref);
+            b.* = try g.dev.buffer(kernels.Kernels.bankBytes(ty, c.k, experts * c.n).?);
+            try g.run(try g.ks.mxBankPack(ty, c.k, experts * c.n), &.{ file, b.* }, &.{ 0, 0 });
+        }
+        defer for (mx) |b| b.deinit();
+        const x = try g.dev.buffer(8 * picks * c.k * 4);
+        defer x.deinit();
+        for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+        const pick = try g.dev.buffer(8 * picks * 8);
+        defer pick.deinit();
+        for (0..8) |t| for (0..picks) |i| {
+            pick.as(u32)[2 * (t * picks + i)] = @intCast((5 * t + i) % experts);
+            pick.as(f32)[2 * (t * picks + i) + 1] = rng.float(f32) + 0.5;
+        };
+        const size = picks * c.n * 4;
+        const out = try g.dev.buffer(8 * size);
+        defer out.deinit();
+        const whole = try gpa.alloc(u8, 8 * size);
+        defer gpa.free(whole);
+        const row_x = (if (c.pair) @as(usize, 1) else picks) * c.k * 4;
+        // All 8 rows first, then the same rows some at a time.
+        for ([_]usize{ 8, 1, 2, 3, 5, 7 }) |m| {
+            var at: usize = 0;
+            while (at + m <= 8) : (at += m) {
+                @memset(out.bytes(), 0xFF);
+                try g.run(try g.ks.mxBank(.{ .ty = ty, .k = c.k, .n = c.n, .m = m, .picks = picks, .own_rows = !c.pair, .pair = c.pair, .act = if (c.pair) .none else .weigh }), &.{ mx[0], x, out, mx[1], pick }, &.{ 0, at * row_x, 0, 0, at * picks * 8 });
+                if (m == 8) @memcpy(whole, out.bytes()[0..whole.len]) else try std.testing.expectEqualSlices(u8, whole[at * size ..][0 .. m * size], out.bytes()[0 .. m * size]);
+            }
+        }
+    };
+}
+
 test "a bank's weight rows a simdgroup leave its outputs, bit for bit: every type, 1-8 tokens, the weighted down and the SwiGLU's pair" {
     const pool = metal.Pool.open();
     defer pool.close();

@@ -152,8 +152,15 @@ pub const default_copy_window: usize = 8192;
 const wake_default = true;
 const awake_default: u32 = 30_000;
 
-/// The `exact` profile's settings. They change how many tokens a forward checks, never which tokens come out.
+/// The `exact` profile's settings. Every weight keeps the file's precision, no activation of a reply's forwards goes in as a
+/// single half, every draft is held to the exact rule: what is left is the order in which floats are added. A row's sums
+/// do not depend on the rows beside it, so a greedy reply is the same with drafts and without.
 pub const exact_profile = struct {
+    /// The weights packed for the matrix units, in forwards of every row count: one that ran packed from 2 rows on alone
+    /// (`speed_profile.mx`) would give a row other last bits with a draft than without.
+    pub const mx = "attn_qkv_gate,shexp,ssm_out,attn_q.,attn_output,output.weight,hc_,eh_proj";
+    /// As `speed_profile.bank_one`; the matrix units multiply in forwards of every row count (`Kernels.mxBank`).
+    pub const bank_one = true;
     /// The most rows of a forward whose drafts are copied from the text (`Model.copy_max`). A copied draft needs no
     /// pass of the head, and every draft is verified, so the output stays the same. Measured on an M5 Pro: replies
     /// that copy text came faster, byte for byte the same at temperature 0; others did not change.
@@ -201,7 +208,11 @@ pub const Tuning = struct {
 
     pub fn resolve() Tuning {
         var t: Tuning = .{};
-        if (!fast()) t.copy_max = exact_profile.copy_max;
+        if (!fast()) {
+            t.mx = exact_profile.mx;
+            t.bank_one = exact_profile.bank_one;
+            t.copy_max = exact_profile.copy_max;
+        }
         if (fast()) {
             t.draft_below = speed_profile.draft_below;
             t.draft_seen = speed_profile.draft_seen;
@@ -254,6 +265,10 @@ pub const Tuning = struct {
         return t;
     }
 };
+
+/// PERMALLOY_AB_ROWS (bench): a row of logits further than this from the plain forward's, as KL, gets a line of its own. The mean
+/// over some thousand rows is mostly that of a few, in which one or the other forward's sums picked another expert.
+const ab_far = 1e-6;
 
 /// PERMALLOY_AB (bench): each decode forward also runs under other settings, from the same state on the same tokens, before
 /// it runs for real: "PERMALLOY_A=1 PERMALLOY_B=x;PERMALLOY_C=2" is two variants, of two settings and of one. A variant's
@@ -5271,6 +5286,7 @@ pub const Model = struct {
             };
             const far = Trial.divergence(a, b);
             t.kl[v] += far.kl;
+            if (knob("PERMALLOY_AB_ROWS") != null and far.kl > ab_far) std.debug.print("ab {d}: row {d} of {d} at {d}: KL {e:.2}\n", .{ v + 1, r + 1, read, pos + r, far.kl });
             t.flips[v] += @intFromBool(!far.same_best);
             for (Trial.chains, &t.sets[v], &t.apart[v]) |stages, *sets, *apart| {
                 const d = Trial.drawn(a, b, stages);
@@ -6364,11 +6380,17 @@ test "in the bench build a knob that is set wins over the fast profile, and PERM
     profile = .exact;
     for (names) |n| _ = c.unsetenv(n);
     const exact = Tuning.resolve();
-    try std.testing.expectEqual(@as(usize, 0), exact.force_count);
-    try std.testing.expect(exact.repack == null);
+    // Nothing that rounds or leaves out: no dense tiles, no wide rounds, no head in two stages, no weights made again.
+    try std.testing.expect(exact.repack == null and exact.tile == null);
     try std.testing.expectEqual(@as(usize, 0), exact.screen);
     try std.testing.expectEqual(@as(usize, 0), exact.head_keep);
     try std.testing.expect(exact.draft_below == null);
+    try std.testing.expectEqual(@as(usize, 0), exact.wide);
+    // A weight that runs packed does so in every forward: a row's bits do not hang on its draft.
+    for ([_][]const u8{ "attn_qkv_gate.weight", "ffn_up_shexp.weight", "ssm_out.weight", "attn_q.weight", "attn_output.weight", "output.weight", "hc_ffn_up.weight", "nextn.eh_proj.weight", "ffn_gate_inp.weight" }) |leaf| {
+        for (2..max_rows + 1) |m| try std.testing.expectEqual(Model.mxTakes(exact.mx.?, leaf, 1), Model.mxTakes(exact.mx.?, leaf, m));
+    }
+    try std.testing.expectEqual(@as(usize, 0), exact.force_count);
     try std.testing.expectEqual(exact_profile.copy_max, exact.copy_max);
     // No bit of the output hangs on these: on in both.
     try std.testing.expect(exact.wake and plain.wake);

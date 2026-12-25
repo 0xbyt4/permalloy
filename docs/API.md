@@ -474,7 +474,7 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
 - With the `fast` profile (the default) on GPUs with matrix units (M5) and Metal 4.1 (macOS 27), a request for log
   probabilities runs the whole head of the model file, which takes about 0.8 ms more a forward. In forwards of 3
   rows or more that head runs on the `dense_tile` kernel, which rounds the activations to halfs. That holds
-  on an M5 before macOS 27 too. On M1 to M4, and with `--profile exact`, they come from the head in the model file as it is.
+  on an M5 before macOS 27 too. On M1 to M4 they come from the head in the model file as it is, and with `--profile exact` from its values at full precision.
 
 ### Images
 
