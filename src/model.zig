@@ -3645,11 +3645,10 @@ pub const Model = struct {
                 .{ .index = 1, .src = .{ .fixed = x }, .off = i * wt.k * 4 },
                 .{ .index = 2, .src = .{ .fixed = out }, .off = i * n * 4 },
             });
-            const mat = kernels.Mat{
+            var mat = kernels.Mat{
                 .ty = wt.ty,
                 .k = wt.k,
                 .n = n,
-                .m = b.m,
                 .xs = if (o.per > 1) o.per * wt.k else 0,
                 .os = if (o.per > 1) o.per * n else 0,
                 .act = o.act,
@@ -3661,30 +3660,35 @@ pub const Model = struct {
                 .list = o.list,
                 .share = o.picks and (o.act == .none or o.act == .weigh) and b.md.ker.sharesBank(wt.ty, o.pair != null, b.m, b.picks),
             };
-            const x_bind = fx(1, x);
-            const launch = try b.md.ker.matvec(mat);
-            var binds: [6]Bind = undefined;
-            var nb: usize = 3;
-            binds[0] = .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off };
-            binds[1] = x_bind;
-            binds[2] = .{ .index = 2, .src = .{ .fixed = out }, .off = o.out_off };
-            if (o.gate) |g| {
-                binds[nb] = fx(3, g);
-                nb += 1;
-            } else if (o.pair) |up| {
-                binds[nb] = .{ .index = 3, .src = .{ .fixed = up.buf }, .off = up.off };
-                nb += 1;
+            // Rows too long to stay in a core's cache together go in parts, one after the other (both write `out`, so
+            // `markWaits` has the next one wait): side by side they would be in the cache together again.
+            const part = if (o.picks or o.per > 1 or o.gate != null) b.m else b.md.ker.rowsAtOnce(wt.k, b.m);
+            var row: usize = 0;
+            while (row < b.m) : (row += part) {
+                mat.m = @min(part, b.m - row);
+                var binds: [6]Bind = undefined;
+                var nb: usize = 3;
+                binds[0] = .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off };
+                binds[1] = .{ .index = 1, .src = .{ .fixed = x }, .off = row * wt.k * 4 };
+                binds[2] = .{ .index = 2, .src = .{ .fixed = out }, .off = o.out_off + row * n * 4 };
+                if (o.gate) |g| {
+                    binds[nb] = fx(3, g);
+                    nb += 1;
+                } else if (o.pair) |up| {
+                    binds[nb] = .{ .index = 3, .src = .{ .fixed = up.buf }, .off = up.off };
+                    nb += 1;
+                }
+                if (o.picks) {
+                    binds[nb] = fx(4, b.md.scratch.pick);
+                    nb += 1;
+                }
+                if (o.list) {
+                    binds[nb] = sl(6, .far, 0);
+                    nb += 1;
+                }
+                try b.add(wt.leaf, try b.md.ker.matvec(mat), binds[0..nb]);
+                try b.again(wt.leaf, out, x);
             }
-            if (o.picks) {
-                binds[nb] = fx(4, b.md.scratch.pick);
-                nb += 1;
-            }
-            if (o.list) {
-                binds[nb] = sl(6, .far, 0);
-                nb += 1;
-            }
-            try b.add(wt.leaf, launch, binds[0..nb]);
-            try b.again(wt.leaf, out, x);
         }
 
         /// PERMALLOY_TWICE: the step just added once more, when `leaf` is listed. Only for a step that writes `out` from

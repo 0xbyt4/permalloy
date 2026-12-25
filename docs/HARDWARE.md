@@ -71,6 +71,7 @@ Caching, no matrix units).
 |---|---|---|---|
 | Plain matvecs: without Dynamic Caching, K-quant weights use the coalesced 16-lanes-a-block kernel and wide batches split rows across the grid, because of L1 thrash and register spills (code comment). | src/kernels.zig `matvec` | Coalesced and split paths | Same paths as M5, except the matrix-unit rules below |
 | Activation rows of the column-major matvec walk: 1 with matrix units, else 2. | src/kernels.zig `matvec` | 2 | 2 |
+| Plain matvecs whose rows of activations come to more than 160 KB run in two launches: the hyper-connections' projections from 8192 values, at 6 rows and more. One launch read the rows from memory again for each weight row on the M5 Pro. Without Dynamic Caching each row is a threadgroup of its own already. | src/kernels.zig `rowsAtOnce`, `X_BYTES` | Off | On; the size is the M5 Pro's |
 | Split of K across simdgroups for low-N, high-K matvecs and 1 weight row a simdgroup: matrix units only. | src/kernels.zig `matvec` | Off | Off |
 | Down banks of `IQ3_S` and `IQ2_S` read an expert once for every two rows that picked it, from 3 rows on (`matvec_share`): matrix units and 20 cores, where it was timed. | src/kernels.zig `sharesBank` | Off | Off |
 | Hyper-connection read packs wide K-quant units: Dynamic Caching only. | src/kernels.zig `hcMix` | Off (UNIT32 slices) | On |

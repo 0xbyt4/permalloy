@@ -2867,6 +2867,44 @@ test "a token's rows through one matvec (PERMALLOY_PER_ONCE) leave the outputs o
     }
 }
 
+test "a forward's rows in parts (Kernels.rowsAtOnce) leave the outputs of one matvec, bit for bit: every type, the hyper-connections' product at 6 to 8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(89);
+    const rng = prng.random();
+    const k = 8192;
+    const n = 260;
+    inline for (all_types) |ty| {
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        const x = try g.dev.buffer(8 * k * 4);
+        defer x.deinit();
+        for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+        for ([_]usize{ 6, 7, 8 }) |m| {
+            const together = try g.dev.buffer(m * n * 4);
+            defer together.deinit();
+            const parts = try g.dev.buffer(m * n * 4);
+            defer parts.deinit();
+            var mat = kernels.Mat{ .ty = ty, .k = k, .n = n, .m = m, .act = .hc, .hc = 4, .low = 256 };
+            try g.run(try g.ks.matvec(mat), &.{ w, x, together }, &.{ 0, 0, 0 });
+            const part = g.ks.rowsAtOnce(k, m);
+            // Without Dynamic Caching a row is a threadgroup as it is.
+            try std.testing.expectEqual(if (g.dev.dynamicCaching()) (m + 1) / 2 else m, part);
+            var row: usize = 0;
+            while (row < m) : (row += part) {
+                mat.m = @min(part, m - row);
+                try g.run(try g.ks.matvec(mat), &.{ w, x, parts }, &.{ 0, row * k * 4, row * n * 4 });
+            }
+            try std.testing.expectEqualSlices(u32, together.as(u32), parts.as(u32));
+        }
+    }
+}
+
 test "screen_pick lists the best ids of a row down to a step of its scale, at most KEEP; screen_put writes their scores over the coarse ones" {
     const pool = metal.Pool.open();
     defer pool.close();

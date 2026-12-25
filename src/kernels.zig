@@ -13,6 +13,9 @@ pub const Macro = metal.Macro;
 /// Up to this many activation rows go through the matvec (decode, MTP verify): one kernel instance decodes each
 /// weight once for all of them. The constants below are mlx-serve's, swept in situ there (sdk/quant/gguf/kernels.zig).
 pub const MATVEC_MAX_ROWS = 8;
+/// The most bytes of activations that one launch of a plain matvec reads (`Kernels.rowsAtOnce`). A product of 8192 x 260
+/// took 4 us a row on an M5 Pro up to 5 rows (160 KB), 48 us at 6 (192 KB) and 140 at 8; as two launches, 24 and 31.
+pub const X_BYTES = 160 << 10;
 const SIMD_WIDTH = 32;
 const SIMDGROUPS = 2;
 /// Simdgroups a matvec should put in flight before it starts packing rows.
@@ -197,6 +200,17 @@ fn sameSource(list: []const u8, file: []const u8, raw: []const u8) bool {
     return false;
 }
 
+test "a matvec's rows in one launch: all of them where they fit the core's cache, else even parts that do" {
+    const fit = Kernels.fitRows;
+    // The hyper-connections' 8192 values a row: 5 rows fit.
+    for ([_]usize{ 1, 2, 3, 4, 5, 3, 4, 4 }, 1..) |want, m| try std.testing.expectEqual(want, fit(8192, m, X_BYTES));
+    for (1..MATVEC_MAX_ROWS + 1) |m| {
+        try std.testing.expectEqual(m, fit(4096, m, X_BYTES));
+        try std.testing.expectEqual(m, fit(8192, m, 0));
+        try std.testing.expectEqual(@as(usize, 1), fit(8192, m, 1));
+    }
+}
+
 test "a kernel source passes only with the sum it was built with" {
     // printf abc | shasum -a 256
     const list = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  tables/a.h\n";
@@ -300,6 +314,22 @@ pub const Kernels = struct {
     /// rows in the running model, 0.01 more at 2. A pair of banks lost 0.4 ms by it.
     fn shareGains(ty: GgmlType, pair: bool, m: usize) bool {
         return !pair and m >= 3 and (ty == .iq3_s or ty == .iq2_s);
+    }
+
+    /// The rows of `m` that a plain matvec of `k` weights a row should take in one launch (PERMALLOY_X_KB). Every
+    /// threadgroup reads the launch's whole x: past `X_BYTES` of it a core reads x from memory again for each of the weight's
+    /// rows. Without Dynamic Caching so many rows are a threadgroup each as it is (`matvec`).
+    pub fn rowsAtOnce(self: *Kernels, k: usize, m: usize) usize {
+        if (!self.dev.dynamicCaching()) return m;
+        const kb = if (model.knob("PERMALLOY_X_KB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else X_BYTES >> 10;
+        return fitRows(k, m, kb << 10);
+    }
+
+    /// `m` rows of `k` floats in as few even parts as keep a part within `most` bytes (0: whatever its size).
+    fn fitRows(k: usize, m: usize, most: usize) usize {
+        if (most == 0) return m;
+        const parts = @min(m, (m * k * 4 + most - 1) / most);
+        return (m + parts - 1) / parts;
     }
 
     /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal; `share`:
