@@ -526,4 +526,5 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
         at += n;
     }
     md.report();
+    md.timingReport();
 }

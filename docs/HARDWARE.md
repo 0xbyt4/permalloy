@@ -116,7 +116,8 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
 ## How to check a new Mac
 
-1. Run the kernel tests: `./build.sh kernels`. They use synthetic weights and need no model file. They do not cover the
+1. Run the kernel tests: `./build.sh kernels`. They use synthetic weights and need no model file. They cover block scales
+   that are subnormal halfs, which nearly all Q6_K and IQ4_XS blocks of the measured pack have. They do not cover the
    kernels of the vision tower.
 2. Run the engine's `models` command with input from `/dev/null` (for example `out/permalloy models </dev/null`). It
    prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the

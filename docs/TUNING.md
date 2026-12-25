@@ -169,6 +169,7 @@ worse where it was measured, or was never measured; its row says so where that i
 | Variable | Default | What it does | Output |
 |---|---|---|---|
 | `PERMALLOY_KERNELS` | `kernels/` beside the binary | The folder of the Metal sources. The kernel tests need it. | no output effect |
+| `PERMALLOY_GPU_GEN` | the GPU's | An older GPU generation, 13 (M1) to 16 (M4): the engine and the kernel tests take the paths of that GPU ([HARDWARE.md](HARDWARE.md#how-the-engine-tells-gpus-apart)). It checks the results of those paths, not their speed. A newer generation than the GPU's has no effect. | other kernels add in another order; as `PERMALLOY_NO_UNITS` |
 | `PERMALLOY_BANK_RPT` | 8 on GPUs with matrix units and 20 cores in forwards of 2 rows or more, else 4 | The weight rows that one simdgroup takes in an expert bank without a pair (the down bank): 1, 2, 4 or 8. A value holds for all row counts. On GPUs without Dynamic Caching it has no effect. | no output effect (tests/quants.zig) |
 | `PERMALLOY_MX_AHEAD` | unset | `1`: a packed weight's lanes load one step at a time, for all weights. Unset: the types and shapes that gained from two or four steps load that many (`mxAhead` in src/kernels.zig). | bit-identical |
 | `PERMALLOY_MX_SGS` | 256 | The simdgroups that a packed weight's matvec has at least, by a split of the K dimension (at most 16 parts). | not bit-identical |
