@@ -598,10 +598,16 @@ fn reasoningText(a: std.mem.Allocator, v: ?Value) Error![]const u8 {
 /// overflow a server thread's stack.
 pub const max_nesting = 512;
 
-/// Whether the arrays and objects of the JSON text `body` nest deeper than `limit`, brackets inside strings not counted.
-/// Run on the raw bytes, before the JSON is parsed or walked.
-pub fn nestsDeeper(body: []const u8, limit: usize) bool {
+/// The most values that what a request gives as JSON may hold: twice the ids of the longest context. Each takes some 70
+/// bytes once parsed, and up to 220 while its list grows, so a body of nothing but `0,` would take 200 times its size.
+pub const max_values = 1 << 21;
+
+/// Whether the arrays and objects of the JSON text `body` nest deeper than `deepest`, or it holds more than `most` values
+/// (its commas and opening brackets: one for every value but the outermost); null: neither. What strings hold is not
+/// counted. Run on the raw bytes, before the JSON is parsed or walked.
+pub fn unfit(body: []const u8, deepest: usize, most: usize) ?enum { deep, many } {
     var depth: usize = 0;
+    var values: usize = 0;
     var in_string = false;
     var escaped = false;
     for (body) |ch| {
@@ -613,13 +619,19 @@ pub fn nestsDeeper(body: []const u8, limit: usize) bool {
             '"' => in_string = true,
             '[', '{' => {
                 depth += 1;
-                if (depth > limit) return true;
+                if (depth > deepest) return .deep;
+                values += 1;
+                if (values > most) return .many;
             },
             ']', '}' => depth -|= 1,
+            ',' => {
+                values += 1;
+                if (values > most) return .many;
+            },
             else => {},
         }
     }
-    return false;
+    return null;
 }
 
 /// `body` with every `\uXXXX` escape of half a surrogate pair as `\ufffd`; null when it has none. JavaScript and Python
@@ -662,7 +674,7 @@ fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
     if (args == .string) {
         const s = pyStrip(pyStrip(args.string, .left), .right);
         if (s.len == 0) return &.{};
-        if (nestsDeeper(s, max_nesting)) return error.BadToolArguments;
+        if (unfit(s, max_nesting, max_values) != null) return error.BadToolArguments;
         args = parseArguments(a, s) catch |e| again: {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             break :again parseArguments(a, try mendSurrogates(a, s) orelse return error.BadToolArguments) catch return error.BadToolArguments;
@@ -1035,6 +1047,16 @@ test "render: arguments given as text nest as deep as a body may, and deeper one
         const got = renderForTest(a, messages, "[]", .high, null);
         if (levels < max_nesting) try std.testing.expect(std.mem.indexOf(u8, try got, nest) != null) else try std.testing.expectError(error.BadToolArguments, got);
     }
+}
+
+test "render: arguments given as text hold as many values as a body may, and more are refused before they are parsed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zeros = try a.alloc(u8, 2 * max_values);
+    for (zeros, 0..) |*b, i| b.* = if (i % 2 == 0) '0' else ',';
+    const text = try std.mem.concat(a, u8, &.{ "{\"x\":[", zeros, "0]}" });
+    try std.testing.expectError(error.BadToolArguments, argumentPairs(a, .{ .string = text }));
 }
 
 /// A reply in `text`, fed to a parser a token at a time: the control tokens where `text` has them, a byte each for the
