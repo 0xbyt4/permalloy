@@ -1,8 +1,12 @@
 # HTTP API reference
 
 This page describes the HTTP API of the server. It is written from the source code
-(`src/api.zig`, `src/http.zig`, `src/chat.zig`, `src/main.zig`), not from a live run.
+(`src/api.zig`, `src/http.zig`, `src/chat.zig`, `src/main.zig`). The unit tests hold the refusals and the shapes of the
+replies to it, and `tests/api.py` runs the chat endpoint against a running server ([TESTING.md](TESTING.md)).
 Items marked **Not confirmed** are what the code suggests, but nobody checked them against a running server.
+
+New here? Read [Using OpenAI client libraries](#using-openai-client-libraries), [Not supported](#not-supported) and the
+[minimal request](#minimal-request). The rest is reference.
 
 ## Overview
 
@@ -20,6 +24,22 @@ Any other path returns `404` with a message that lists the endpoints. A wrong me
 `/v1/completions` and `/v1/embeddings` do not exist.
 
 The examples use port 8080, the default. Change it with `--port N`.
+
+## Using OpenAI client libraries
+
+Set the base URL to `http://127.0.0.1:8080/v1` and any API key. The server does not read the
+`Authorization` header. `reasoning_content` is not an OpenAI field; read it from the raw response if your
+client drops it. **Not confirmed**: no OpenAI client library was run against the server for this page.
+
+## Not supported
+
+- More than one choice (`n` > 1).
+- JSON mode, JSON schema output, grammars.
+- Forced tool calls (`tool_choice` `"required"` or a named function).
+- Image URLs other than base64 `data:` URLs.
+- Audio and video input.
+- `/v1/completions` (the OpenAI text completion endpoint), `/v1/embeddings`, `/v1/responses`.
+- Listening on any address other than `127.0.0.1`.
 
 ## Connection rules
 
@@ -671,22 +691,6 @@ curl -s http://127.0.0.1:8080/detokenize \
 - Control tokens are written out as their text, for example `<|im_end|>`.
 - Bytes that do not form valid UTF-8 become U+FFFD. Decode a whole reply at once: a character can span two ids.
 - This endpoint does not wait in line for the engine.
-
-## Using OpenAI client libraries
-
-Set the base URL to `http://127.0.0.1:8080/v1` and any API key. The server does not read the
-`Authorization` header. `reasoning_content` is not an OpenAI field; read it from the raw response if your
-client drops it. **Not confirmed**: no OpenAI client library was run against the server for this page.
-
-## Not supported
-
-- More than one choice (`n` > 1).
-- JSON mode, JSON schema output, grammars.
-- Forced tool calls (`tool_choice` `"required"` or a named function).
-- Image URLs other than base64 `data:` URLs.
-- Audio and video input.
-- `/v1/completions` (the OpenAI text completion endpoint), `/v1/embeddings`, `/v1/responses`.
-- Listening on any address other than `127.0.0.1`.
 
 ## Exit status
 
