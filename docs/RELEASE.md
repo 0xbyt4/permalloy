@@ -94,6 +94,9 @@ one chat request and one with a picture. Each gap that you find is a fix to the 
 
 - One Mac was measured. The oldest macOS that works is not known, and no GPU without matrix units has run the kernels
   ([HARDWARE.md](HARDWARE.md)).
+- `tests/vision.py` fails on one of its five pictures, the one of 1700 x 1100: 3 of its 1,802 rows have a cosine of 0.971
+  to 0.987 to the reference's, under the test's 0.99 (2026-12-25). The build of 2026-12-23 gives the same values. Half
+  precision alone does not explain it: the reference with its linear steps rounded so keeps these rows above 0.9998.
 - The Q8_0 n-gram table, which the engine prefers and the downloader fetches, was not measured.
 - No OpenAI client library was run against the server ([API.md](API.md#using-openai-client-libraries)).
 - The files that make the `fast` profile faster are not published, and `screen.proj` has no documented way to make its input.
