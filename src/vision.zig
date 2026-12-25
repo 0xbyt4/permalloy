@@ -694,20 +694,44 @@ const Taps = struct {
     }
 };
 
-/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes. The rows
-/// of a pass are made side by side.
+/// Whether `image` as it lies takes its passes down, then across. Pillow does since 13.0 where the height loses more
+/// than twice the pixels the width does; before, it always went across first. Each pass rounds, so the other order
+/// gives other bytes, and a few of the tower's rows then point elsewhere. The processor resizes a picture turned
+/// upright: the sides of one that lies on its side trade places here.
+fn downFirst(image: Pixels, w: usize, h: usize) bool {
+    const side = image.turn >= 5;
+    const less_w = @as(i64, @intCast(image.w)) - @as(i64, @intCast(w));
+    const less_h = @as(i64, @intCast(image.h)) - @as(i64, @intCast(h));
+    const high, const wide = if (side) .{ less_w, less_h } else .{ less_h, less_w };
+    return (high > 0 and high > 2 * wide) != side;
+}
+
+/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: a pass a side, in its order (`downFirst`), each rounded
+/// to bytes. The rows of a pass are made side by side.
 fn resize(image: Pixels, w: usize, h: usize) ![]u8 {
     const across = try Taps.init(image.w, w);
     defer across.deinit();
     const down = try Taps.init(image.h, h);
     defer down.deinit();
     // A side that keeps its length is left as it is.
-    const mid = if (w == image.w) image.px else try scratch.alloc(u8, image.h * w * 4);
-    defer if (w != image.w) scratch.free(mid);
-    if (w != image.w) Pass.run(across, image.px, mid, image.w, w, image.h, Pass.wide);
-    if (h == image.h) return scratch.dupe(u8, mid);
+    if (w == image.w and h == image.h) return scratch.dupe(u8, image.px);
     const out = try scratch.alloc(u8, h * w * 4);
-    Pass.run(down, mid, out, image.h, w, h, Pass.high);
+    errdefer scratch.free(out);
+    if (h == image.h) {
+        Pass.run(across, image.px, out, image.w, w, h, Pass.wide);
+    } else if (w == image.w) {
+        Pass.run(down, image.px, out, image.h, w, h, Pass.high);
+    } else if (downFirst(image, w, h)) {
+        const mid = try scratch.alloc(u8, h * image.w * 4);
+        defer scratch.free(mid);
+        Pass.run(down, image.px, mid, image.h, image.w, h, Pass.high);
+        Pass.run(across, mid, out, image.w, w, h, Pass.wide);
+    } else {
+        const mid = try scratch.alloc(u8, image.h * w * 4);
+        defer scratch.free(mid);
+        Pass.run(across, image.px, mid, image.w, w, image.h, Pass.wide);
+        Pass.run(down, mid, out, image.h, w, h, Pass.high);
+    }
     return out;
 }
 
@@ -1039,6 +1063,42 @@ test "resize makes Pillow's bytes at every size: larger, smaller, one side, neit
             const want = if (s[1] == s[3]) mid[(y * s[2] + x) * 4 + c] else slow.at(down, y, mid.ptr + x * 4 + c, s[2] * 4, s[1]);
             try std.testing.expectEqual(want, got[(y * s[2] + x) * 4 + c]);
         };
+    }
+}
+
+test "resize takes its passes in Pillow's order, that of the picture turned upright" {
+    // The CRC-32 of what Pillow 13.0.0 makes: Image.frombytes("RGBX", (w, h), bytes), turned upright by `transpose`,
+    // .resize(upright size, Image.BICUBIC).
+    const cases = [_]struct { [4]usize, u8, u32 }{
+        // Across first, for all that the last one's height loses exactly twice what its width does.
+        .{ .{ 61, 47, 100, 80 }, 1, 0x86416AFF },
+        .{ .{ 300, 40, 240, 32 }, 1, 0xEA3D740E },
+        .{ .{ 170, 110, 164, 98 }, 1, 0xF9C0F9E4 },
+        // Down first: more than twice; and a width that grows.
+        .{ .{ 170, 110, 166, 98 }, 1, 0xC4ECFCF3 },
+        .{ .{ 40, 300, 32, 240 }, 1, 0x69BD2AB7 },
+        .{ .{ 40, 30, 64, 24 }, 1, 0x05C317A6 },
+        // Upside down, and on its side: across is then down of the picture as it lies, but for the last one.
+        .{ .{ 170, 110, 166, 98 }, 3, 0x4C739A67 },
+        .{ .{ 120, 90, 64, 48 }, 3, 0x0526BF8D },
+        .{ .{ 120, 90, 64, 48 }, 5, 0xB82CBC7B },
+        .{ .{ 120, 90, 64, 48 }, 6, 0x6B69B40A },
+        .{ .{ 120, 90, 64, 48 }, 7, 0xDC643B3D },
+        .{ .{ 120, 90, 64, 48 }, 8, 0x44B66E9E },
+        .{ .{ 100, 60, 96, 64 }, 6, 0x25A65779 },
+    };
+    for (cases) |case| {
+        const s = case[0];
+        const px = try scratch.alloc(u8, s[0] * s[1] * 4);
+        defer scratch.free(px);
+        var x: u32 = 1;
+        for (px) |*b| {
+            x = x *% 1664525 +% 1013904223;
+            b.* = @truncate(x >> 24);
+        }
+        const got = try upright(.{ .px = try resize(.{ .px = px, .w = s[0], .h = s[1], .turn = case[1] }, s[2], s[3]), .w = s[2], .h = s[3], .turn = case[1] });
+        defer scratch.free(got.px);
+        try std.testing.expectEqual(case[2], crc32(got.px));
     }
 }
 
