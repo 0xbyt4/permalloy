@@ -1,5 +1,5 @@
-"""What `--conversations` keeps when the server ends at a bad moment: after a request that the GPU failed.
-Starts the bench build itself.
+"""What `--conversations` keeps when the server ends at a bad moment: after a request that the GPU failed, and while a client
+no longer reads its reply. Starts the bench build itself, five times.
 
     ./build.sh bench
     python3 -I tests/ending.py <model.gguf> [port]
@@ -9,7 +9,9 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -102,7 +104,36 @@ def failed(folder):
     s.process.wait()
 
 
-for stage in (failed,):
+def stalled(folder):
+    """A client takes nothing of a long streamed reply. The control is a server told to end while nothing runs."""
+    s = Server(folder, "")
+    ids = s.ask("POST", "/tokenize", {"content": (REPO / "docs/API.md").read_text()})[1]["tokens"][:600]
+    s.run(ids, 0)
+    idle, _ = s.end()
+    s = Server(folder, "")
+    client = socket.socket()
+    client.connect(("127.0.0.1", PORT))
+    # With the 20 likeliest of each token a stream fills the connection within some hundred tokens.
+    body = json.dumps({"messages": [{"role": "user", "content": "Write a long story about a lighthouse."}], "stream": True, "max_tokens": 8000, "temperature": 0, "logprobs": True, "top_logprobs": 20}).encode()
+    client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (PORT, len(body), body))
+    # Far more than the connection holds (about 0.5 MB) would come in this time, and the system moves a few bytes more 5 seconds
+    # after it is full.
+    time.sleep(15)
+    assert "ended by" not in s.text(), "the reply ended before the client held it up"
+    took, status = s.end()
+    client.close()
+    print(f"     the end took {took:.1f} s, without the client {idle:.1f} s")
+    check("the client does not hold up the end", took < idle + 4, took)
+    check("the server ends with status 0", status == 0, status)
+    saved = [int(n) for n in re.findall(r"^conversation \d: (\d+) tokens saved", s.text(), re.M)]
+    check("the reply that was cut is saved", len(saved) == 1 and saved[0] > 100, s.text())
+    s = Server(folder, "")
+    check("the next server takes both conversations up", s.text().count("tokens taken up from disk") == 2, s.text())
+    s.process.kill()
+    s.process.wait()
+
+
+for stage in (failed, stalled):
     with tempfile.TemporaryDirectory() as kept:
         try:
             stage(kept)

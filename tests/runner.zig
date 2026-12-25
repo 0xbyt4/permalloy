@@ -4,7 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Seconds. The longest test takes 5 s optimised and 40 s in a Debug build on a quiet M5 Pro.
+/// Seconds. The longest test takes 7 s optimised and 40 s in a Debug build on a quiet M5 Pro.
 const limit = 600;
 
 /// The test that runs, and since when, for `watch`.

@@ -45,7 +45,7 @@ What the files test:
 | `copy.zig` | A copy followed through its changes. |
 | `disk.zig` | Conversations on disk: a file comes back byte for byte; one of another server, cut, damaged or with false counts is refused; a save that fails leaves the file before it; the folder's rights, access control list and lock, and a folder that goes away. |
 | `gguf.zig` | The model file reader refuses malformed tensor tables, and reads seeded mutated and cut files without a crash. |
-| `http.zig` | The Host, Origin and Content-Type checks, the limits on a request, the order in which requests get the engine, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen. |
+| `http.zig` | The Host, Origin and Content-Type checks, the limits on a request, the order in which requests get the engine, seeded cut and mutated requests, and how a client that hangs up, resets, half-closes or stops reading is seen, also while the server ends. |
 | `kernels.zig` | Which form of a kernel is taken, the order of a tile's rows, and the check of the kernel sources. |
 | `metal.zig` | The times of a command buffer, and a copy after one that failed. |
 | `model.zig` | Profiles and knobs, the check that refuses a model file the engine cannot run, a trained head's file, weight files, the order of the steps of a forward, and what counts for the identity of a server. |
@@ -144,7 +144,8 @@ python3 -I tests/faults.py 8794 "$log"
 Start the script when the server has loaded. The server is gone after it.
 
 `tests/ending.py` checks what `--conversations` keeps when the server ends at a bad moment: after a request that the GPU
-failed, whose conversation is not saved while the others are. It starts the bench build itself:
+failed, whose conversation is not saved while the others are, and while a client no longer reads its reply. It starts the
+bench build itself, five times:
 
 ```sh
 ./build.sh bench

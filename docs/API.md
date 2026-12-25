@@ -93,6 +93,8 @@ with and without thinking, streaming, a tool call and its answer, a picture and 
 - A client that stops reading for 30 seconds makes the send fail. The server then ends the reply.
 - A server with `--conversations` that is told to end does the same to every client: it stops at the next prompt chunk
   or the next token and closes the connections. A streamed reply then ends without `[DONE]`.
+  What is sent by then still reaches a client that reads. One that takes nothing for a second, or that needs more than
+  5 seconds for the rest, loses the rest, so that it does not hold up the end.
 
 ### Before the model has loaded
 

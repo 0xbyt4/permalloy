@@ -22,6 +22,17 @@ const recv_timeout = c.timeval{ .sec = 10, .usec = 0 };
 /// A body is received in steps of at most this many bytes, so memory follows the bytes that came, not the length
 /// a client declares.
 const recv_step = 1 << 20;
+/// A client that takes no byte of its reply for this long counts as gone: one that stops reading without hanging up must
+/// not hold the engine for good.
+const send_patience_ns = 30 * std.time.ns_per_s;
+/// The same once the server ends, from when it does; and how long a client may keep the end waiting in all, however
+/// steadily it reads.
+const end_patience_ns = 1 * std.time.ns_per_s;
+const end_limit_ns = 5 * std.time.ns_per_s;
+/// One send waits at most this long for room, then looks at the times above. (macOS heeds no MSG_DONTWAIT in a send.)
+const send_look = c.timeval{ .sec = 0, .usec = 100_000 };
+/// A send of more bytes than this goes out in steps: one alone could follow a slow reader through a whole reply.
+const send_step = 16 << 10;
 /// How long the client of a refused request may pause before its connection is closed (`Conn.settle`).
 const settle_wait = c.timeval{ .sec = 2, .usec = 0 };
 
@@ -58,6 +69,10 @@ pub const Conn = struct {
     reserved: usize = 0,
     /// The client may still be sending a request that nobody will read (`settle`).
     unread: bool = false,
+    /// `send_patience_ns`; the tests take less.
+    patience_ns: u64 = send_patience_ns,
+    /// When a send first saw that the server ends.
+    end_seen: ?u64 = null,
 
     /// Gives back the body budget the request took.
     pub fn release(self: *Conn) void {
@@ -157,14 +172,30 @@ pub const Conn = struct {
 
     pub fn send(self: *Conn, bytes: []const u8) void {
         var done: usize = 0;
+        // Since when the client has taken nothing.
+        var since: ?u64 = null;
         while (!self.dead and done < bytes.len) {
-            const n = c.send(self.fd, bytes.ptr + done, bytes.len - done, 0);
-            if (n <= 0) {
-                self.dead = true;
-                return;
+            const from = os.nowNs();
+            const n = c.send(self.fd, bytes.ptr + done, @min(send_step, bytes.len - done), 0);
+            if (n > 0) {
+                done += @intCast(n);
+                since = null;
+                // However steadily it reads, `end_limit_ns` holds.
+                if (ends() and self.late(from)) self.dead = true;
+                continue;
             }
-            done += @intCast(n);
+            if (since == null) since = from;
+            if (n == 0 or c.errno(n) != .AGAIN or self.late(since.?)) self.dead = true;
         }
+    }
+
+    /// Whether a client that has taken nothing since `since` has had its time.
+    fn late(self: *Conn, since: u64) bool {
+        const now = os.nowNs();
+        if (!ends()) return now - since >= self.patience_ns;
+        const seen = self.end_seen orelse now;
+        self.end_seen = seen;
+        return now - @max(since, seen) >= end_patience_ns or now - seen >= end_limit_ns;
     }
 
     /// A complete response.
@@ -393,9 +424,8 @@ pub fn accept(fd: c.fd_t, ctx: anytype, comptime handler: fn (@TypeOf(ctx), *Con
         const client = c.accept(fd, null, null);
         if (client < 0) continue;
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-        // A client that stops reading without hanging up must not hold the engine: its send fails instead.
-        const patience = c.timeval{ .sec = 30, .usec = 0 };
-        _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));
+        // A client that stops reading must not hold a send for good (`Conn.send`).
+        _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &send_look, @sizeOf(c.timeval));
         // A client that stops sending must not hold a thread: its receive fails instead.
         _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.RCVTIMEO, &recv_timeout, @sizeOf(c.timeval));
         const open = connections.fetchAdd(1, .monotonic);
@@ -894,9 +924,9 @@ test "a send to a client that hung up, or that stops reading past the send timeo
         defer _ = c.close(p.client);
         defer _ = c.close(p.conn.fd);
         _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-        // The server's own patience is 30 s (`accept`); a short one here.
-        const patience = c.timeval{ .sec = 0, .usec = 200 * 1000 };
-        _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &patience, @sizeOf(c.timeval));
+        // The server's own patience is 30 s; a short one here.
+        p.conn.patience_ns = 200 * std.time.ns_per_ms;
+        _ = c.setsockopt(p.conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &send_look, @sizeOf(c.timeval));
         var block: [64 << 10]u8 = undefined;
         @memset(&block, 'x');
         const t0 = os.nowNs();
@@ -905,6 +935,95 @@ test "a send to a client that hung up, or that stops reading past the send timeo
         try std.testing.expect(p.conn.dead);
         try std.testing.expect(os.nowNs() - t0 < 5 * std.time.ns_per_s);
     }
+}
+
+/// A server whose one request holds the engine while its client gets more bytes than a connection holds unread.
+const TestSender = struct {
+    line: Line = .{},
+
+    const size = 16 << 20;
+
+    fn handle(s: *TestSender, conn: *Conn) void {
+        const body = std.heap.page_allocator.alloc(u8, size) catch return;
+        defer std.heap.page_allocator.free(body);
+        @memset(body, 'x');
+        if (!s.line.enter(conn)) return;
+        defer s.line.leave();
+        conn.respond(200, "text/plain", body);
+    }
+
+    /// Starts it, and gives a client's connection to it, once a send waits for the client.
+    fn start(s: *TestSender) !c.fd_t {
+        const fd = try listen(0);
+        var addr: c.sockaddr.in = undefined;
+        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+        _ = c.getsockname(fd, @ptrCast(&addr), &len);
+        (try std.Thread.spawn(.{}, accept, .{ fd, s, handle })).detach();
+        const client = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        try std.testing.expectEqual(0, c.connect(client, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        sleep(500);
+        try std.testing.expect(s.line.taken);
+        return client;
+    }
+
+    fn sleep(ms: isize) void {
+        _ = c.nanosleep(&.{ .sec = @divTrunc(ms, 1000), .nsec = @rem(ms, 1000) * std.time.ns_per_ms }, null);
+    }
+};
+
+test "a client that stopped reading, or that takes a reply in sips, does not hold up a server that ends" {
+    for ([_]bool{ false, true }) |sips| {
+        var s: TestSender = .{};
+        const client = try s.start();
+        // As long as the server goes on, a pause is no reason to cut the reply.
+        TestSender.sleep(1500);
+        try std.testing.expect(s.line.taken);
+        const Sipper = struct {
+            fn run(fd: c.fd_t, over: *std.atomic.Value(bool)) void {
+                var some: [32 << 10]u8 = undefined;
+                while (!over.load(.acquire)) {
+                    if (c.recv(fd, &some, some.len, 0) <= 0) return;
+                    TestSender.sleep(50);
+                }
+            }
+        };
+        var over: std.atomic.Value(bool) = .init(false);
+        const sipper = if (sips) try std.Thread.spawn(.{}, Sipper.run, .{ client, &over }) else null;
+        const from = os.nowNs();
+        s.line.close();
+        const took = os.nowNs() - from;
+        ending.store(false, .release);
+        over.store(true, .release);
+        if (sipper) |t| t.join();
+        _ = c.close(client);
+        while (connections.load(.monotonic) > 0) TestSender.sleep(1);
+        errdefer std.debug.print("the end waited {d} ms\n", .{took / std.time.ns_per_ms});
+        try std.testing.expect(took < 8 * std.time.ns_per_s);
+    }
+}
+
+test "a client that reads gets its reply whole from a server that ends, also after a pause" {
+    var s: TestSender = .{};
+    const client = try s.start();
+    defer _ = c.close(client);
+    const closer = try std.Thread.spawn(.{}, Line.close, .{&s.line});
+    defer ending.store(false, .release);
+    const some = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(some);
+    var got: usize = 0;
+    var pauses: usize = 0;
+    while (true) {
+        if (got >= pauses * (5 << 20)) {
+            TestSender.sleep(500);
+            pauses += 1;
+        }
+        const n = c.recv(client, some.ptr, some.len, 0);
+        if (n <= 0) break;
+        got += @intCast(n);
+    }
+    closer.join();
+    try std.testing.expect(got > TestSender.size);
+    while (connections.load(.monotonic) > 0) TestSender.sleep(1);
 }
 
 test "cut and mutated requests read as a request or an error, and give their body budget back" {
