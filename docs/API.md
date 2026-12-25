@@ -49,7 +49,8 @@ client drops it. **Not confirmed**: no OpenAI client library was run against the
   cross-site requests:
   - The `Host` header must be `127.0.0.1`, `localhost` or `[::1]`, followed by the server's port
     (for example `Host: 127.0.0.1:8080`). Any other host gives `403`. A request without `Host` gives `400`.
-    A reverse proxy in front of the server must send one of these values.
+    A reverse proxy in front of the server must send one of these values. Such a proxy takes away the protection of
+    these rules: it must ask for a password itself and refuse foreign `Host` and `Origin` headers.
   - An `Origin` header, when present, must be a loopback origin: `http://` or `https://` followed by
     `127.0.0.1`, `localhost` or `[::1]`, on any port. Any other origin, `null` included, gives `403`.
   - A `POST` must have `Content-Type: application/json` (parameters such as `; charset=utf-8` are allowed).
@@ -63,6 +64,8 @@ client drops it. **Not confirmed**: no OpenAI client library was run against the
 - The arrays and objects of a request body may nest 512 levels deep at most. A deeper body gives `400`
   with the message `request body nests deeper than 512 levels`. The same limit holds for tool call `arguments`
   given as a string of JSON (see the table of message errors below).
+- A request body may hold 2,097,152 values at most, and so may tool call `arguments` given as a string. A body with more
+  gives `400` with the message `request body holds more than 2097152 values`.
 - The body must be a JSON object. A body that is not JSON gives `400` with the line and column where it stops being
   JSON. A key that comes twice in an object counts as its last. Half a surrogate pair (`"\ud83d"` alone, which JavaScript
   and Python write for a text cut inside an emoji) is read as U+FFFD.
