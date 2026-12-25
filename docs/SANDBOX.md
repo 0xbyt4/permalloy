@@ -21,9 +21,11 @@ Without a profile, these are the defaults:
   the output file you name.
 - The server listens on 127.0.0.1 only. No option changes this address. Other computers cannot connect.
 
-These defaults do not stop the programs on this Mac. Any local process can call the API. A web page in a browser
-on this Mac can also send requests to 127.0.0.1. The "Connection rules" section of [API.md](API.md) says which
-of these requests the server refuses.
+These defaults do not stop the programs on this Mac. Any local process can call the API, a process of another user
+account too: there is no password. Such a process can use the model, erase a conversation from memory, and learn from the
+count of cached tokens in a reply whether its prompt starts like one that the server holds. It cannot read the text of
+another conversation. A web page in a browser on this Mac can also send requests to 127.0.0.1. The "Connection rules"
+section of [API.md](API.md) says which of these requests the server refuses.
 
 ## Run the server in the sandbox
 
@@ -56,7 +58,9 @@ sandbox-exec -f sandbox/server.sb \
 
 In this profile:
 
-- The server can read only the binary, the kernels folder, the model folder and the system libraries.
+- The server can read only the binary, the kernels folder, the model folder, and the files of macOS that every process
+  may read under Apple's base rules (`system.sb`): the system libraries, and others such as `/etc/passwd`. It can read
+  nothing else in your home folder.
 - The server can write no file.
 - The server can accept connections. It cannot open a connection to any address, 127.0.0.1 included.
 - The server cannot start another program. The model download (it runs `curl`) does not work in this profile.

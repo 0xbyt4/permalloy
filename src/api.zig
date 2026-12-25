@@ -261,7 +261,10 @@ pub const Server = struct {
             body.print(a, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"openmx\"}}]}}", .{os.unixTime()}) catch return;
             return conn.respond(200, "application/json", body.items);
         }
-        if (chat.nestsDeeper(req.body, chat.max_nesting)) return fail(conn, a, 400, null, std.fmt.comptimePrint("request body nests deeper than {d} levels", .{chat.max_nesting}));
+        if (chat.unfit(req.body, chat.max_nesting, chat.max_values)) |why| return fail(conn, a, 400, null, switch (why) {
+            .deep => std.fmt.comptimePrint("request body nests deeper than {d} levels", .{chat.max_nesting}),
+            .many => std.fmt.comptimePrint("request body holds more than {d} values", .{chat.max_values}),
+        });
         if (std.mem.eql(u8, req.path, "/v1/chat/completions")) {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.chatCompletions(conn, a, req.body) catch |e| self.failed(conn, a, e);
@@ -2270,12 +2273,45 @@ fn testNest(comptime n: usize) *const [2 * n]u8 {
     return &nest;
 }
 
-test "nesting is counted over arrays and objects, not over brackets inside strings" {
-    try std.testing.expect(!chat.nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 4));
-    try std.testing.expect(chat.nestsDeeper("{\"a\":[[1],{\"b\":[]}]}", 3));
-    try std.testing.expect(!chat.nestsDeeper("[\"[[[[\\\"[[[[\"]", 1));
-    try std.testing.expect(chat.nestsDeeper("[\"\\\\\",[[]]]", 2));
-    try std.testing.expect(!chat.nestsDeeper("]]]][[", 2));
+test "nesting and values are counted over arrays and objects, not over what strings hold" {
+    const all = std.math.maxInt(usize);
+    try std.testing.expectEqual(null, chat.unfit("{\"a\":[[1],{\"b\":[]}]}", 4, all));
+    try std.testing.expectEqual(.deep, chat.unfit("{\"a\":[[1],{\"b\":[]}]}", 3, all));
+    try std.testing.expectEqual(null, chat.unfit("[\"[[[[\\\"[[[[\"]", 1, all));
+    try std.testing.expectEqual(.deep, chat.unfit("[\"\\\\\",[[]]]", 2, all));
+    try std.testing.expectEqual(null, chat.unfit("]]]][[", 2, all));
+    try std.testing.expectEqual(null, chat.unfit("{\"a\":[1,2,3],\"b\":\",,[[\\\",,\"}", 2, 5));
+    try std.testing.expectEqual(.many, chat.unfit("{\"a\":[1,2,3],\"b\":0}", 2, 4));
+}
+
+test "a body of more values than a context has ids is refused before it is parsed" {
+    // Of the server nothing but the refusal runs.
+    var server: Server = undefined;
+    var p = try http.testPair();
+    defer _ = std.c.close(p.client);
+    const zeros = try std.testing.allocator.alloc(u8, 2 * chat.max_values);
+    defer std.testing.allocator.free(zeros);
+    for (zeros, 0..) |*b, i| b.* = if (i % 2 == 0) '0' else ',';
+    const body = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"content\":[", zeros, "0]}" });
+    defer std.testing.allocator.free(body);
+    // More than the socket holds: sent beside the read.
+    const sender = try std.Thread.spawn(.{}, struct {
+        fn send(client: std.c.fd_t, port: u16, text: []const u8) void {
+            http.testPost(client, port, "/tokenize", text.len, text) catch {};
+        }
+    }.send, .{ p.client, p.port, body });
+    server.handle(&p.conn);
+    p.conn.release();
+    sender.join();
+    _ = std.c.close(p.conn.fd);
+    var reply: [512]u8 = undefined;
+    const n = std.c.recv(p.client, &reply, reply.len, 0);
+    try std.testing.expect(n > 0);
+    try std.testing.expectStringStartsWith(reply[0..@intCast(n)], "HTTP/1.1 400 ");
+    _ = std.mem.indexOf(u8, reply[0..@intCast(n)], "request body holds more than 2097152 values") orelse {
+        const more = std.c.recv(p.client, &reply, reply.len, 0);
+        try std.testing.expect(more > 0 and std.mem.indexOf(u8, reply[0..@intCast(more)], "request body holds more than 2097152 values") != null);
+    };
 }
 
 test "a body at the nesting limit is written back as JSON on a server thread's stack" {
