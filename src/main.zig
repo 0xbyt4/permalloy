@@ -463,7 +463,7 @@ fn printDiff(tok: *const tokenizer.Tokenizer, got: []const u32, want: []const st
     out("\n", .{});
 }
 
-/// The CPU reference decoder as a service, for tests/ref.py: each stdin line `<tensor> <first row> <rows>` answers
+/// The CPU reference decoder as a service, for tests/vision.py: each stdin line `<tensor> <first row> <rows>` answers
 /// with u32 rows, u32 row length, then the rows as f32. A row is `dims[0]` weights; later dims count rows.
 fn weights(gpa: std.mem.Allocator, path: []const u8) !void {
     var f = try gguf.File.open(gpa, path);
@@ -491,7 +491,7 @@ fn weights(gpa: std.mem.Allocator, path: []const u8) !void {
 }
 
 /// Teacher-forces the ids in `ids_path` (whitespace or comma separated) through the trunk, `rows` tokens a forward,
-/// printing each position as tests/ref.py does: position, token, then the top 5 `id:logprob`. A forward of more
+/// printing a line for each position, which tests/model.py reads: position, token, then the top 5 `id:logprob`. A forward of more
 /// than `max_rows` leaves no logits: the ids then run as chunks up to the last 32, which run and print one by one.
 /// `drafts`: the top 5 are the MTP head's for the token after the next, given the next, and only a forward's last
 /// token has a line.

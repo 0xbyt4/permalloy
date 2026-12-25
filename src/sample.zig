@@ -154,7 +154,7 @@ pub const Sampler = struct {
     }
 
     /// The chain's distribution over the head's candidates `cands` (best first), into `q`, nothing drawn yet: a
-    /// caller may decide on `q` whether to draw a draft at all (`draftFrom`), as that does not depend on the draft.
+    /// caller may decide on `q` whether to draw a draft at all (`drawFrom`), as that does not depend on the draft.
     pub fn propose(self: *const Sampler, cands: []const Cand, q: *Proposal) void {
         self.proposeFor(cands, .{}, q);
     }

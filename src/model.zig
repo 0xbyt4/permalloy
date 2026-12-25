@@ -682,8 +682,8 @@ const min_chunk_rows = 512;
 /// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
 /// The rest of a prompt that forwards of up to `slots` rows read sooner than a chunk forward does on matrix units, whose
-/// time hardly depends on its rows while they are few: on an M5 Pro 16 rows take 42 ms and 66, 24 rows 62 and 72, 32 rows 82
-/// and 79.
+/// time hardly depends on its rows while they are few: on an M5 Pro 32 rows take 82 ms so and 79 in a chunk, fewer are
+/// faster so (docs/TUNING.md, OPENMX_READ_ROWS).
 const short_read = 24;
 const nax_small_chunk_rows = 768;
 const chunk_step = 256;
@@ -745,7 +745,6 @@ const chunk = 512;
 const scan_lanes = 16;
 /// The most n-gram hash heads a model may have.
 const max_heads = 64;
-/// libdispatch's parallel for (queue null: the default pool).
 /// Threads of the kernels that reduce a whole vector in one threadgroup.
 const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
@@ -1028,7 +1027,7 @@ pub fn check(file: *const gguf.File) !Hparams {
         std.debug.print("unsupported model: the n-gram table's rows are {d} wide, the model reads {d}\n", .{ table.dims[0], hp.ple_row });
         return error.UnsupportedModel;
     }
-    // `stageNgrams` copies rows offset + hash % size of each head from the table's mapping.
+    // `ngramRows` picks rows offset + hash % size of each head from the table.
     const rows = table.elems() / table.dims[0];
     for (0..hp.ple_heads) |h| {
         const end = std.math.add(i64, hp.offsets.int(h).?, hp.sizes.int(h).?) catch std.math.maxInt(i64);
@@ -1129,7 +1128,7 @@ pub const Hparams = struct {
             std.debug.print("unsupported model: its attention, state or n-gram sizes are outside what the kernels run\n", .{});
             return error.UnsupportedModel;
         }
-        // `stageNgrams` reads these as unsigned, divides by the sizes, and `check` compares the rows they reach.
+        // `ngramRows` reads these as unsigned, divides by the sizes, and `check` compares the rows they reach.
         for (0..hp.ngram) |i| if ((hp.mults.int(i) orelse -1) < 0) return bad(p ++ "ple.layer_multipliers");
         for (0..hp.ple_heads) |h| {
             if ((hp.sizes.int(h) orelse 0) <= 0) return bad(p ++ "ple.head_vocab_sizes");
@@ -2244,11 +2243,11 @@ pub const Model = struct {
     cores: usize,
     /// Copies of the recurrent state a conversation holds on this machine, at most `slots`.
     slots: usize,
-    /// Where `stageNgrams` keeps the table rows it reads.
+    /// Where `ngramRows` puts the table rows it chose.
     ngram_rows: []u64,
     /// The copies of a forward's n-gram rows, under way on other threads while the forward is encoded and its first
     /// steps run (`run` waits for them before it commits the step that reads them, `Step.staged`), and how many rows.
-    /// OPENMX_STAGE_SERIAL (bench): copied before the forward is encoded, as before.
+    /// OPENMX_STAGE_SERIAL (bench): copied before the forward is encoded.
     staging: os.Group = .{},
     stage_jobs: [2 * slots]StageJob = undefined,
     stage_count: usize = 0,
@@ -4067,7 +4066,7 @@ pub const Model = struct {
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
 
-        /// The n-gram embedding into the streams, from the rows `stageNgrams` read.
+        /// The n-gram embedding into the streams, from the rows `copyNgrams` read.
         fn ple(b: *Builder) !void {
             const md = b.md;
             const hp = md.hp;
@@ -5653,8 +5652,8 @@ pub const Model = struct {
             return error.GpuTimeout;
         }
         const paged = if (clock.on and md.stall_ms != 0) Paging.now() else Paging{};
-        // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes on this
-        // machine (OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
+        // A draft is waited for by polling: its 1-2 ms of GPU time end sooner than a sleeping thread wakes (M5
+        // Pro, OPENMX_TIMING, wait less GPU time a draft: 0.19-1.47 ms asleep, 0.16 ms polling). A trunk forward's
         // wait sleeps unless OPENMX_SPIN: polling saves it 0.03 ms of 15.
         if (counted) |at| {
             // Asleep until the last but one buffer is done, then polling: a core for a millisecond, not for the whole
@@ -6007,7 +6006,7 @@ pub const Model = struct {
     }
 
     /// The token embedding's rows of `ids` into the staging buffer, the MTP head's half of it if `head`: an image's
-    /// token has none (`rows` leaves its row alone). Copied in parallel, as `stageNgrams` does.
+    /// token has none (`rows` leaves its row alone). Copied in parallel, as `copyNgrams` does.
     fn stageEmbd(md: *Model, ids: []const u32, head: bool) void {
         const Job = struct {
             md: *Model,
