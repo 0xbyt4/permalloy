@@ -1,7 +1,12 @@
 # Model files
 
 This guide lists the files the engine needs to run Qwen4-35B-A3B, where to put them, and how much memory they
-take. The engine does not ship model weights. You download them yourself.
+take. This repository holds no model weights. You download them [by hand](#download-the-files-by-hand), or
+[let the engine do it](#if-you-give-no-model-path).
+
+A *pack* is one quantized version of the model: its weights, in one or more files. A *shard* is one of these files.
+Sizes on this page are in GB of 10^9 bytes. The engine prints GiB (2^30 bytes) and calls them GB, so its numbers are
+about 7% smaller.
 
 ## The files
 
@@ -10,7 +15,7 @@ The setup that all published numbers were measured with uses three files:
 | File | Bytes | What it is | Required |
 |---|---|---|---|
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 | The model weights: a community quant of about 3 bits a weight. | Yes |
-| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | The per-layer n-gram embedding table (PLE). The model's second part. | Yes |
+| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | The n-gram embedding table (PLE in the names of the options and tensors). The model's second part. | Yes |
 | `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 | The vision tower. It turns images into rows the model reads. | No: only for image input |
 
 The total download is about 57.4 GB.
@@ -26,7 +31,7 @@ The engine accepts two versions of the table:
 - `Qwen4-35B-A3B-ngram-BF16.gguf`, 40,960,917,696 bytes.
 
 All published numbers were measured with the BF16 table. The Q8_0 table was not measured. It is smaller, but
-its speed and output quality with this engine are not known.
+its speed and output quality with this engine are not known. The model card gives no results with it either.
 
 ## Where to put the files
 
@@ -68,9 +73,26 @@ Without a `.gguf` path the engine searches these directories under your home dir
 It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
 
 If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
-Without a terminal it does not download and exits. A download goes to `~/.openmx/models/` with `/usr/bin/curl`.
-Note: the built-in downloader fetches the Q8_0 n-gram table for the GSQ-RCO packs, not the measured BF16 one.
-`out/openmx models` lists the packs and the ones on your Mac.
+Without a terminal it does not download and exits.
+
+**Do not just press Enter at that question.** It suggests the largest pack that fits the GPU. On a Mac with 48 GB that is
+`UD-Q6_K`, 51.8 GB to download, which was never run with this engine and leaves little memory for the conversation. Type
+the number of the pack you want, or name it when you start:
+
+```sh
+out/openmx GSQ-RCO-IQ3_XXS
+```
+
+This takes the pack from the folders above if it is there. Otherwise it asks, downloads the measured weights and vision
+tower with the Q8_0 n-gram table (38.2 GB in all), and starts the server. For the GSQ-RCO packs the downloader always
+takes the Q8_0 table, not the measured BF16 one.
+
+A download goes to `~/.openmx/models/` with `/usr/bin/curl`. If it stops, run the same command again. The engine
+compares the size of each file, not its SHA-256: see [How to check the files](#how-to-check-the-files).
+
+`out/openmx models` lists all packs, which of them fit and which are on your Mac. On a terminal it then asks which to
+download; Enter downloads none. "Fits" counts the weights, the vision tower and 1 GiB more, not the copies that the
+`fast` profile makes on an M5 ([README](../README.md#what-the-fast-profile-changes)).
 
 ## Where to get the files
 
@@ -84,11 +106,14 @@ The built-in downloader (`src/models.zig`) offers packs from two Hugging Face re
 
 The rest of this section is about the GSQ-RCO repository.
 
+- Model card: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF. It has the quality scores of each pack.
 - Revision: at this revision the weights file is the measured file (same SHA-256). An earlier revision,
   `97be0ad8caca2bdc547333da095d8551bc8019c2`, holds a different weights file of the same size. The vision tower
-  and both n-gram tables are the same files in both revisions.
-- The other GSQ-RCO packs the downloader offers (IQ2_S, Q2_K_XL, IQ3_S) have the sizes in `src/models.zig` at
-  this revision. They were not measured with this engine.
+  and both n-gram tables are the same files in both revisions. If you have weights from before 7 December 2026, the
+  model card tells how to bring them up to date with a patch of 0.49 GB.
+- The downloader also offers the packs IQ2_S, Q2_K_XL and IQ3_S. They have the sizes in `src/models.zig` at this
+  revision. The repository holds more packs, which the downloader does not offer. None of these was measured with this
+  engine.
 - Licence: the GSQ-RCO repository and the base Qwen4-35B-A3B model are under the Apache License 2.0. Read the
   licence on the model card before you use the files.
 
@@ -126,9 +151,10 @@ same command again (`--continue-at -`).
 4. Check the files as described in [How to check the files](#how-to-check-the-files). Use
    `~/models/qwen4-gsq-rco` as `<model dir>`.
 
-5. Start the engine with the path of part 1:
+5. Go back to the folder of this repository and start the engine with the path of part 1:
 
    ```sh
+   cd <the folder of this repository>
    out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --port 8080
    ```
 
@@ -153,6 +179,7 @@ The engine does not search `~/models` on its own, so always give the path of par
 |---|---|
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | `6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033` |
 | `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` |
+| `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (not measured) | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
 | `mmproj-Qwen4-35B-A3B-BF16.gguf` | `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` |
 
 At load the engine also checks the file itself, as [Which files the engine runs](#which-files-the-engine-runs)
@@ -204,6 +231,7 @@ The engine splits the files between GPU memory and the file cache:
 - The engine aims to keep its GPU memory under 80% of the GPU working set that macOS reports. Without
   `--ctx`, it fits the context to the memory left after the weights, the vision tower and the conversations,
   up to 131,072 tokens and not under 4,096.
+- To use less memory, give a smaller `--ctx`, `--slots 1` or `--no-vision`.
 
 Measured on one machine only (M5 Pro, 48 GB, macOS 27), with the three files above: memory footprint 24.4 GB,
 model load 14 to 25 s. The footprint will be measured again with its context size, slot count and profile
