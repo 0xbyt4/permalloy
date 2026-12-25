@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -98,6 +99,22 @@ class Start(unittest.TestCase):
         r = run(GONE, "--port", free_port(), OPENMX_ROWS="4", OPENMX_NO_WARM="1")
         self.assertIn("OPENMX_ROWS is set, but only the bench build reads it", r.stderr)
         self.assertNotIn("OPENMX_NO_WARM", r.stderr)
+
+    def test_a_dump_prints_no_control_characters_of_the_file(self):
+        def text(s):
+            return struct.pack("<Q", len(s)) + s
+
+        evil = b"n\x1b]0;t\x07\xc2\x9b2J"
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + text(evil) + struct.pack("<I", 8) + text(evil)
+        head += text(evil) + struct.pack("<IQIQ", 1, 1, 0, 0)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.gguf")
+            with open(path, "wb") as f:
+                f.write(head.ljust(-(-len(head) // 32) * 32, b"\0") + bytes(4))
+            r = run("dump", path)
+        name = "n?]0;t??2J"
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith(f'{name} = "{name}"\n{name} [1] f32 '), repr(r.stdout))
 
     def test_while_it_loads_a_request_gets_a_503_and_a_refused_one_its_reason(self):
         # A pipe that nobody writes to for a model: the load waits at its first open, and the API answers.

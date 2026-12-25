@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const model = @import("model.zig");
+const os = @import("os.zig");
 
 /// The sizes of Qwen4-35B-A3B, the one model this engine runs. The kernels are run at these alone, and none checks that
 /// another fits its loops and buffers: so a file has exactly these.
@@ -166,7 +167,7 @@ pub fn tensors(f: *const gguf.File, hp: model.Hparams) !void {
 }
 
 fn refuse(name: []const u8, why: []const u8) error{UnsupportedModel} {
-    say("unsupported model: tensor {s} {s}\n", .{ name, why });
+    say("unsupported model: tensor {f} {s}\n", .{ os.plain(name), why });
     return error.UnsupportedModel;
 }
 
