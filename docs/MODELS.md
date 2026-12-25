@@ -194,9 +194,7 @@ The engine runs one model: Qwen4-35B-A3B. It checks the file before it does any 
    q6_K, iq1_s, iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs. Other types, for example MXFP4 or
    the ternary types, are refused.
 3. The `qwen4exp.*` metadata the engine reads is present: the layer, attention, state, expert and n-gram sizes.
-4. These sizes are in the range the kernels run. Qwen4-35B-A3B's own values pass. Among the limits: at most 8
-   query heads a key head, a head dim that is a multiple of 128, one compress ratio for all attention layers, and
-   a state size that is a power of two from 32 to 512.
+4. These sizes are Qwen4-35B-A3B's own. A file with any other is refused, with a line that names the size.
 5. The tokenizer is `gpt2` with pre-tokenizer `qwen4`.
 6. The file set holds `token_embd.weight` and the n-gram table `per_layer_token_embd.weight`, and the table's rows
    are as wide as the metadata says.

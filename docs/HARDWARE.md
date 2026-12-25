@@ -119,6 +119,6 @@ set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 1. Run the kernel tests: `./build.sh kernels`. They use synthetic weights and need no model file. They do not cover the
    kernels of the vision tower.
 2. Run the engine's `models` command with input from `/dev/null` (for example `out/openmx models </dev/null`). It
-   prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB", in GiB). On a terminal the
+   prints the GPU budget the engine computes for this Mac ("this Mac's GPU can hold N GB"). On a terminal the
    command goes on to offer a download of more than 15 GB; the redirect skips that question.
 3. Add the result to this page with the Mac model, memory size and macOS version.
