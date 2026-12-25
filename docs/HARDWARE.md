@@ -4,7 +4,7 @@
 
 - **M5, macOS 27, 48 GB:** the machine that everything was measured on is an M5 Pro with 20 GPU cores.
 - **Other M5:** the same paths, but for two that run only on exactly 20 GPU cores. Not tested.
-- **M1 to M4:** other paths, without the matrix units and most of the speed work on them. Not tested with permalloy. These
+- **M1 to M4:** other paths, without the matrix units and most of the speed work on them. Not tested on such a Mac. These
   paths come from [mote](https://github.com/ddalcu/mote), whose README reports runs on an M1 Pro, an M4 and an M4 Max;
   permalloy has changed since it left mote.
 - **macOS 26:** the first version whose Metal has the language version 4.0 that the kernels are compiled as. mote asks for
@@ -64,6 +64,20 @@ Caching, no matrix units).
 - On a GPU with matrix units, the engine runs one small product of each form that uses them and compares it with the
   plain kernel (src/units.zig). If one differs, it prints one line and does not use the matrix units in that process.
   If only a packed expert bank differs, it leaves the packed banks alone and reads the file's.
+
+### The older paths, run on an M5
+
+The bench build takes the paths of an older GPU when `PERMALLOY_GPU_GEN` gives its generation. On 2026-12-25 an M5 Pro ran them, `exact` profile:
+
+- The kernel tests pass for 17, 15 (M3) and 13 (M1). 11 and 12 of the 47 are for the matrix units and are left out.
+- 5,060 tokens, each forward from the same state as on 17: the best token was the same in every row. The mean KL divergence was 9e-9 on
+  15 and 8e-11 on 13.
+- The same tokens in a run that carries its own state on: another best token in 1.2% of the rows on 15 and 1.5% on 13. The paths of 17 give
+  1.0% and 1.1% against themselves when only the split of the attention changes. So it is rounding that grows along
+  the text, and not a fault of the older paths.
+
+This says that the kernels compute the right numbers. It does not say how an older GPU, its driver or its memory behaves, or how
+fast it is.
 
 ### Kernel choice by GPU generation
 

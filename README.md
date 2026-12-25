@@ -25,7 +25,7 @@ and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the ot
 
 | | What you need | What is known |
 |---|---|---|
-| Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths, which come from mote and were not run since. |
+| Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths. These were run on the M5 Pro only, where they gave the right results; no M1 to M4 was tested. |
 | macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). permalloy was not run on it, and some of the speed work needs macOS 27. |
 | Memory | 48 GB is tested | The server used 23 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
 | Disk | 57.4 GB for the measured files | 38.2 GB with the smaller n-gram table, which was not measured. |
