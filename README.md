@@ -1,152 +1,130 @@
 # openmx
 
-openmx is an inference engine for one model, Qwen4-35B-A3B, on Apple Silicon Macs.
-It serves an OpenAI-compatible chat completions API on your own machine.
+openmx runs one language model, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), on your own Apple Silicon Mac,
+and runs it fast. It is a local server with an OpenAI-compatible chat completions API: programs that can talk to such an
+API can use the model without a cloud service. The model reads text and pictures, reasons and calls tools.
 
-openmx is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License).
-openmx adds speed work to it: a `fast` profile, expert banks and weights packed for the M5's matrix units, wide copy
-rounds, and speculative sampling of drafts above temperature 0. It also adds fixes in the API and in image handling.
-[NOTICE](NOTICE) lists it and the other work that openmx uses.
+- **Speed.** Speculative decoding, copied drafts for text that the model gives back, and kernels for the matrix units of
+  the M5. On an M5 Pro, replies came at about 160 tokens a second, with two extra files that this repository does not
+  hold; without them it is slower. See [Measurements](#measurements) for the conditions.
+- **Small.** Zig and Metal on the system frameworks only: no Python, MLX or llama.cpp at run time. The engine reads GGUF
+  files directly.
+- **Local.** The server listens on 127.0.0.1 only. It connects to no other computer; only the optional model download does.
 
-- Zig and Metal on the system frameworks only. There is no Python, MLX or llama.cpp at run time.
-- The engine reads GGUF files directly. The Metal kernels decode the quantized blocks.
-- Speculative decoding (the model's MTP head and drafts copied from the text), images, a prefix cache,
-  tool calls and reasoning.
+What to know before you start:
 
-## Requirements
+- It runs this one model and no other. It has no chat window and no terminal chat: you use it from another program.
+- The default profile, `fast`, is lossy: it changes the model's output a little. `--profile exact` does not
+  ([Profiles](#profiles)).
+- One Mac was measured: an M5 Pro with 48 GB, on macOS 27. openmx was tested on no other.
 
-- An Apple Silicon Mac. We measured openmx on one machine only: see [Measurements](#measurements).
-  [docs/HARDWARE.md](docs/HARDWARE.md) tells what the engine assumes about M1 to M4 GPUs and how it
-  divides the memory.
-- macOS 27. This is the only version that we tested. We do not know the minimum version yet: the engine
-  needs a Metal compiler that accepts Metal Shading Language 4.0.
-- Zig 0.17.1, installed before you build. The build script does not download anything.
-- The Xcode Command Line Tools, for the system frameworks and the linker.
-  [docs/BUILD.md](docs/BUILD.md) tells how to install Zig.
-- About 57.4 GB of free disk space for the model files.
-- Enough memory for the model. On our test machine (48 GB), the server used 24.4 GB; see
-  [Measurements](#measurements). No smaller Mac was tried.
+openmx is built on [mote](https://github.com/ddalcu/mote), an open engine by David Dalcu (MIT License), and adds speed work
+and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the other work that openmx uses.
+
+## Will it run on your Mac?
+
+| | What you need | What is known |
+|---|---|---|
+| Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths, which come from mote and were not run since. |
+| macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). openmx was not run on it, and some of the speed work needs macOS 27. |
+| Memory | 48 GB is tested | The server used 24.4 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
+| Disk | 57.4 GB for the measured files | 38.2 GB with the smaller n-gram table, which was not measured. |
+| Tools | Zig 0.17.1 exactly, and the Xcode Command Line Tools | [docs/BUILD.md](docs/BUILD.md) tells how to install both. |
+
+You can check your Mac before you download a model: step 2 below. [docs/HARDWARE.md](docs/HARDWARE.md) has the details.
 
 ## Quick start
 
-1. Build the engine:
+Run all commands from the folder of this repository.
+
+1. Build the engine. This took 17 seconds on the test machine and makes `out/openmx`:
 
    ```sh
-   ./build.sh build
+   ./build.sh
    ```
 
-   The binary is `out/openmx`. [docs/BUILD.md](docs/BUILD.md) lists all build targets.
-
-2. Get the three model files and put them in one folder. [docs/MODELS.md](docs/MODELS.md) tells you where
-   to get them and how to check them.
-
-   ```
-   models/
-     Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf   the weights (15,537,914,144 bytes)
-     mmproj-Qwen4-35B-A3B-BF16.gguf                      the vision tower (902,822,048 bytes)
-     ngram/Qwen4-35B-A3B-ngram-BF16.gguf                 the n-gram table (40,960,917,696 bytes)
-   ```
-
-3. Start the server:
+2. See what your Mac can hold. This downloads nothing:
 
    ```sh
-   ./out/openmx models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-       --mmproj models/mmproj-Qwen4-35B-A3B-BF16.gguf --port 8080
+   ./out/openmx models </dev/null
    ```
 
-   The server listens on 127.0.0.1 only. Wait until the model is loaded. On our test machine, this took
-   14 to 25 seconds. Until then, the API answers 503.
+   Look for `GSQ-RCO-IQ3_XXS`, the model file that was measured, and whether it `fits`. On another chip than an M5, or
+   another macOS than 27, also run `./build.sh kernels`: it tries many of the engine's kernels on your GPU, though not
+   those for pictures, and needs no model.
 
-4. Send one request:
+3. Get the model files. [docs/MODELS.md](docs/MODELS.md#download-the-files-by-hand) has the commands for the
+   measured set and how to check it. Put the files in one folder; the rest of this page calls it `~/models/qwen4-gsq-rco`:
+
+   ```
+   ~/models/qwen4-gsq-rco/
+     Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf   the weights, about 3 bits each (15,537,914,144 bytes)
+     mmproj-Qwen4-35B-A3B-BF16.gguf                      the vision tower, for pictures; optional (902,822,048 bytes)
+     ngram/Qwen4-35B-A3B-ngram-BF16.gguf                 the n-gram table; required (40,960,917,696 bytes)
+   ```
+
+   The n-gram table is the second part of the model. There is no other file named `-00002-of-00002`. The engine finds
+   the table and the vision tower on its own when they lie as above.
+
+   Or let the engine download: `./out/openmx GSQ-RCO-IQ3_XXS` asks first, fetches 38.2 GB into `~/.openmx/models` and
+   starts the server. It takes the smaller Q8_0 n-gram table, which was not measured.
+
+4. Start the server:
+
+   ```sh
+   ./out/openmx ~/models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+   ```
+
+   Wait for the line `openmx: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds.
+   Until then, the API answers 503. Ctrl-C stops the server.
+
+5. Send a request from another terminal window:
 
    ```sh
    curl -s http://127.0.0.1:8080/v1/chat/completions \
        -H 'Content-Type: application/json' \
-       -d '{"messages":[{"role":"user","content":"Write a haiku about the sea."}],"max_tokens":512}'
+       -d '{"messages":[{"role":"user","content":"Write a haiku about the sea."}],"reasoning_effort":"off"}'
    ```
 
-The model thinks before it answers: the thought comes in `reasoning_content` and counts against `max_tokens`. Send
-`"reasoning_effort":"off"` for an answer without one.
-
-[docs/API.md](docs/API.md) describes the endpoints and the request fields.
+   The answer is in `choices[0].message.content`. Without `"reasoning_effort":"off"` the model thinks first: the thought
+   comes in `reasoning_content` and counts against `max_tokens`, so a small `max_tokens` can end the reply before the
+   answer.
 
 ### Use it from another program
 
 Give an OpenAI client the base URL `http://127.0.0.1:8080/v1` and any API key; the server reads neither the key nor the
 `model` field. A container or another computer cannot reach the server, because it listens on 127.0.0.1 only.
+The server makes one reply at a time. Other requests wait. [docs/API.md](docs/API.md) describes the endpoints, the request
+fields and what is not supported, such as JSON mode.
 
-## The model files
+### If it does not start
 
-The model needs three files:
+The last lines that the server prints say why. The likeliest:
 
-| File | What it is | Where the engine keeps it |
-|---|---|---|
-| `...-00001-of-00002.gguf` | the weights, a community quant of about 3 bits a weight | GPU memory |
-| `ngram/...-ngram-BF16.gguf` | the second part of the model: the n-gram table | on disk, mapped into memory; where the memory holds it beside the model, a background thread reads it once into the file cache after the load (`--no-warm` skips this) |
-| `mmproj-...-BF16.gguf` | the vision tower, for images | GPU memory |
-
-The n-gram table is required. Without it, the model does not load.
-The engine looks for it beside the weights and one folder up, in an `ngram/` folder or without one.
-The engine also accepts a Q8_0 table (`Qwen4-35B-A3B-ngram-Q8_0.gguf`) and prefers it when both are
-present. We did not measure openmx with the Q8_0 table. [docs/MODELS.md](docs/MODELS.md) gives the full
-lookup order.
-
-The vision tower is optional. Without it, the engine serves text only. Use `--no-vision` to skip it and
-give its memory to the context.
+| Message | What to do |
+|---|---|
+| `Zig 0.17.1 is required; ...` | Install that version, or name it: `ZIG=/path/to/zig ./build.sh` |
+| `cannot open ...-00002-of-00002.gguf (FileNotFound), and no n-gram table ...` | Put the n-gram table in `ngram/` beside the weights, or name it with `--ple` |
+| `cannot read ... (Truncated)` | The download did not finish: run its command again |
+| `port 8080 is taken by another program ...` | Stop that program, or choose another port with `--port` |
+| `not enough memory for this model with these options ...` | Close other programs; try a smaller `--ctx`, `--slots 1` or `--no-vision`; or take a smaller model file |
+| `KernelCompileFailed` | The Metal of this macOS does not take the kernels: see [docs/HARDWARE.md](docs/HARDWARE.md) |
 
 ## Profiles
 
-openmx has two profiles. Select one with `--profile`:
+Select a profile with `--profile`:
 
 | Profile | Output | Use it when |
 |---|---|---|
 | `fast` (default) | lossy | you want the measured speed |
-| `exact` | the model's own output | you need output that no speed shortcut changes |
+| `exact` | that of the model file, with no speed shortcut | you compare outputs, or want no change to them |
 
-"Lossy" means that the `fast` profile changes the output distribution of the model. Four parts of it do
-this:
+"Lossy" means that `fast` changes the probabilities of the next token a little.
+[What the fast profile changes](#what-the-fast-profile-changes) lists each change with its measured size. The speed of
+`exact` was not measured.
 
-1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
-   2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
-   top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
-   other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
-   agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
-   the best 32 scored again. It uses the file's head for the ids of the conversation that
-   are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
-2. Wide copy rounds (text that the model gives back, up to 256 rows at a time) take the logits of their rows from the chunk
-   path. They run only on GPUs with matrix units.
-3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
-   weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
-   these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
-   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.3 GB of
-   memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
-   on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
-   divergence of 1.3e-3 over 643 rows.
-4. On GPUs with matrix units and Metal 4.1, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
-   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
-   activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
-   logits. Smaller forwards and prompts keep their precision.
-
-The other parts of the `fast` profile change only how many drafts run and where they come from. The engine verifies every
-draft.
-
-Both profiles accept a draft by the exact rule, so drafts do not change the output distribution. `--accept` with a value
-below 1 selects a lenient rule for the `fast` profile: more drafts stand and replies are faster, but the output
-distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
-
-[docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
-Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
-them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
-
-### Files that make it faster
-
-The `fast` profile runs without these files. You make them with the tools in `tools/`; the repository does not hold them.
-
-| File | Where | What it gives | Output |
-|---|---|---|---|
-| the trained draft head, `<pack>.head` | beside the weights; found on its own | 2 to 4% more tokens a second, more in some languages ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)) | not changed |
-| the dense weights at 4.3 bits, `*.owt` | anywhere; named with `--weights` | about 5% more ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)) | lossy |
-| the coarse output head, `screen.proj` | in the `kernels` folder; found on its own | 0.3 ms less a forward, of about 12 ([docs/TUNING.md](docs/TUNING.md#profile-settings), `OPENMX_SCREEN_FILE`) | lossy: a mean total variation distance of 2.0e-4 a token |
+Both profiles use drafts, and both accept a draft by the exact rule, so drafts do not change the output distribution.
+Three options trade more of it for speed, and are off unless you give them: `--accept` below 1, `--bend` and `--weights`.
 
 ## Options
 
@@ -168,10 +146,9 @@ The `fast` profile runs without these files. You make them with the tools in `to
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 
 If you give no model path, or give a pack name in its place, the engine looks for the model in known
-folders and, after it asks you on the terminal, can download one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
+folders and, after it asks you on the terminal, can download one. Without a name it suggests the largest pack that fits,
+not the measured one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
 tells which folders and which files.
-
-The server makes one reply at a time. Other requests wait.
 
 [docs/SANDBOX.md](docs/SANDBOX.md) shows how to run the server under a macOS sandbox profile.
 
@@ -179,6 +156,8 @@ The server makes one reply at a time. Other requests wait.
 
 All numbers come from one machine, an M5 Pro with 20 GPU cores and 48 GB, on macOS 27, with the model
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, the BF16 n-gram table and the `fast` profile. They are true only under the conditions given.
+Expect less than the first table from what you build here: it has neither the trained draft head nor `screen.proj`
+([Files that make it faster](#files-that-make-it-faster)). Its speed without them was not measured on its own.
 
 ### 2026-12-23, exact draft acceptance (the default)
 
@@ -217,6 +196,52 @@ thinks, explains and calls a tool, and three turns of a coding agent. The tables
 above were not made with this tool but with other prompts. Thus a result of
 `bench/bench.py` and a row of the tables are not directly comparable. To compare two machines or two builds,
 run `bench/bench.py` on each with the same options.
+
+## What the fast profile changes
+
+Four parts of the `fast` profile change the output distribution of the model. The KL divergence says how far: 0 is no change.
+
+1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
+   2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
+   top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
+   other systems the engine repacks the head to q4_1 when it loads the model. The top-1 token of the repacked head
+   agrees with the top-1 token of the file's head 0.976 of the time. The draft head uses the 2-bit copy too, with
+   the best 32 scored again. It uses the file's head for the ids of the conversation that
+   are not in its shortlist, and the repacked head on other systems. This does not change the output distribution.
+2. Wide copy rounds (text that the model gives back, up to 256 rows at a time) take the logits of their rows from the chunk
+   path. They run only on GPUs with matrix units.
+3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large
+   weights outside the expert banks a second time when it loads the model. Forwards of up to 8 rows run
+   these weights on the matrix units. The sums are not bit-identical to those of the `exact` profile, but
+   they are close: a mean KL divergence of 7e-8 over 592 rows of logits. The copy takes about 1.3 GB of
+   memory. On a system before macOS 27 (Metal 4.1), forwards of 3 rows or more run three of these weights
+   on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
+   divergence of 1.3e-3 over 643 rows.
+4. On GPUs with matrix units and Metal 4.1, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
+   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
+   activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
+   logits. Smaller forwards and prompts keep their precision.
+
+The other parts of the `fast` profile change only how many drafts run and where they come from. The engine verifies every
+draft.
+
+`--accept` with a value below 1 selects a lenient rule for the `fast` profile: more drafts stand and replies are faster, but
+the output distribution changes. It was not shown harmless ([docs/TUNING.md](docs/TUNING.md#lenient-acceptance)).
+
+[docs/TUNING.md](docs/TUNING.md) lists every setting and the profile that sets it.
+Settings in the environment are named `OPENMX_*`. The product build (`out/openmx`) reads only four of
+them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-build-reads-what)).
+
+## Files that make it faster
+
+The `fast` profile runs without these files, and the repository does not hold them. The tools in `tools/` make them. For
+`screen.proj` there is no guide yet: its tool needs inputs of the output head that you would have to record yourself.
+
+| File | Where | What it gives | Output |
+|---|---|---|---|
+| the trained draft head, `<pack>.head` | beside the weights; found on its own | 2 to 4% more tokens a second, more in some languages ([docs/DRAFT_HEAD.md](docs/DRAFT_HEAD.md)) | not changed |
+| the dense weights at 4.3 bits, `*.owt` | anywhere; named with `--weights` | about 5% more ([docs/DENSE_WEIGHTS.md](docs/DENSE_WEIGHTS.md)) | lossy |
+| the coarse output head, `screen.proj` | in the `kernels` folder; found on its own | 0.3 ms less a forward, of about 12 ([docs/TUNING.md](docs/TUNING.md#profile-settings), `OPENMX_SCREEN_FILE`) | lossy: a mean total variation distance of 2.0e-4 a token |
 
 ## Tests
 
