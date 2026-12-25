@@ -10,6 +10,7 @@ test {
     _ = @import("kernels.zig");
     _ = @import("metal.zig");
     _ = @import("model.zig");
+    _ = @import("models.zig");
     _ = @import("os.zig");
     _ = @import("quants.zig");
     _ = @import("repack.zig");

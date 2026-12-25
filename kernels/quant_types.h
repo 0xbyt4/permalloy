@@ -122,9 +122,7 @@
 #include "blocks/iq2_s.h"
 #define BB 82
 #define GG_DEQ deq_iq2_s
-#ifndef GG_PLAIN_GRID
 #define GG_DEQ_H deq_iq2_s_h
-#endif
 #define GG_GRID iq2s_grid
 #define GG_GRID_T uint64_t
 #define GG_GRID_LEN 1024

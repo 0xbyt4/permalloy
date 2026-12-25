@@ -37,8 +37,8 @@ const gsq_rco = Source{
 /// What the GPU holds besides a pack's weights: the vision tower, and a conversation and a prefill chunk at the
 /// least (the context is fitted to the memory left, model.zig `Fit`).
 const reserve: u64 = @max(unsloth.tower_bytes, gsq_rco.tower_bytes) + (@as(u64, 1) << 30);
-/// The last pack the downloader suggests: the ones after it are larger and no better.
-const best = "Q8_0";
+/// The pack the downloader suggests where the GPU holds it: the one this engine was measured with.
+const measured = "GSQ-RCO-IQ3_XXS";
 
 /// A pack and its shards' bytes, the last of them the n-gram table: that one is read from disk as it is needed,
 /// the others the GPU holds.
@@ -60,6 +60,16 @@ const Pack = struct {
         return sum;
     }
 };
+
+/// `bytes` in GB of 10^9 bytes, as model pages and disks count them, to the nearest.
+fn gb(bytes: u64) u64 {
+    return (bytes + 500_000_000) / 1_000_000_000;
+}
+
+/// The same, but no more than there is: for memory and free space.
+fn gbHeld(bytes: u64) u64 {
+    return bytes / 1_000_000_000;
+}
 
 const packs = [_]Pack{
     .{ .name = "UD-IQ1_S", .shards = &.{ 9752076384, 11520258240 } },
@@ -110,7 +120,7 @@ pub fn pick(gpa: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
         std.process.exit(1);
     };
     if (scan.has(pack.*)) |path| return path;
-    os.out("{s} is not on this Mac: {d} GB to download.\n", .{ pack.name, (pack.total() + (1 << 29)) >> 30 });
+    os.out("{s} is not on this Mac: {d} GB to download.\n", .{ pack.name, gb(pack.total()) });
     if (!ask("Download it? [Y/n] ", "y")) std.process.exit(1);
     return fetch(gpa, scan.home, pack.*);
 }
@@ -118,8 +128,8 @@ pub fn pick(gpa: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
 /// `openmx models`: every pack, which this Mac has and which it can hold, and on a terminal one to download.
 pub fn list(gpa: std.mem.Allocator) !void {
     const scan = try look(gpa);
-    os.out("Packs of Qwen4-35B-A3B from huggingface.co/{s} and huggingface.co/{s};\nthis Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
-    _ = show(&scan);
+    os.out("Packs of Qwen4-35B-A3B from huggingface.co/{s} and huggingface.co/{s};\nthis Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, gbHeld(scan.budget) });
+    show(&scan);
     if (c.isatty(0) == 0) return;
     if (choose(null)) |pack| _ = try fetch(gpa, scan.home, pack);
 }
@@ -210,28 +220,36 @@ const Scan = struct {
 
 /// Lists unsloth's and ISTA-DASLab's GSQ-RCO packs against what the GPU can hold, and fetches the one chosen.
 fn download(gpa: std.mem.Allocator, scan: *const Scan) ![]const u8 {
-    os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
-    const suggested = show(scan);
+    os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, gbHeld(scan.budget) });
+    show(scan);
     if (c.isatty(0) == 0) {
         os.out("\nName a model, or run openmx in a terminal to download one.\n", .{});
         std.process.exit(1);
     }
-    return fetch(gpa, scan.home, choose(suggested) orelse std.process.exit(1));
+    return fetch(gpa, scan.home, choose(suggest(scan.budget)) orelse std.process.exit(1));
 }
 
-/// Prints the packs, numbered, against what the GPU can hold and what this Mac has: the number of the one to
-/// suggest, the largest that fits up to `best`.
-fn show(scan: *const Scan) ?usize {
+/// The number of the pack to suggest to a GPU that can hold `budget` bytes: the measured one where it fits, else the
+/// largest that does.
+fn suggest(budget: u64) ?usize {
     var suggested: ?usize = null;
+    for (packs, 1..) |pack, number| {
+        if (pack.weights() + reserve > budget) continue;
+        if (std.mem.eql(u8, pack.name, measured)) return number;
+        if (suggested == null or pack.weights() > packs[suggested.? - 1].weights()) suggested = number;
+    }
+    return suggested;
+}
+
+/// Prints the packs, numbered, against what the GPU can hold and what this Mac has.
+fn show(scan: *const Scan) void {
     for (packs, 1..) |pack, number| {
         const w = pack.weights();
         const fits = w + reserve <= scan.budget;
-        if (fits and (suggested == null or (w > packs[suggested.? - 1].weights() and !std.mem.eql(u8, packs[suggested.? - 1].name, best)))) suggested = number;
         os.out("  {d:>2}  {s:<16} {d:>3} GB disk ({d:>2} GB GPU)   {s:<13}{s}\n", .{
-            number, pack.name, (pack.total() + (1 << 29)) >> 30, (w + (1 << 29)) >> 30, if (fits) "fits" else "does not fit", if (scan.has(pack) != null) "on this Mac" else "",
+            number, pack.name, gb(pack.total()), gb(w), if (fits) "fits" else "does not fit", if (scan.has(pack) != null) "on this Mac" else "",
         });
     }
-    return suggested;
 }
 
 /// The pack whose number is typed, `suggested` on Enter alone; null at the input's end, or on Enter alone with
@@ -283,12 +301,12 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     for (files.items) |file| os.makeDirs(file.path);
     var disk: Statfs = undefined;
     if (statfs(dir, &disk) == 0 and disk.free() < missing) {
-        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.openmx/models a link to a larger disk.\n", .{ dir, disk.free() >> 30, (missing + (1 << 29)) >> 30 });
+        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.openmx/models a link to a larger disk.\n", .{ dir, gbHeld(disk.free()), gb(missing) });
         std.process.exit(1);
     }
     for (files.items) |file| {
         if (size(file.path) == file.bytes) continue;
-        os.out("\n{s}, {d:.1} GB\n", .{ file.name, @as(f64, @floatFromInt(file.bytes)) / (1 << 30) });
+        os.out("\n{s}, {d:.1} GB\n", .{ file.name, @as(f64, @floatFromInt(file.bytes)) / 1e9 });
         if ((size(file.part) orelse 0) > file.bytes) _ = c.unlink(file.part);
         if (size(file.part) != file.bytes) {
             const url = try std.fmt.allocPrintSentinel(gpa, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ src.repo, src.revision, file.name }, 0);
@@ -332,3 +350,28 @@ const Statfs = extern struct {
     }
 };
 extern "c" fn statfs(path: [*:0]const u8, buf: *Statfs) c_int;
+
+test "the downloader suggests the measured pack where it fits, else the largest that does" {
+    const Case = struct { budget: u64, want: ?[]const u8 };
+    const need = 15537914144 + reserve;
+    for ([_]Case{
+        .{ .budget = 0, .want = null },
+        .{ .budget = 9752076384 + reserve - 1, .want = null },
+        .{ .budget = 9752076384 + reserve, .want = "UD-IQ1_S" },
+        // UD-IQ2_M, which comes before it in the list, fits too.
+        .{ .budget = need, .want = measured },
+        .{ .budget = need - 1, .want = "UD-IQ2_M" },
+        // What a Mac with 48 GB gives, and one that holds every pack.
+        .{ .budget = 30 << 30, .want = measured },
+        .{ .budget = 400 << 30, .want = measured },
+    }) |case| {
+        const number = suggest(case.budget);
+        if (case.want) |name| try std.testing.expectEqualStrings(name, packs[number.? - 1].name) else try std.testing.expectEqual(@as(?usize, null), number);
+    }
+}
+
+test "sizes are in GB of 10^9 bytes, and what a Mac holds is not rounded up" {
+    try std.testing.expectEqual(@as(u64, 38), gb(38201223808));
+    try std.testing.expectEqual(@as(u64, 16), gb(15537914144));
+    try std.testing.expectEqual(@as(u64, 15), gbHeld(15999999999));
+}

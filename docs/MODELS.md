@@ -5,8 +5,7 @@ take. This repository holds no model weights. You download them [by hand](#downl
 [let the engine do it](#if-you-give-no-model-path).
 
 A *pack* is one quantized version of the model: its weights, in one or more files. A *shard* is one of these files.
-Sizes on this page are in GB of 10^9 bytes. The engine prints GiB (2^30 bytes) and calls them GB, so its numbers are
-about 7% smaller.
+Sizes on this page, and the ones the engine prints, are in GB of 10^9 bytes.
 
 ## The files
 
@@ -75,9 +74,8 @@ It takes the largest Qwen4-35B-A3B pack that fits the GPU memory.
 If it finds none, it lists packs it can download and asks you on the terminal before it downloads anything.
 Without a terminal it does not download and exits.
 
-**Do not just press Enter at that question.** It suggests the largest pack that fits the GPU. On a Mac with 48 GB that is
-`UD-Q6_K`, 51.8 GB to download, which was never run with this engine and leaves little memory for the conversation. Type
-the number of the pack you want, or name it when you start:
+Enter alone takes the pack it suggests: the measured one, GSQ-RCO-IQ3_XXS, where the GPU can hold it, else the largest
+that fits. Type the number of another pack to take that one. You can also name the pack when you start:
 
 ```sh
 out/openmx GSQ-RCO-IQ3_XXS

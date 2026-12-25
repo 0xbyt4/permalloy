@@ -307,6 +307,19 @@ pub const Tower = struct {
     }
 };
 
+/// Qwen4-35B-A3B's tower: its width, heads, a patch's side in pixels, its MLPs' hidden rows, and the side of its grid of
+/// learned positions.
+const tower_dim = 1152;
+const tower_heads = 16;
+const tower_patch = 16;
+const tower_hidden = 4304;
+const tower_side = 48;
+comptime {
+    // `Tower.run`'s buffers are made by the width: a patch's pixels go into a row of it, and the attention's multiply
+    // (kernels/vis_attn.metal) makes columns in eights.
+    if (3 * tower_patch * tower_patch > tower_dim or tower_dim % tower_heads != 0 or tower_dim / tower_heads % 8 != 0) @compileError("the tower's buffers do not hold its patches");
+}
+
 const Shape = struct { blocks: usize, dim: usize, heads: usize, patch: usize, side: usize };
 
 /// The tower in `file`, for a trunk `width` wide, where it is one that this code runs. Qwen's other models have
@@ -326,42 +339,41 @@ fn shapeOf(file: *const gguf.File, width: usize) !Shape {
         if (n <= 0 or n > 1 << 16) return error.UnsupportedTower;
         @field(s, to) = @intCast(n);
     }
-    // The attention's multiply (kernels/vis_attn.metal) makes columns in eights.
-    if (s.dim % s.heads != 0 or s.dim / s.heads % 8 != 0 or s.patch > 128) return error.UnsupportedTower;
+    // Every other size of a tower reaches a buffer's length or a kernel, and none of them checks its own.
+    if (s.dim != tower_dim or s.heads != tower_heads or s.patch != tower_patch) return error.UnsupportedTower;
+    // The merger's rows for the trunk, one of four patches, lie where the blocks' do.
+    if (width > 4 * s.dim) return error.UnsupportedTower;
     const table = file.tensors.get("v.position_embd.weight") orelse return error.MissingTensor;
-    s.side = std.math.sqrt(table.elems() / s.dim);
-    if (s.side == 0 or table.elems() != s.side * s.side * s.dim) return error.UnsupportedTower;
+    if (table.n_dims != 2 or table.dims[0] != s.dim or table.dims[1] != tower_side * tower_side) return error.UnsupportedTower;
+    s.side = tower_side;
     // `wrap` binds the one file; the kernels take a weight's shape from here and read past one that is smaller.
     if (file.maps.len > 1) return error.UnsupportedTower;
     const stem = 3 * s.patch * s.patch;
     for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |name| {
-        if ((file.tensors.get(name) orelse return error.MissingTensor).elems() != stem * s.dim) return error.UnsupportedTower;
+        const w = file.tensors.get(name) orelse return error.MissingTensor;
+        // `wrap` takes one of a single dimension for a bias.
+        if (w.n_dims == 1 or w.elems() != stem * s.dim) return error.UnsupportedTower;
     }
     try vector(file, "v.patch_embd.bias", s.dim);
     var buf: [48]u8 = undefined;
-    const hidden = try linearShape(file, "v.blk.0.ffn_up", s.dim, null);
     for (0..s.blocks) |b| {
         for ([_][]const u8{ "ln1.weight", "ln1.bias", "ln2.weight", "ln2.bias" }) |leaf| try vector(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), s.dim);
-        for ([_][]const u8{ "attn_qkv", "attn_out", "ffn_up", "ffn_down" }, [_][2]usize{ .{ s.dim, 3 * s.dim }, .{ s.dim, s.dim }, .{ s.dim, hidden }, .{ hidden, s.dim } }) |leaf, want| {
-            _ = try linearShape(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), want[0], want[1]);
+        for ([_][]const u8{ "attn_qkv", "attn_out", "ffn_up", "ffn_down" }, [_][2]usize{ .{ s.dim, 3 * s.dim }, .{ s.dim, s.dim }, .{ s.dim, tower_hidden }, .{ tower_hidden, s.dim } }) |leaf, want| {
+            try linearShape(file, try std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ b, leaf }), want[0], want[1]);
         }
     }
     for ([_][]const u8{ "v.post_ln.weight", "v.post_ln.bias" }) |name| try vector(file, name, s.dim);
-    const merged = try linearShape(file, "mm.0", 4 * s.dim, null);
-    // The merger's hidden rows, one of four patches, lie where the blocks' do.
-    if (merged > 4 * @max(hidden, s.dim)) return error.UnsupportedTower;
-    _ = try linearShape(file, "mm.2", merged, width);
+    try linearShape(file, "mm.0", 4 * s.dim, 4 * s.dim);
+    try linearShape(file, "mm.2", 4 * s.dim, width);
     return s;
 }
 
-/// The outputs of the linear `name`: a weight of rows `k` wide, `n` of them if given, and as many biases.
-fn linearShape(file: *const gguf.File, name: []const u8, k: usize, n: ?usize) !usize {
+/// Holds the linear `name` to a weight of `n` rows, `k` wide, and as many biases.
+fn linearShape(file: *const gguf.File, name: []const u8, k: usize, n: usize) !void {
     var buf: [64]u8 = undefined;
     const w = file.tensors.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse return error.MissingTensor;
-    if (w.n_dims != 2 or w.dims[0] != k or (n != null and w.dims[1] != n.?)) return error.UnsupportedTower;
-    const outs = std.math.cast(usize, w.dims[1]) orelse return error.UnsupportedTower;
-    try vector(file, try std.fmt.bufPrint(&buf, "{s}.bias", .{name}), outs);
-    return outs;
+    if (w.n_dims != 2 or w.dims[0] != k or w.dims[1] != n) return error.UnsupportedTower;
+    try vector(file, try std.fmt.bufPrint(&buf, "{s}.bias", .{name}), n);
 }
 
 fn vector(file: *const gguf.File, name: []const u8, n: usize) !void {
@@ -1152,37 +1164,77 @@ test "the kernels of an image compile side by side, all of them before the first
     try std.testing.expectEqual(@as(usize, 0), ker.listed.count());
 }
 
-test "a tower is taken only when it is one this code runs" {
-    const a = std.testing.allocator;
-    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(a) };
-    defer f.arena.deinit();
+/// The directory and metadata of a tower of these sizes, every tensor as they make it, with no data.
+const TestTower = struct { dim: u64 = 1152, heads: u64 = 16, patch: u64 = 16, hidden: u64 = 4304, merged: u64 = 4608, side: u64 = 48, width: u64 = 2048 };
+
+fn testTower(of: TestTower) !gguf.File {
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    errdefer f.deinit();
     const m = f.arena.allocator();
-    const half = std.mem.asBytes(&[3]f32{ 0.5, 0.5, 0.5 });
+    const half = try m.dupe(u8, std.mem.asBytes(&[3]f32{ 0.5, 0.5, 0.5 }));
     try f.kv.put(m, "clip.projector_type", .{ .string = "qwen3vl_merger" });
     for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| try f.kv.put(m, key, .{ .array = .{ .elem_type = .f32, .len = 3, .bytes = half } });
     const numbers = [_]struct { []const u8, u64 }{
-        .{ "clip.vision.spatial_merge_size", 2 },  .{ "clip.vision.projection_dim", 2048 },     .{ "clip.vision.block_count", 2 },
-        .{ "clip.vision.embedding_length", 1152 }, .{ "clip.vision.attention.head_count", 16 }, .{ "clip.vision.patch_size", 16 },
+        .{ "clip.vision.spatial_merge_size", 2 },    .{ "clip.vision.projection_dim", of.width },       .{ "clip.vision.block_count", 2 },
+        .{ "clip.vision.embedding_length", of.dim }, .{ "clip.vision.attention.head_count", of.heads }, .{ "clip.vision.patch_size", of.patch },
     };
     for (numbers) |n| try f.kv.put(m, n[0], .{ .uint = n[1] });
-    const table = "v.position_embd.weight";
-    const ten = gguf.Tensor{ .dims = .{ 1152, 48 * 48, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} };
-    try std.testing.expectError(error.MissingTensor, shapeOf(&f, 2048));
-    try f.tensors.put(m, table, ten);
+    try f.tensors.put(m, "v.position_embd.weight", .{ .dims = .{ of.dim, of.side * of.side, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} });
     const linears = [_]struct { []const u8, u64, u64 }{
-        .{ "v.blk.0.attn_qkv", 1152, 3456 }, .{ "v.blk.0.attn_out", 1152, 1152 }, .{ "v.blk.0.ffn_up", 1152, 4304 }, .{ "v.blk.0.ffn_down", 4304, 1152 },
-        .{ "v.blk.1.attn_qkv", 1152, 3456 }, .{ "v.blk.1.attn_out", 1152, 1152 }, .{ "v.blk.1.ffn_up", 1152, 4304 }, .{ "v.blk.1.ffn_down", 4304, 1152 },
-        .{ "mm.0", 4608, 4608 },             .{ "mm.2", 4608, 2048 },
+        .{ "v.blk.0.attn_qkv", of.dim, 3 * of.dim }, .{ "v.blk.0.attn_out", of.dim, of.dim }, .{ "v.blk.0.ffn_up", of.dim, of.hidden }, .{ "v.blk.0.ffn_down", of.hidden, of.dim },
+        .{ "v.blk.1.attn_qkv", of.dim, 3 * of.dim }, .{ "v.blk.1.attn_out", of.dim, of.dim }, .{ "v.blk.1.ffn_up", of.dim, of.hidden }, .{ "v.blk.1.ffn_down", of.hidden, of.dim },
+        .{ "mm.0", 4 * of.dim, of.merged },          .{ "mm.2", of.merged, of.width },
     };
     for (linears) |l| {
         try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.weight", .{l[0]}), .{ .dims = .{ l[1], l[2], 1, 1 }, .n_dims = 2, .ty = .f16, .data = &.{} });
         try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.bias", .{l[0]}), .{ .dims = .{ l[2], 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
     }
     for ([_][]const u8{ "v.blk.0.ln1", "v.blk.0.ln2", "v.blk.1.ln1", "v.blk.1.ln2", "v.post_ln" }) |n| for ([_][]const u8{ "weight", "bias" }) |part| {
-        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.{s}", .{ n, part }), .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+        try f.tensors.put(m, try std.fmt.allocPrint(m, "{s}.{s}", .{ n, part }), .{ .dims = .{ of.dim, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
     };
-    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |n| try f.tensors.put(m, n, .{ .dims = .{ 16, 16, 3, 1152 }, .n_dims = 4, .ty = .f16, .data = &.{} });
-    try f.tensors.put(m, "v.patch_embd.bias", .{ .dims = .{ 1152, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    for ([_][]const u8{ "v.patch_embd.weight", "v.patch_embd.weight.1" }) |n| try f.tensors.put(m, n, .{ .dims = .{ of.patch, of.patch, 3, of.dim }, .n_dims = 4, .ty = .f16, .data = &.{} });
+    try f.tensors.put(m, "v.patch_embd.bias", .{ .dims = .{ of.dim, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = &.{} });
+    return f;
+}
+
+test "a tower of other sizes is refused, its tensors of those sizes too" {
+    for ([_]TestTower{
+        // Patches of more pixels than a row of the stream holds.
+        .{ .dim = 64, .heads = 8, .patch = 128, .width = 256 },
+        .{ .patch = 32 },
+        // Rows for the trunk longer than four of the stream.
+        .{ .dim = 256, .heads = 16, .patch = 8 },
+        .{ .width = 8192 },
+        // Sizes that no kernel was run at.
+        .{ .heads = 8 },
+        .{ .patch = 15 },
+        .{ .hidden = 4303 },
+        .{ .merged = 4607 },
+        .{ .side = 1 },
+    }) |of| {
+        var f = try testTower(of);
+        defer f.deinit();
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, of.width));
+    }
+}
+
+test "a table of positions, or a patch's weights, of one dimension is refused: the load would file it with the biases" {
+    for ([_][]const u8{ "v.position_embd.weight", "v.patch_embd.weight" }) |name| {
+        var f = try testTower(.{});
+        defer f.deinit();
+        const t = f.tensors.getPtr(name).?;
+        t.dims = .{ t.elems(), 1, 1, 1 };
+        t.n_dims = 1;
+        try std.testing.expectError(error.UnsupportedTower, shapeOf(&f, 2048));
+    }
+}
+
+test "a tower is taken only when it is one this code runs" {
+    var f = try testTower(.{});
+    defer f.deinit();
+    const m = f.arena.allocator();
+    const table = "v.position_embd.weight";
+    const ten = f.tensors.get(table).?;
     try std.testing.expectEqual(Shape{ .blocks = 2, .dim = 1152, .heads = 16, .patch = 16, .side = 48 }, try shapeOf(&f, 2048));
     // Each tensor is needed, and at its size.
     for (try m.dupe([]const u8, f.tensors.keys())) |name| {

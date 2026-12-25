@@ -146,8 +146,8 @@ Three options trade more of it for speed, and are off unless you give them: `--a
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 
 If you give no model path, or give a pack name in its place, the engine looks for the model in known
-folders and, after it asks you on the terminal, can download one. Without a name it suggests the largest pack that fits,
-not the measured one. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
+folders and, after it asks you on the terminal, can download one. Without a name it suggests the measured pack where the
+GPU can hold it, else the largest that fits. [docs/MODELS.md](docs/MODELS.md#if-you-give-no-model-path)
 tells which folders and which files.
 
 [docs/SANDBOX.md](docs/SANDBOX.md) shows how to run the server under a macOS sandbox profile.

@@ -1002,18 +1002,18 @@ pub const Ctl = extern struct {
 pub fn check(file: *const gguf.File) !Hparams {
     const arch = file.getString("general.architecture") orelse "";
     if (!std.mem.eql(u8, arch, "qwen4exp")) {
-        std.debug.print("unsupported model: architecture '{s}'; this engine runs Qwen4-35B-A3B ('qwen4exp')\n", .{arch});
+        std.debug.print("unsupported model: architecture '{f}'; this engine runs Qwen4-35B-A3B ('qwen4exp')\n", .{os.plain(arch)});
         return error.UnsupportedModel;
     }
     if (file.firstUnsupportedTensor()) |name| {
-        std.debug.print("unsupported tensor type {d} in {s}\n", .{ @backingInt(file.tensors.get(name).?.ty), name });
+        std.debug.print("unsupported tensor type {d} in {f}\n", .{ @backingInt(file.tensors.get(name).?.ty), os.plain(name) });
         return error.UnsupportedModel;
     }
     const hp = try Hparams.read(file);
     const tok = file.getString("tokenizer.ggml.model") orelse "";
     const pre = file.getString("tokenizer.ggml.pre") orelse "";
     if (!std.mem.eql(u8, tok, "gpt2") or !std.mem.eql(u8, pre, "qwen4")) {
-        std.debug.print("unsupported tokenizer '{s}' (pre '{s}'); this engine reads 'gpt2' with pre 'qwen4'\n", .{ tok, pre });
+        std.debug.print("unsupported tokenizer '{f}' (pre '{f}'); this engine reads 'gpt2' with pre 'qwen4'\n", .{ os.plain(tok), os.plain(pre) });
         return error.UnsupportedTokenizer;
     }
     for ([_][]const u8{ "token_embd.weight", "per_layer_token_embd.weight" }) |name| {
@@ -2955,7 +2955,7 @@ pub const Model = struct {
         for (0..count) |_| {
             const w = try nextWeight(bytes, &from, &md.file.tensors);
             if (!standsIn(w.name, md.file.tensors.get(w.name).?, md.banked.contains(w.name))) {
-                std.debug.print("weights file: {s} is read from the pack alone, the file's would never run\n", .{w.name});
+                std.debug.print("weights file: {f} is read from the pack alone, the file's would never run\n", .{os.plain(w.name)});
                 return error.BadWeights;
             }
             @memcpy(buf.bytes()[at..][0..w.data.len], w.data);
@@ -6935,7 +6935,7 @@ test "a file this engine cannot run is refused before any GPU work, and one it c
     try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_offsets", .{ .ints = &(@as([16]u64, @splat(std.math.maxInt(i64)))) } }}, &.{});
     try expectCheck(error.BadMetadata, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(0))) } }}, &.{});
     // A pack without an MTP head is one this engine runs.
-    try expectCheck({}, &.{.{ "qwen4exp.nextn_predict_layers", null }}, &.{});
+    try expectCheck({}, &.{ .{ "qwen4exp.nextn_predict_layers", null }, .{ "qwen4exp.block_count", .{ .int = 40 } } }, &.{});
     try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.embedding_length_per_layer_input", .{ .int = 256 } }}, &.{});
 }
 

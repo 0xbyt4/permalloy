@@ -14,6 +14,27 @@ pub fn out(comptime fmt: []const u8, args: anytype) void {
     writeAll(1, s);
 }
 
+/// Text from a file, for a line on the terminal (`{f}`): a control character, which could move the cursor or change what the
+/// terminal does, is a `?`.
+pub fn plain(text: []const u8) Plain {
+    return .{ .text = text };
+}
+
+pub const Plain = struct {
+    text: []const u8,
+
+    pub fn format(p: Plain, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < p.text.len) : (i += 1) {
+            const b = p.text[i];
+            // U+0080 to U+009F, the C1 controls: 0xC2, then the character's own number.
+            const c1 = b == 0xC2 and i + 1 < p.text.len and p.text[i + 1] >= 0x80 and p.text[i + 1] < 0xA0;
+            if (c1) i += 1;
+            try w.writeByte(if (c1 or b < 0x20 or b == 0x7F) '?' else b);
+        }
+    }
+};
+
 /// The bytes of one read or write at most: macOS refuses a call for 2 GiB or more with EINVAL.
 const max_call = 1 << 30;
 
@@ -493,6 +514,18 @@ test "onlyFile takes the one match, none, or refuses to choose among several" {
     try std.testing.expect(fd >= 0);
     _ = std.c.close(fd);
     try std.testing.expectError(error.SeveralFiles, onlyFile(a, dir, isTower, "--mmproj"));
+}
+
+test "text of a file is printed without its control characters, and the rest of it as it is" {
+    var buf: [64]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "Qwen4 35B A3B", "Qwen4 35B A3B" },
+        .{ "a\x1b[2Jb\r\n\x00\x7f", "a?[2Jb????" },
+        .{ "\u{9b}2J\u{85}", "?2J?" },
+        // Not controls, though a byte of them looks like one: a no-break space, e acute, a Chinese character.
+        .{ "\u{a0}\u{e9}\u{4f60}", "\u{a0}\u{e9}\u{4f60}" },
+        .{ "cut \xc2", "cut \xc2" },
+    }) |c| try std.testing.expectEqualStrings(c[1], try std.fmt.bufPrint(&buf, "{f}", .{plain(c[0])}));
 }
 
 test "a setting is read under its OPENMX_ name" {

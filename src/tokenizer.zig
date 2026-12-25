@@ -36,6 +36,7 @@ pub const Tokenizer = struct {
                 var i: usize = 0;
                 while (i < text.len) {
                     const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return error.BadToken;
+                    if (len > text.len - i) return error.BadToken;
                     raw[n] = unescapeByte(std.unicode.utf8Decode(text[i..][0..len]) catch return error.BadToken) orelse return error.BadToken;
                     n += 1;
                     i += len;
@@ -376,6 +377,21 @@ test "a vocabulary's bytes are told from their printable spelling, and a control
     var out: std.ArrayList(u32) = .empty;
     try t.encode(a, "a a<b>", true, &out);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4 }, out.items);
+}
+
+test "a token that ends inside a character is refused, not read past its end" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The first byte of U+0120 alone, and what follows it in the file the rest of that character.
+    const words = "\x01\x00\x00\x00\x00\x00\x00\x00\xc4\xa0";
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer f.arena.deinit();
+    try f.kv.put(a, "tokenizer.ggml.model", .{ .string = "gpt2" });
+    try f.kv.put(a, "tokenizer.ggml.pre", .{ .string = "qwen4" });
+    try f.kv.put(a, "tokenizer.ggml.tokens", .{ .array = .{ .elem_type = .string, .len = 1, .bytes = words } });
+    try f.kv.put(a, "tokenizer.ggml.token_type", .{ .array = .{ .elem_type = .i32, .len = 1, .bytes = "\x01\x00\x00\x00" } });
+    try std.testing.expectError(error.BadToken, Tokenizer.init(a, &f));
 }
 
 fn repeat(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {

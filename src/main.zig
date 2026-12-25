@@ -318,8 +318,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         });
         if (model.bend_by != 0) std.debug.print("bent towards the drafts by up to {d} times where the best token has less than {d} (lossy, --bend)\n", .{ model.bend_by, model.bend_below });
     } else std.debug.print("profile exact: {s}\n", .{rule});
-    out("openmx: {s} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
-        server.model_name, port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
+    out("openmx: {f} on http://127.0.0.1:{d}/v1 ({d} token context, {s}, loaded in {d:.1} s)\n", .{
+        os.plain(server.model_name), port, md.ctx, if (server.tower == null) "text only" else "text and images", os.msSince(t0) / 1000,
     });
     gate.server.store(&server, .release);
     acceptor.join();
@@ -384,13 +384,13 @@ fn dump(gpa: std.mem.Allocator, path: []const u8) !void {
         }
     }.lt);
     for (keys.items) |k| switch (f.kv.get(k).?) {
-        .uint => |v| out("{s} = {d}\n", .{ k, v }),
-        .int => |v| out("{s} = {d}\n", .{ k, v }),
-        .float => |v| out("{s} = {d}\n", .{ k, v }),
-        .bool => |v| out("{s} = {}\n", .{ k, v }),
-        .string => |v| out("{s} = \"{s}\"{s}\n", .{ k, v[0..@min(v.len, 100)], if (v.len > 100) "..." else "" }),
+        .uint => |v| out("{f} = {d}\n", .{ os.plain(k), v }),
+        .int => |v| out("{f} = {d}\n", .{ os.plain(k), v }),
+        .float => |v| out("{f} = {d}\n", .{ os.plain(k), v }),
+        .bool => |v| out("{f} = {}\n", .{ os.plain(k), v }),
+        .string => |v| out("{f} = \"{f}\"{s}\n", .{ os.plain(k), os.plain(v[0..@min(v.len, 100)]), if (v.len > 100) "..." else "" }),
         .array => |v| {
-            out("{s} = [{d} x {s}]", .{ k, v.len, @tagName(v.elem_type) });
+            out("{f} = [{d} x {s}]", .{ os.plain(k), v.len, @tagName(v.elem_type) });
             if (v.elem_type != .string and v.elem_type != .bool and v.len <= 64) {
                 for (0..v.len) |i| {
                     if (v.float(i)) |x| out(" {d}", .{x}) else if (v.int(i)) |x| out(" {d}", .{x}) else out(" ?", .{});
@@ -400,7 +400,7 @@ fn dump(gpa: std.mem.Allocator, path: []const u8) !void {
         },
     };
     for (f.tensors.keys(), f.tensors.values()) |name, t| {
-        out("{s} [", .{name});
+        out("{f} [", .{os.plain(name)});
         for (t.dims[0..t.n_dims], 0..) |d, i| out("{s}{d}", .{ if (i > 0) ", " else "", d });
         out("] {s} shard {d} @{d} {d} bytes\n", .{ std.enums.tagName(quants.GgmlType, t.ty) orelse "?", t.shard, t.offset, t.data.len });
     }

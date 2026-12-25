@@ -1,58 +1,66 @@
 //! The bounds a model file is held to before anything of it reaches the GPU. A kernel reads and writes as far as the
 //! metadata says, with no check of its own, and the shipped build divides and casts unchecked: so the metadata must be
-//! in range, and every tensor the forward reads must have the shape the metadata gives it.
+//! the model's own, and every tensor the forward reads must have the shape the metadata gives it.
 const std = @import("std");
 const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const model = @import("model.zig");
+const os = @import("os.zig");
 
-const Range = struct { key: []const u8, least: i64, most: i64 };
-
-/// What `Hparams.read` multiplies, divides by and casts. The upper ends keep every product far inside 64 bits,
-/// and the experts within the threads of a routing threadgroup.
-const ranges = [_]Range{
-    .{ .key = "block_count", .least = 1, .most = 1024 },
-    .{ .key = "nextn_predict_layers", .least = 0, .most = 1023 },
-    .{ .key = "embedding_length", .least = 1, .most = 1 << 16 },
-    .{ .key = "hyper_connection.count", .least = 1, .most = 64 },
-    .{ .key = "hyper_connection.low_rank", .least = 1, .most = 1 << 16 },
-    .{ .key = "ssm.group_count", .least = 1, .most = 1 << 10 },
-    .{ .key = "ssm.time_step_rank", .least = 1, .most = 1 << 10 },
-    .{ .key = "ssm.state_size", .least = 1, .most = 1 << 10 },
-    .{ .key = "ssm.conv_kernel", .least = 2, .most = 64 },
-    .{ .key = "full_attention_interval", .least = 1, .most = 1024 },
-    .{ .key = "attention.head_count", .least = 1, .most = 1 << 10 },
-    .{ .key = "attention.head_count_kv", .least = 1, .most = 1 << 10 },
-    .{ .key = "attention.key_length", .least = 1, .most = 1 << 14 },
-    .{ .key = "attention.indexer.head_count", .least = 1, .most = 1 << 10 },
-    .{ .key = "attention.indexer.key_length", .least = 1, .most = 1 << 14 },
-    .{ .key = "attention.indexer.top_k", .least = 1, .most = 1 << 20 },
-    .{ .key = "expert_count", .least = 1, .most = 1024 },
-    .{ .key = "expert_used_count", .least = 1, .most = 1024 },
-    .{ .key = "expert_feed_forward_length", .least = 1, .most = 1 << 16 },
-    .{ .key = "expert_shared_feed_forward_length", .least = 1, .most = 1 << 16 },
-    .{ .key = "ple.ngram_size", .least = 2, .most = 8 },
-    .{ .key = "ple.heads_per_ngram", .least = 1, .most = 64 },
-    .{ .key = "embedding_length_per_layer_input", .least = 1, .most = 1 << 16 },
-    .{ .key = "ple.conv_kernel", .least = 1, .most = 64 },
-    .{ .key = "ple.eos_token_id", .least = 0, .most = std.math.maxInt(u32) },
+/// The sizes of Qwen4-35B-A3B, the one model this engine runs. The kernels are run at these alone, and none checks that
+/// another fits its loops and buffers: so a file has exactly these.
+const sizes = [_]struct { key: []const u8, is: i64 }{
+    .{ .key = "embedding_length", .is = 2048 },
+    .{ .key = "hyper_connection.count", .is = 4 },
+    .{ .key = "hyper_connection.low_rank", .is = 256 },
+    .{ .key = "ssm.group_count", .is = 16 },
+    .{ .key = "ssm.time_step_rank", .is = 32 },
+    .{ .key = "ssm.state_size", .is = 128 },
+    .{ .key = "ssm.conv_kernel", .is = 4 },
+    .{ .key = "full_attention_interval", .is = 4 },
+    .{ .key = "attention.head_count", .is = 16 },
+    .{ .key = "attention.head_count_kv", .is = 2 },
+    .{ .key = "attention.key_length", .is = 256 },
+    .{ .key = "rope.dimension_count", .is = 64 },
+    .{ .key = "attention.indexer.head_count", .is = 4 },
+    .{ .key = "attention.indexer.key_length", .is = 128 },
+    .{ .key = "attention.indexer.top_k", .is = 2048 },
+    .{ .key = "expert_count", .is = 256 },
+    .{ .key = "expert_used_count", .is = 8 },
+    .{ .key = "expert_feed_forward_length", .is = 512 },
+    .{ .key = "expert_shared_feed_forward_length", .is = 512 },
+    .{ .key = "ple.ngram_size", .is = 3 },
+    .{ .key = "ple.heads_per_ngram", .is = 8 },
+    .{ .key = "embedding_length_per_layer_input", .is = 128 },
+    .{ .key = "ple.conv_kernel", .is = 4 },
 };
-
-/// The fewest tokens a vocabulary may have: past every id that `state.Cache.warm` runs at the longest chunk.
-const least_vocab = 1 << 16;
+/// The trunk's blocks: a pack with an MTP head has one more.
+const trunk = 40;
+const vocab = 248320;
+/// Tokens a block of the sparse attention.
+const compress = 4;
 comptime {
-    if (1000 + 7 * model.max_chunk_rows >= least_vocab) @compileError("the first forwards run ids past the smallest vocabulary");
+    // `state.Cache.warm` runs ids of its own at the longest chunk, and an id's top bit marks a picture.
+    if (1000 + 7 * model.max_chunk_rows >= vocab) @compileError("the first forwards run ids past the vocabulary");
 }
 
-/// Refuses metadata out of range, with a line that names the key. A key the file does not have is `Hparams.read`'s to name.
+/// Refuses metadata of another model, with a line that names the key. A key the file does not have is `Hparams.read`'s to name.
 pub fn metadata(f: *const gguf.File) !void {
     const p = "qwen4exp.";
-    inline for (ranges) |r| if (f.kv.get(p ++ r.key)) |v| {
-        const n = v.asInt() orelse return bad(p ++ r.key);
-        if (n < r.least or n > r.most) return bad(p ++ r.key);
-    };
-    if ((f.getInt(p ++ "nextn_predict_layers") orelse 0) >= f.getInt(p ++ "block_count") orelse std.math.maxInt(i64)) return bad(p ++ "nextn_predict_layers");
-    if ((f.getInt(p ++ "expert_used_count") orelse 1) > f.getInt(p ++ "expert_count") orelse std.math.maxInt(i64)) return bad(p ++ "expert_used_count");
+    for (sizes) |size| {
+        var buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, p ++ "{s}", .{size.key});
+        const n = (f.kv.get(key) orelse continue).asInt() orelse return bad(key);
+        if (n != size.is) return other(key, n, size.is);
+    }
+    const heads = if (f.kv.get(p ++ "nextn_predict_layers")) |v| v.asInt() orelse -1 else 0;
+    if (heads != 0 and heads != 1) return bad(p ++ "nextn_predict_layers");
+    if (f.kv.get(p ++ "block_count")) |v| {
+        const n = v.asInt() orelse return bad(p ++ "block_count");
+        if (n != trunk + heads) return other(p ++ "block_count", n, trunk + heads);
+    }
+    // Not a size: the id the n-gram hash starts from.
+    if (f.kv.get(p ++ "ple.eos_token_id")) |v| if (std.math.cast(u32, v.asInt() orelse -1) == null) return bad(p ++ "ple.eos_token_id");
     if (f.getFloat(p ++ "rope.freq_base")) |theta| if (!(theta > 0 and std.math.isFinite(theta))) return bad(p ++ "rope.freq_base");
 }
 
@@ -66,6 +74,11 @@ fn bad(key: []const u8) error{BadMetadata} {
     return error.BadMetadata;
 }
 
+fn other(key: []const u8, n: i64, is: i64) error{UnsupportedModel} {
+    say("unsupported model: {s} is {d}; this engine runs Qwen4-35B-A3B, where it is {d}\n", .{ key, n, is });
+    return error.UnsupportedModel;
+}
+
 /// The shape of a tensor: its row length, then its rows, then the experts. Zeros past its own dimensions.
 const Shape = [3]u64;
 const Want = struct { leaf: []const u8, dims: Shape };
@@ -74,8 +87,8 @@ const Want = struct { leaf: []const u8, dims: Shape };
 /// n-gram table is not among them: `Model.load` holds it to the rows its hashes reach.
 pub fn tensors(f: *const gguf.File, hp: model.Hparams) !void {
     if (hp.ple_layer >= hp.layers) return bad("qwen4exp.ple.layers");
-    // The first forwards run ids of their own (`state.Cache.warm`), and an id's top bit marks a picture.
-    if (hp.vocab < least_vocab or hp.vocab > 1 << 24) return bad("tokenizer.ggml.tokens");
+    if (hp.vocab != vocab) return other("the length of tokenizer.ggml.tokens", @intCast(hp.vocab), vocab);
+    if (hp.compress != compress) return other("the ratio in qwen4exp.attention.compress_ratios", @intCast(hp.compress), compress);
     const streams = hp.hc * hp.dim;
     try expect(f, "", &.{
         .{ .leaf = "token_embd.weight", .dims = .{ hp.dim, hp.vocab, 0 } },
@@ -154,7 +167,7 @@ pub fn tensors(f: *const gguf.File, hp: model.Hparams) !void {
 }
 
 fn refuse(name: []const u8, why: []const u8) error{UnsupportedModel} {
-    say("unsupported model: tensor {s} {s}\n", .{ name, why });
+    say("unsupported model: tensor {f} {s}\n", .{ os.plain(name), why });
     return error.UnsupportedModel;
 }
 
@@ -177,7 +190,7 @@ fn expect(f: *const gguf.File, prefix: []const u8, wants: []const Want) !void {
 
 // ---- tests ----
 
-/// The metadata of Qwen4-35B-A3B's pack that `ranges` and `Hparams.read` ask for.
+/// The metadata of Qwen4-35B-A3B's pack that `sizes` and `Hparams.read` ask for.
 const pack_ints = [_]struct { []const u8, u64 }{
     .{ "block_count", 41 },                   .{ "nextn_predict_layers", 1 },         .{ "embedding_length", 2048 },
     .{ "hyper_connection.count", 4 },         .{ "hyper_connection.low_rank", 256 },  .{ "ssm.group_count", 16 },
@@ -234,10 +247,10 @@ fn testPack() !gguf.File {
     var ratios: [41]u32 = @splat(0);
     for (0..10) |i| ratios[4 * i + 3] = 4;
     ratios[40] = 4;
-    const sizes: [16]u64 = @splat(10000019);
+    const rows: [16]u64 = @splat(10000019);
     try f.kv.put(a, p ++ "attention.compress_ratios", try ints(a, u32, .u32, &ratios));
     try f.kv.put(a, p ++ "ple.layers", try ints(a, u32, .u32, &.{1}));
-    try f.kv.put(a, p ++ "ple.head_vocab_sizes", try ints(a, u64, .u64, &sizes));
+    try f.kv.put(a, p ++ "ple.head_vocab_sizes", try ints(a, u64, .u64, &rows));
     try f.kv.put(a, p ++ "ple.head_offsets", try ints(a, u64, .u64, &@as([16]u64, @splat(0))));
     try f.kv.put(a, p ++ "ple.layer_multipliers", try ints(a, u64, .u64, &.{ 23703573157769, 20109073645365, 8052911324071 }));
     try f.kv.put(a, "tokenizer.ggml.tokens", .{ .array = .{ .elem_type = .string, .len = 248320, .bytes = &.{} } });
@@ -307,13 +320,38 @@ test "a tensor missing, or of any other shape, is refused: each of the forward's
     try tensors(&f, hp);
 }
 
-test "a vocabulary smaller than the ids of the first forwards is refused, its tensors of its size too" {
+test "a size other than the model's is refused" {
     var f = try testPack();
     defer f.deinit();
-    for ([_]u64{ 1, 1000, least_vocab - 1, (1 << 24) + 1 }) |n| {
+    for (pack_ints) |e| {
+        // An id, not a size.
+        if (std.mem.eql(u8, e[0], "ple.eos_token_id")) continue;
+        var buf: [96]u8 = undefined;
+        const slot = f.kv.getPtr(try std.fmt.bufPrint(&buf, "qwen4exp.{s}", .{e[0]})).?;
+        defer slot.* = .{ .uint = e[1] };
+        for ([_]u64{ e[1] - 1, e[1] + 1, 2 * e[1] }) |n| {
+            slot.* = .{ .uint = n };
+            if (metadata(&f)) |_| return error.TestUnexpectedResult else |_| {}
+        }
+    }
+    try metadata(&f);
+    // Without its MTP head a pack has the trunk's blocks alone.
+    f.kv.getPtr("qwen4exp.nextn_predict_layers").?.* = .{ .uint = 0 };
+    try std.testing.expectError(error.UnsupportedModel, metadata(&f));
+    f.kv.getPtr("qwen4exp.block_count").?.* = .{ .uint = trunk };
+    try metadata(&f);
+    var hp = try model.Hparams.read(&f);
+    hp.compress = 8;
+    try std.testing.expectError(error.UnsupportedModel, tensors(&f, hp));
+}
+
+test "a vocabulary of another size is refused, its tensors of its size too" {
+    var f = try testPack();
+    defer f.deinit();
+    for ([_]u64{ 1, 1000, vocab - 1, vocab + 1, (1 << 24) + 1 }) |n| {
         f.kv.getPtr("tokenizer.ggml.tokens").?.array.len = @intCast(n);
         for ([_][]const u8{ "token_embd.weight", "output.weight" }) |name| f.tensors.getPtr(name).?.dims[1] = n;
-        try std.testing.expectError(error.BadMetadata, tensors(&f, try model.Hparams.read(&f)));
+        try std.testing.expectError(error.UnsupportedModel, tensors(&f, try model.Hparams.read(&f)));
     }
 }
 
@@ -337,15 +375,14 @@ test "metadata that would divide by zero, wrap or be cast away is refused, whate
         defer slot.* = own;
         for (odd) |v| {
             slot.* = v;
-            // No head is a count of heads, 0 an id; every other one fails, here or on a tensor's shape.
+            // 0 is an id; every other one fails, here or on a tensor's shape.
             const hp = model.Hparams.read(&f) catch continue;
             if (tensors(&f, hp)) |_| try std.testing.expect(v == .uint and v.uint == 0) else |_| {}
         }
     }
-    // More heads than blocks, more picks than experts, a scale of rotations that is no number, a block that is not there.
+    // More heads than blocks, a scale of rotations that is no number, a block that is not there.
     for ([_]struct { []const u8, gguf.Value }{
         .{ "qwen4exp.nextn_predict_layers", .{ .uint = 41 } },
-        .{ "qwen4exp.expert_used_count", .{ .uint = 257 } },
         .{ "qwen4exp.rope.freq_base", .{ .float = std.math.nan(f64) } },
         .{ "qwen4exp.rope.freq_base", .{ .float = 0 } },
         .{ "qwen4exp.ple.layers", try ints(f.arena.allocator(), u32, .u32, &.{40}) },

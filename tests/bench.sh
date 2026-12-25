@@ -21,14 +21,17 @@ oracle=${MLX_SERVE:-$HOME/code/mlx-serve/zig-out/bin/mlx-serve}
 port=8795
 
 ./build.sh
+# The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
+logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-bench.XXXXXX")
+echo "logs: $logs"
 for engine in ${engines:- openmx mlx-serve}; do
     case $engine in
-    openmx) ./out/openmx "$model" --profile exact --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    openmx-plain) ./out/openmx "$model" --profile exact --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
-    mlx-pack-mtp) "$oracle" --model "$MLX_PACK" --port $port >/tmp/openmx-bench-$engine.log 2>&1 & ;;
+    openmx) ./out/openmx "$model" --profile exact --port $port >"$logs/$engine.log" 2>&1 & ;;
+    openmx-plain) ./out/openmx "$model" --profile exact --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
+    mlx-serve) "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
+    mlx-serve-mtp) "$oracle" --model "$model" --mlx-gguf --port $port >"$logs/$engine.log" 2>&1 & ;;
+    mlx-pack) "$oracle" --model "$MLX_PACK" --no-mtp --port $port >"$logs/$engine.log" 2>&1 & ;;
+    mlx-pack-mtp) "$oracle" --model "$MLX_PACK" --port $port >"$logs/$engine.log" 2>&1 & ;;
     *) echo "unknown engine: $engine" && exit 1 ;;
     esac
     server=$!

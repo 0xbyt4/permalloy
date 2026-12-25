@@ -116,7 +116,7 @@ They start it with `--profile exact`, so that no lossy setting changes the resul
 | Script | What it checks | What it needs besides the model |
 |---|---|---|
 | `tests/api.sh <model.gguf>` | The tokenizer and chat template against `tests/fixtures/oracle.json`, and the chat API end to end (`tests/api.py`) | `curl` and `python3`. Port 8794 must be free. |
-| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve: `~/code/mlx-serve/zig-out/bin/mlx-serve`, or the second argument. For the vision part, `numpy`, `torch`, `transformers` and `pillow` in the `venv/` folder of that mlx-serve checkout. Port 8793 must be free. |
+| `tests/model.sh <model.gguf> [mlx-serve]` | The model's log-probabilities against mlx-serve on the same file (`tests/model.py`), then the vision tower against the reference in `transformers` (`tests/vision.py`) | A built mlx-serve: `~/code/mlx-serve/zig-out/bin/mlx-serve`, or the second argument. For the vision part, `numpy`, `torch`, `transformers` and `pillow` 13 or later in the `venv/` folder of that mlx-serve checkout. Port 8793 must be free. |
 | `tests/bench.sh <model.gguf> [engine...]` | Speed against mlx-serve on the same file | `node`, llmprobe and mlx-serve. `LLMPROBE` and `MLX_SERVE` give their paths; without them the script looks in `~/code/llmprobe` and `~/code/mlx-serve`. Port 8795 must be free. |
 
 `tests/faults.py` checks what a client gets when the GPU fails. It uses the bench build, whose `OPENMX_FAIL`
@@ -126,8 +126,9 @@ row, which end the server. It runs at temperature 0 and 1. Run it once for each 
 
 ```sh
 ./build.sh bench
-OPENMX_FAIL=$(python3 -I tests/faults.py --faults) ./out/openmx-bench <model.gguf> --slots 2 --port 8794 --profile fast 2>/tmp/openmx-faults.log &
-python3 -I tests/faults.py 8794 /tmp/openmx-faults.log
+log=$(mktemp)
+OPENMX_FAIL=$(python3 -I tests/faults.py --faults) ./out/openmx-bench <model.gguf> --slots 2 --port 8794 --profile fast 2>"$log" &
+python3 -I tests/faults.py 8794 "$log"
 ```
 
 Start the script when the server has loaded. The server is gone after it.
@@ -136,7 +137,7 @@ Start the script when the server has loaded. The server is gone after it.
 It needs `tiktoken`. You need it only when the tokenizer or the chat template changes.
 
 The servers that these scripts start listen on 127.0.0.1 only.
-They write their logs to `/tmp/openmx-*.log`.
+Each run of a script writes its logs to a new temporary folder, which it names at the start and leaves there.
 
 ## Copied drafts
 
