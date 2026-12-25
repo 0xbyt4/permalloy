@@ -230,7 +230,7 @@ The engine splits the files between GPU memory and the file cache:
   up to 131,072 tokens and not under 4,096.
 - To use less memory, give a smaller `--ctx`, `--slots 1` or `--no-vision`.
 
-Measured on one machine only (M5 Pro, 48 GB, macOS 27), with the three files above: memory footprint 23 GB,
+Measured on one machine only (M5 Pro, 48 GB, macOS 27), with the three files above: memory footprint 23 to 25 GB,
 model load 14 to 25 s, and 3 to 4 s when macOS still has the files in memory. The [README](../README.md#measurements) gives
 the conditions. No other Mac, memory size or model file was measured.
 

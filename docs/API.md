@@ -746,7 +746,7 @@ curl -s http://127.0.0.1:8080/detokenize \
 | 2 | The command line is wrong. One line on stderr says what is wrong with it. |
 | 0 | With `--conversations`: it was told to end (SIGINT, SIGTERM or SIGHUP), and has saved what it could. The log names a conversation that it could not save. |
 | 130 | The same, and a Ctrl-C more than a second later, before it was done: it ended at once. |
-| 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). |
+| 75 | The GPU failed in 5 requests in a row ([Errors](#errors)). No conversation is saved then: the files of `--conversations` are those of the last save. |
 
 ## What the server logs
 

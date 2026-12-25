@@ -27,7 +27,7 @@ and fixes in the API and in image handling. [NOTICE](NOTICE) lists it and the ot
 |---|---|---|
 | Chip | Apple Silicon | Measured on an M5 Pro only. The kernels for the matrix units need an M5; M1 to M4 take other paths. These were run on the M5 Pro only, where they gave the right results; no M1 to M4 was tested. |
 | macOS | 27 is tested | macOS 26 is the first whose Metal has the language version that the kernels need (4.0). permalloy was not run on it, and some of the speed work needs macOS 27. |
-| Memory | 48 GB is tested | The server used 23 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
+| Memory | 48 GB is tested | The server used 23 to 25 GB there. For the model file below, the engine's own rule asks for a GPU working set (the part of the memory that macOS lets the GPU use) of about 22 GB. A Mac with 16 GB does not have that; there are smaller files, not measured. |
 | Disk | 57.4 GB for the measured files | 38.2 GB with the smaller n-gram table, which was not measured. |
 | Tools | Zig 0.17.1 exactly, and the Xcode Command Line Tools | [docs/BUILD.md](docs/BUILD.md) tells how to install both. |
 
@@ -121,10 +121,10 @@ a restart it reads the whole prompt again: 15 seconds for 32,768 tokens on the M
   the model saw of the pictures. They are not encrypted. Only your account can read them (and an administrator). Time
   Machine leaves out a folder in `~/Library/Caches`, and macOS may empty it when the disk is short of space; one
   elsewhere can end up in your backups. A folder that is emptied while the server runs is written again by the next save.
-- The files are large: 0.25 GB for every 8,192 tokens, and 0.07 GB for each of up to 21 saved states a conversation. A save
+- The files are large: 0.15 GB each, 0.21 GB more for every 8,192 tokens, and 0.07 GB for each of up to 21 saved states. A save
   that would leave less than 5 GB free on the disk is not made.
-- To delete a conversation, call `POST /slots/N/erase`, which deletes the slot's file whoever wrote it, or stop the
-  server and delete the folder.
+- To delete a conversation, call `POST /slots/N/erase`, which deletes that slot's file whoever wrote it (for a slot that
+  this server has, see `--slots`), or stop the server and delete the folder.
 
 Without the option the server writes nothing to disk.
 
@@ -217,8 +217,8 @@ and the lowest and highest.
 | Prompt read, 13,706 tokens | 2,274 (2,214 to 2,280) | 2,192 (2,178 to 2,207) |
 
 Text that repeats what is in the conversation comes faster, because the engine drafts it by copying. The memory footprint was
-23 GB with `fast` and 22 GB with `exact`, as macOS's `footprint` prints it, with the default context (115,712 and 122,880
-tokens) and 4 conversations. To repeat it, start the server and run:
+23 to 25 GB with `fast` and 22 to 24 GB with `exact` in the runs of that day, as macOS's `footprint` prints it. The default context is
+114,688 tokens with `fast` and 122,880 with `exact` on this Mac, for each of 4 conversations. To repeat it, start the server and run:
 
 ```sh
 python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --temperature 1 --top-p 0.95 --top-k 20 --out result.json
@@ -236,8 +236,8 @@ replies (2 where the engine makes no drafts), and the slowest and the fastest re
 | llama.cpp b13710, no drafts | 67 (67 to 67) | 67 (67 to 67) | 68 (67 to 68) | 68 (68 to 68) | 67 (66 to 69) | 1,202 |
 | llama.cpp b13710, its fastest drafts | 70 (67 to 75) | 84 (80 to 88) | 128 (123 to 140) | 233 (186 to 280) | 91 (87 to 95) | 1,116 |
 | mote e1a6e36 | 80 (79 to 81) | 89 (81 to 95) | 126 (120 to 131) | 160 (160 to 160) | 95 (90 to 100) | 2,289 |
-| permalloy `--profile exact` | 108 (108 to 109) | 122 (120 to 124) | 149 (143 to 152) | 168 (163 to 173) | 121 (119 to 124) | 2,321 |
-| permalloy `fast` (default, lossy) | 148 (141 to 153) | 185 (168 to 198) | 268 (260 to 275) | 429 (393 to 446) | 231 (219 to 245) | 2,337 |
+| permalloy 6e1c3a3, `--profile exact` | 108 (108 to 109) | 122 (120 to 124) | 149 (143 to 152) | 168 (163 to 173) | 121 (119 to 124) | 2,321 |
+| permalloy 6e1c3a3, `fast` (default, lossy) | 148 (141 to 153) | 185 (168 to 198) | 268 (260 to 275) | 429 (393 to 446) | 231 (219 to 245) | 2,337 |
 
 **Compare `exact` with llama.cpp and mote.** All three read the same two GGUF files, and none of them takes a shortcut that changes the
 output on purpose. `fast` does ([Profiles](#profiles)), so a part of its lead is bought with a small change of the output. In the
