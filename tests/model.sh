@@ -13,7 +13,10 @@ oracle=${2:-$HOME/code/mlx-serve/zig-out/bin/mlx-serve}
 port=8793
 
 ./build.sh
-MLX_SERVE_DIAG=qwen4-stream-f32 "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >/tmp/openmx-model-oracle.log 2>&1 &
+# The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
+logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-model.XXXXXX")
+echo "logs: $logs"
+MLX_SERVE_DIAG=qwen4-stream-f32 "$oracle" --model "$model" --mlx-gguf --no-mtp --port $port >"$logs/oracle.log" 2>&1 &
 trap 'kill $!' EXIT
 curl -s --retry 300 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 python3 -I tests/model.py ./out/openmx "$model" $port src/model.zig

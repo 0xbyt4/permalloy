@@ -11,7 +11,10 @@ ctx=16384
 
 ./build.sh
 ./out/openmx selftest "$model" tests/fixtures/oracle.json
-log=/tmp/openmx-api-test.log
+# The logs go into a new folder of this user's own: a fixed name in /tmp could be another account's link.
+logs=$(mktemp -d "${TMPDIR:-/tmp}/openmx-api.XXXXXX")
+echo "logs: $logs"
+log=$logs/server.log
 # serve <log> <option ...>: the server, ready. One at a time: two models need twice the memory.
 serve() {
     out=$1; shift
@@ -19,12 +22,12 @@ serve() {
     trap "kill $!" EXIT
     curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 }
-serve $log
+serve "$log"
 failed=0
-python3 -I tests/api.py $port $ctx $log || failed=1
+python3 -I tests/api.py $port $ctx "$log" || failed=1
 kill $!; wait $! || true
 # Without the MTP head: what its drafts must not change.
-serve /tmp/openmx-api-test-plain.log --no-mtp
-python3 -I tests/api.py $port --undrafted $log || failed=1
+serve "$logs/server-no-mtp.log" --no-mtp
+python3 -I tests/api.py $port --undrafted "$log" || failed=1
 exit $failed
 
