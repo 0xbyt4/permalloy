@@ -185,7 +185,7 @@ Three options trade more of it for speed, and are off unless you give them: `--a
 | `--no-mtp` | no drafts from the model's MTP head |
 | `--no-copy` | no drafts copied from the text |
 | `--no-warm` | do not read the n-gram table into the file cache after the load, also where the memory holds it |
-| `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 6 rows; 1: no drafts. The `fast` profile sets its own rows (8), so there only 1 has an effect |
+| `--draft-rows 1\|2` | the rows of a decode forward. 1: no drafts. Both profiles set their own rows (up to 8) on an M5 with macOS 27, so there 2 has no effect. On M1 to M4 and before macOS 27, `exact` takes 2 (one draft a step) unless given, and drafts copied from the text may fill up to 6 rows |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
 | `--conversations DIR` | [keep the conversations across restarts](#keep-conversations-across-restarts) in this folder; nothing is written unless given |
 

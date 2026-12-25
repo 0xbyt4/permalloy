@@ -429,13 +429,29 @@ pub const Slot = struct {
                     break;
                 }
                 ids[i] = self.sampler.?.drawFrom(&self.proposals[i - 1]);
+                self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
+                self.top_chance[i - 1] = self.proposals[i - 1].p[0];
+            } else if (md.chain > 0 or md.least > 0) {
+                // A greedy draft is the head's best, whatever its chance: the run is cut by the chance the head gives it. The
+                // draft is known by then, which a greedy one may be: the reply is the trunk's best tokens either way.
+                var cands: [sample.max_cands]model.Cand = undefined;
+                const got = try md.draftCands(st, ids[i - 1], i - 1, &cands);
+                const best = sample.bestChance(cands[0..got]);
+                if (chain * best < md.least) {
+                    n = i;
+                    break;
+                }
+                ids[i] = cands[0].id;
+                self.proposals[i - 1] = .one(ids[i]);
+                self.chance[i - 1] = best;
+                self.top_chance[i - 1] = best;
             } else {
                 ids[i] = try md.draft(st, ids[i - 1], i - 1);
                 self.proposals[i - 1] = .one(ids[i]);
+                self.chance[i - 1] = 1;
+                self.top_chance[i - 1] = 1;
             }
             timed(&self.draft_ms, @floatCast(@TypeOf(md.*).nowMs() - t0), self.draftMs());
-            self.chance[i - 1] = self.proposals[i - 1].of(ids[i]);
-            self.top_chance[i - 1] = self.proposals[i - 1].p[0];
             if (model.clock.on) {
                 model.clock.made += 1;
                 if (model.bench) {

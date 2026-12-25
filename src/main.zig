@@ -55,8 +55,9 @@ const usage =
     \\                       (--accept below 1, --bend and --weights are not for --profile exact)
     \\  --no-mtp             no drafts from the model's draft head
     \\  --no-copy            no drafts copied from the text (or PERMALLOY_NO_COPY set)
-    \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact, where drafts copied
-    \\                       from the text may fill up to 6 rows (the fast profile sets its own rows)
+    \\  --draft-rows 1|2     1: no drafts at all; 2, unless given: one draft a step under --profile exact on M1 to M4 or before
+    \\                       macOS 27, where drafts copied from the text may fill up to 6 rows (elsewhere the profiles
+    \\                       set their own rows, up to 8)
     \\
     \\Other commands:
     \\  permalloy models                               the packs: which this Mac has, which it can hold; download one
