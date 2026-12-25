@@ -6935,7 +6935,7 @@ test "a file this engine cannot run is refused before any GPU work, and one it c
     try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.ple.head_offsets", .{ .ints = &(@as([16]u64, @splat(std.math.maxInt(i64)))) } }}, &.{});
     try expectCheck(error.BadMetadata, &.{.{ "qwen4exp.ple.head_vocab_sizes", .{ .ints = &(@as([16]u64, @splat(0))) } }}, &.{});
     // A pack without an MTP head is one this engine runs.
-    try expectCheck({}, &.{.{ "qwen4exp.nextn_predict_layers", null }}, &.{});
+    try expectCheck({}, &.{ .{ "qwen4exp.nextn_predict_layers", null }, .{ "qwen4exp.block_count", .{ .int = 40 } } }, &.{});
     try expectCheck(error.UnsupportedModel, &.{.{ "qwen4exp.embedding_length_per_layer_input", .{ .int = 256 } }}, &.{});
 }
 
