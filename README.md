@@ -11,6 +11,11 @@ API can use the model without a cloud service. The model reads text and pictures
   files directly.
 - **Local.** The server listens on 127.0.0.1 only. It connects to no other computer; only the optional model download does.
 
+<img src="docs/images/speed.png" width="640" alt="Bar chart, tokens per second for five kinds of work. permalloy fast: 148 to 441. permalloy exact: 135 to 349. mote: 80 to 160. llama.cpp: 70 to 233. mlx-vlm: 48 to 52, with another model file.">
+
+The chart shows the table in [Against other engines](#against-other-engines-2026-12-25): what was the same for every engine and
+what was not is written there.
+
 What to know before you start:
 
 - It runs this one model and no other. It has no chat window and no terminal chat: you use it from another program.
@@ -357,8 +362,10 @@ them; the bench build reads them all ([docs/TUNING.md](docs/TUNING.md#which-buil
 
 ## Files that make it faster
 
-The `fast` profile runs without these files, and the repository does not hold them. The tools in `tools/` make them. For
-`screen.proj` there is no guide yet: its tool needs inputs of the output head that you would have to record yourself.
+The `fast` profile runs without these files, and the repository does not hold them. The first two, made for the pack of the
+quick start, are on [Hugging Face](https://huggingface.co/0xbyt4/permalloy-Qwen4-35B-A3B-speed-files), with the commands to get and
+check them. The tools in `tools/` make them too. For `screen.proj` there is no guide yet: its tool needs inputs of the output head
+that you would have to record yourself.
 
 | File | Where | What it gives | Output |
 |---|---|---|---|
