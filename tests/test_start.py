@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import pathlib
+import signal
 import socket
 import struct
 import subprocess
@@ -55,6 +56,7 @@ class Start(unittest.TestCase):
             ([GONE, "--draft-rows", "3"], "from 1 to 2, not `3`"),
             ([GONE, "--profile", "quick"], "`fast` or `exact`, not `quick`"),
             ([GONE, "--accept", "0"], "above 0 and at most 1"),
+            ([GONE, "--conversations", ""], "`--conversations` takes a folder"),
             ([GONE, "--bend", "1"], "a number above 1"),
             ([GONE, "--profile", "exact", "--bend", "4"], "--bend changes the model's output"),
             ([GONE, "--profile", "exact", "--accept", "0.5"], "--accept below 1 changes"),
@@ -80,6 +82,44 @@ class Start(unittest.TestCase):
             # The last line is Zig's own, which the programs that start permalloy read.
             self.assertEqual(r.stderr.splitlines()[-1], "error: FileNotFound")
             self.assertNotIn("loading", r.stdout)
+
+    def test_a_folder_for_conversations_is_made_private_and_an_unfit_one_refused_before_the_load(self):
+        with tempfile.TemporaryDirectory() as root:
+            kept = os.path.join(root, "a", "kept")
+            r = run(GONE, "--conversations", kept, "--port", free_port())
+            self.assertNotIn("--conversations", r.stderr)
+            self.assertEqual(os.stat(kept).st_mode & 0o777, 0o700)
+            os.chmod(kept, 0o770)
+            r = run(GONE, "--conversations", kept, "--port", free_port())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no other account may write to", r.stderr)
+            self.assertNotIn("loading", r.stdout)
+            r = run(GONE, "--conversations", str(BINARY), "--port", free_port())
+            self.assertIn("cannot be made or opened as a folder", r.stderr)
+
+    def test_told_to_end_while_it_loads_a_server_that_keeps_conversations_ends_with_0_and_leaves_their_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            model = os.path.join(folder, "model.gguf")
+            os.mkfifo(model)
+            kept = os.path.join(folder, "kept")
+            os.mkdir(kept, 0o700)
+            for name in ("conversation-0", "conversation-0.part"):
+                with open(os.path.join(kept, name), "w") as f:
+                    f.write("x")
+            for told in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                port = int(free_port())
+                server = subprocess.Popen([BINARY, model, "--conversations", kept, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                          preexec_fn=lambda: signal.signal(told, signal.SIG_DFL))  # Tests in the background may have it ignored.
+                try:
+                    self.ask(port, "GET", {}, wait=True)
+                    r = run(GONE, "--conversations", kept, "--port", free_port())
+                    self.assertIn("in use by another permalloy", r.stderr)
+                    server.send_signal(told)
+                    self.assertEqual(server.wait(10), 0)
+                finally:
+                    server.kill()
+                    server.communicate()
+                self.assertEqual(os.listdir(kept), ["conversation-0"])
 
     def test_a_model_in_a_folder_named_after_a_part_is_taken(self):
         r = run("/nowhere/m-00002-of-00002/model.gguf", "--port", free_port())

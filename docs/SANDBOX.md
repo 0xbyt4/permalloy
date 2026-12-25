@@ -13,9 +13,10 @@ The `sandbox/` folder has two profiles for macOS `sandbox-exec`. They limit what
 
 Without a profile, these are the defaults:
 
-- The server writes no file, runs no other program and connects to no other computer. It opens the model's files, the
-  files beside them (see `MODEL_DIR` below) and its kernels. Pictures come in the request: it fetches no URL and opens no path
-  that a request names. Its log has counts, sizes and speeds, and no text of a prompt or a reply.
+- The server writes no file (only `--conversations` makes it write, to the folder you name), runs no other program and
+  connects to no other computer. It opens the model's files, the files beside them (see `MODEL_DIR` below) and its
+  kernels. Pictures come in the request: it fetches no URL and opens no path that a request names. Its log has counts,
+  sizes and speeds, and no text of a prompt or a reply.
 - Two things outside the server do more. The download of a pack, which asks on a terminal first, runs `/usr/bin/curl`
   (https only) and writes to `~/.permalloy/models`. It compares the size of each file, not a checksum. The `tower` tool writes
   the output file you name.
@@ -30,7 +31,7 @@ section of [API.md](API.md) says which of these requests the server refuses.
 ## Run the server in the sandbox
 
 `server.sb` denies everything that it does not allow. It needs five parameters. Give real paths, without
-symlinks, except for `KERNELS_LINK`.
+symlinks, except for `KERNELS_LINK`. A sixth, `CONVERSATIONS`, is for a server with `--conversations`.
 
 | Parameter | Value |
 |---|---|
@@ -39,6 +40,7 @@ symlinks, except for `KERNELS_LINK`.
 | `KERNELS_LINK` | `<the binary's folder>/kernels`. `./build.sh` makes this path a symlink to the repository's `kernels` folder. The engine opens its kernels through it. If it is a real folder, give the same path as `KERNELS`. |
 | `MODEL_DIR` | one folder that holds the model shards, the vision tower (`mmproj*.gguf`), the n-gram table (`ngram/`), and, where there are any, the trained draft head (`.head`) and the file for `--weights` |
 | `USER_CACHE` | the real path of the user's cache folder: `realpath "$(getconf DARWIN_USER_CACHE_DIR)"`. `getconf` gives a path under `/var`, which is a symlink to `/private/var`. With that path the profile does not match, Metal cannot build its header modules, and every kernel fails with `KernelCompileFailed`. |
+| `CONVERSATIONS` | optional: the real path of the folder for `--conversations`. Make it first (`mkdir -m 700`): in the sandbox the server cannot. |
 
 1. Build the engine with `./build.sh`.
 2. Put the model files in one folder, for example `models/qwen4`.
@@ -61,7 +63,7 @@ In this profile:
 - The server can read only the binary, the kernels folder, the model folder, and the files of macOS that every process
   may read under Apple's base rules (`system.sb`): the system libraries, and others such as `/etc/passwd`. It can read
   nothing else in your home folder.
-- The server can write no file.
+- The server can write no file. With `-D CONVERSATIONS=<folder>` it can read and write that folder, and no other.
 - The server can accept connections. It cannot open a connection to any address, 127.0.0.1 included.
 - The server cannot start another program. The model download (it runs `curl`) does not work in this profile.
 - The profile allows the lookup of Metal's shader compiler, a system service outside the sandbox. The engine

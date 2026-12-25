@@ -7,6 +7,7 @@
 ;     -D KERNELS_LINK=<the binary's folder>/kernels \
 ;     -D MODEL_DIR=<a folder that holds the model, the vision tower and the n-gram table> \
 ;     -D USER_CACHE="$(realpath "$(getconf DARWIN_USER_CACHE_DIR)")" \
+;     [-D CONVERSATIONS=<the folder of --conversations, which must be there already>] \
 ;     <the permalloy binary> <model.gguf> --port 8080 ...
 (deny default)
 
@@ -70,6 +71,9 @@
 
 ; system.sb lets a process create a file in /cores (a core dump): not this one.
 (deny file-write* (prefix "/cores/"))
-; No rule here allows a file write: the server writes no file. What stays are the writes that system.sb allows to
+; Writes: the folder of --conversations, where the start names one. Without it no rule here allows a file write.
+(if (param "CONVERSATIONS")
+    (allow file-read* file-write* (subpath (param "CONVERSATIONS"))))
+; What stays are the writes that system.sb allows to
 ; /dev/null, /dev/zero, /dev/fd and /dev/dtracehelper. No rule allows a signal to another process, or any other
 ; operation.

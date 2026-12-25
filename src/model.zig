@@ -12,6 +12,7 @@ const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const Behind = @import("behind.zig").Behind;
+const disk = @import("disk.zig");
 const units = @import("units.zig");
 const root = @import("root");
 
@@ -1190,12 +1191,12 @@ pub const Hparams = struct {
     }
 
     /// Halfs of one token's keys (or values) over every attention layer.
-    fn kvStride(self: Hparams) usize {
+    pub fn kvStride(self: Hparams) usize {
         return self.attentions() * self.kv * self.hd;
     }
 
     /// Halfs of one token's (or block's) indexer key over every attention layer.
-    fn idxStride(self: Hparams) usize {
+    pub fn idxStride(self: Hparams) usize {
         return self.attentions() * self.idx_dim;
     }
 
@@ -1256,7 +1257,8 @@ pub const State = struct {
         return if (md.gpu_chain) kernels.rowBytes(md.embd.ty, md.hp.dim) else 0;
     }
 
-    fn logBytes(md: *const Model) usize {
+    /// Bytes of `log`.
+    pub fn logBytes(md: *const Model) usize {
         return if (md.gdn_lazy) md.hp.gdnState() / md.hp.gdnBytes() * md.hp.gdnLogBytes() else 0;
     }
 
@@ -1417,6 +1419,18 @@ pub const State = struct {
         self.far_upto = std.math.maxInt(usize);
     }
 
+    /// Tokens `ids` as those the histories hold, each where a forward would have put it. The images among them must be in
+    /// `Model.images`.
+    pub fn setIds(self: *State, md: *const Model, ids: []const u32) !void {
+        self.ids.clearRetainingCapacity();
+        self.where.clearRetainingCapacity();
+        try self.where.ensureTotalCapacity(md.gpa, ids.len);
+        for (ids, 0..) |id, i| self.where.appendAssumeCapacity(try md.place(if (i > 0) ids[i - 1] else null, self.where.getLastOrNull(), id));
+        try self.ids.appendSlice(md.gpa, ids);
+        // `seen` reads the conversation again.
+        self.far_upto = std.math.maxInt(usize);
+    }
+
     /// PERMALLOY_FAIL: numbers no forward made, in the recurrent state and in the keys of every token so far.
     fn spoil(self: *const State, md: *const Model) void {
         for ([_]Buf{ self.gdn, self.hist, self.log }) |b| @memset(b.bytes(), 0x3f);
@@ -1436,7 +1450,7 @@ pub const State = struct {
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         self.ids.deinit(gpa);
         self.where.deinit(gpa);
-        inline for (@typeInfo(Slot).@"enum".fields) |f| if (@field(self, f.name).id != null) @field(self, f.name).deinit();
+        inline for (@typeInfo(Slot).@"enum".field_names) |f| if (@field(self, f).id != null) @field(self, f).deinit();
         if (self.far_embd) |b| b.deinit();
     }
 
@@ -2985,6 +2999,42 @@ pub const Model = struct {
         var stem = if (std.mem.endsWith(u8, path, ".gguf")) path[0 .. path.len - 5] else path;
         if (std.mem.indexOf(u8, std.fs.path.basename(stem), "-00001-of-")) |i| stem = stem[0 .. stem.len - std.fs.path.basename(stem).len + i];
         return std.fmt.bufPrint(buf, "{s}.head", .{stem});
+    }
+
+    /// Everything that decides the numbers this model makes, for the conversations kept on disk (src/disk.zig): the program
+    /// and the system it runs on, the files, the settings, and what the load fitted to the memory. Asked once all is loaded.
+    pub fn identify(md: *const Model, id: *disk.Identity) !void {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const binary = try os.readFile(md.gpa, try os.exePath(&buf));
+        defer md.gpa.free(binary);
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(binary, &sum, .{});
+        id.add("program", &sum);
+        id.add("system", try os.systemBuild(&buf));
+        id.add("gpu", md.dev.architecture());
+        id.add("cores", std.mem.asBytes(&@as(u64, md.cores)));
+        for (md.file.paths) |path| id.file("model", path);
+        id.file("head", try headPath(&buf, md.file.paths[0]));
+        id.file("screen", try std.fmt.bufPrint(&buf, "{s}/screen.proj", .{md.ker.dir}));
+        if (weights_file) |path| id.file("weights", path);
+        inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "copy_drafts", "nax", "bank_one", "wide", "gdn_lazy" }) |field| {
+            const v = @field(md, field);
+            id.add(field, std.mem.asBytes(&@as(u64, if (@TypeOf(v) == bool) @intFromBool(v) else v)));
+        }
+        id.add("mtp", &.{@intFromBool(md.hp.mtp)});
+        id.add("profile", @tagName(profile));
+        id.add("accept", std.mem.asBytes(&accept));
+        id.add("bend", std.mem.asBytes(&bend_by));
+        if (!bench) return;
+        // The bench build's knobs, and its kernels: it runs those of another build too.
+        var at: usize = 0;
+        while (std.c.environ[at]) |entry| : (at += 1) {
+            if (std.mem.startsWith(u8, std.mem.span(entry), "PERMALLOY_")) id.add("knob", std.mem.span(entry));
+        }
+        var kernel_sum: u64 = 0;
+        var sources = md.ker.sources.valueIterator();
+        while (sources.next()) |text| kernel_sum +%= std.hash.XxHash3.hash(0, text.*);
+        id.add("kernels", std.mem.asBytes(&kernel_sum));
     }
 
     fn openHead(gpa: std.mem.Allocator, path: []const u8, known: anytype, prefix: []const u8) !TrainedHead {
@@ -6174,6 +6224,81 @@ test "the profile is exact until main sets it, in both builds; the product build
     try std.testing.expectEqual(Profile.exact, profile);
     try std.testing.expect(!fast());
     try std.testing.expectEqual(Profile.fast, default_profile);
+}
+
+test "a server's identity changes with every setting and file that decides the model's numbers" {
+    const gpa = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const files = [_][]const u8{ "m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "m.head", "screen.proj", "other.owt" };
+    for (files) |file| try dir.dir.writeFile(io, .{ .sub_path = file, .data = "as it was" });
+    var folder_buf: [64]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&folder_buf, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    var paths: [2][:0]const u8 = undefined;
+    for (&paths, files[0..2]) |*path, file| path.* = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ folder, file }, 0);
+    defer for (paths) |path| gpa.free(path);
+    const weights = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ folder, files[4] });
+    defer gpa.free(weights);
+
+    // What `identify` reads of a model, and no more.
+    var md: Model = undefined;
+    md.gpa = gpa;
+    md.dev = try metal.Device.init();
+    md.cores = 20;
+    md.file.paths = &paths;
+    md.ker.dir = folder;
+    md.ker.sources = .empty;
+    md.hp.mtp = true;
+    inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "wide" }) |field| @field(md, field) = 8;
+    inline for (.{ "copy_drafts", "nax", "bank_one", "gdn_lazy" }) |field| @field(md, field) = true;
+    const before = .{ profile, accept, bend_by, weights_file };
+    defer {
+        profile = before[0];
+        accept = before[1];
+        bend_by = before[2];
+        weights_file = before[3];
+    }
+    weights_file = weights;
+
+    var seen: std.ArrayList([32]u8) = .empty;
+    defer seen.deinit(gpa);
+    const Of = struct {
+        /// `md`'s identity, which must be one not met yet.
+        fn new(m: *const Model, met: *std.ArrayList([32]u8), what: []const u8) !void {
+            const now = try id(m);
+            errdefer std.debug.print("the same with another {s}\n", .{what});
+            for (met.items) |other| try std.testing.expect(!std.mem.eql(u8, &now, &other));
+            try met.append(std.testing.allocator, now);
+        }
+        fn id(m: *const Model) ![32]u8 {
+            var i: disk.Identity = .{};
+            try m.identify(&i);
+            return i.final();
+        }
+    };
+    try Of.new(&md, &seen, "nothing");
+    try std.testing.expectEqual(seen.items[0], try Of.id(&md));
+    inline for (.{ "cores", "ctx", "chunk_rows", "slots", "draft_rows", "wide" }) |field| {
+        @field(md, field) += 1;
+        try Of.new(&md, &seen, field);
+    }
+    inline for (.{ "copy_drafts", "nax", "bank_one", "gdn_lazy" }) |field| {
+        @field(md, field) = false;
+        try Of.new(&md, &seen, field);
+    }
+    md.hp.mtp = false;
+    try Of.new(&md, &seen, "mtp");
+    profile = if (profile == .fast) .exact else .fast;
+    try Of.new(&md, &seen, "profile");
+    accept = 0.5;
+    try Of.new(&md, &seen, "accept");
+    bend_by = 4;
+    try Of.new(&md, &seen, "bend");
+    for (files) |file| {
+        try dir.dir.writeFile(io, .{ .sub_path = file, .data = "as it is now" });
+        try Of.new(&md, &seen, file);
+    }
 }
 
 test "in the bench build a knob that is set wins over the fast profile, and PERMALLOY_ROWS replaces the profile's rows; the product build reads none" {
