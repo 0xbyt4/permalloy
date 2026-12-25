@@ -5,7 +5,7 @@ and runs it fast. It is a local server with an OpenAI-compatible chat completion
 API can use the model without a cloud service. The model reads text and pictures, reasons and calls tools.
 
 - **Speed.** Speculative decoding, copied drafts for text that the model gives back, and kernels for the matrix units of
-  the M5. On an M5 Pro, a story came at 148 tokens a second, code at 190 and the turns of a coding agent at 225, with what
+  the M5. On an M5 Pro, a story came at 146 tokens a second, code at 182 and the turns of a coding agent at 191, with what
   you build and download here. See [Measurements](#measurements) for the conditions.
 - **Small.** Zig and Metal on the system frameworks only: no Python, MLX or llama.cpp at run time. The engine reads GGUF
   files directly.
@@ -204,21 +204,22 @@ Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS and the BF16 n-gram table. They are true only unde
 ### What you build here, 2026-12-25
 
 The product build and the three files of the quick start, nothing else. Tokens a second, measured with
-[bench/bench.py](bench/) at temperature 1, `top_p` 0.95 and `top_k` 20, with thinking on (the default): the median of the runs,
-and the lowest and highest.
+[bench/bench.py](bench/) at temperature 1, `top_p` 0.95 and `top_k` 20, with thinking on (the default): the median of the runs
+of two starts, and the lowest and highest.
 
-| What the model writes | `fast` (default), 5 runs | `exact`, 3 runs |
+| What the model writes | `fast` (default), 10 runs | `exact`, 6 runs |
 |---|---|---|
-| A short story, the first 512 tokens of the reply | 148 (145 to 160) | 108 (108 to 111) |
-| A Python class with tests, the first 768 tokens | 190 (181 to 239) | 112 (110 to 124) |
-| A bug found, explained and the file written again | 266 (257 to 273) | 131 (129 to 138) |
-| Three turns of a coding agent, at 11,000 tokens of context | 225 (183 to 229) | 107 (105 to 108) |
-| A file of 50 lines written again with one name changed | 424 (388 to 480) | 158 (155 to 160) |
-| Prompt read, 13,706 tokens | 2,274 (2,214 to 2,280) | 2,192 (2,178 to 2,207) |
+| A short story, the first 512 tokens of the reply | 146 (139 to 154) | 134 (121 to 144) |
+| A Python class with tests, the first 768 tokens | 182 (161 to 205) | 180 (163 to 192) |
+| A bug found, explained and the file written again | 274 (244 to 330) | 238 (226 to 246) |
+| Three turns of a coding agent, at 11,000 tokens of context | 191 (167 to 222) | 203 (183 to 218) |
+| A file of 50 lines written again with one name changed | 425 (378 to 460) | 327 (305 to 351) |
+| Prompt read, 13,706 tokens | 2,198 (2,176 to 2,263) | 2,243 (2,228 to 2,260) |
 
-Text that repeats what is in the conversation comes faster, because the engine drafts it by copying. The memory footprint was
-23 to 25 GB with `fast` and 22 to 24 GB with `exact` in the runs of that day, as macOS's `footprint` prints it. The default context is
-115,712 tokens with `fast` and 122,880 with `exact` on this Mac, for each of 4 conversations. A trained draft head beside the model takes
+The rate of one build moves by 10% and more between two starts, so the two profiles are not shown apart in the code and the agent
+rows. Text that repeats what is in the conversation comes faster, because the engine drafts it by copying. The memory footprint was
+23 GB with `fast` and 22 GB with `exact` after these runs, as macOS's `footprint` prints it, and up to 25 GB in others. The default context is
+115,712 tokens with `fast` and 111,616 with `exact` on this Mac, for each of 4 conversations. A trained draft head beside the model takes
 memory too: 114,688 with `fast` then. To repeat it, start the server and run:
 
 ```sh
@@ -237,12 +238,15 @@ replies (2 where the engine makes no drafts), and the slowest and the fastest re
 | llama.cpp b13710, no drafts | 67 (67 to 67) | 67 (67 to 67) | 68 (67 to 68) | 68 (68 to 68) | 67 (66 to 69) | 1,202 |
 | llama.cpp b13710, its fastest drafts | 70 (67 to 75) | 84 (80 to 88) | 128 (123 to 140) | 233 (186 to 280) | 91 (87 to 95) | 1,116 |
 | mote e1a6e36 | 80 (79 to 81) | 89 (81 to 95) | 126 (120 to 131) | 160 (160 to 160) | 95 (90 to 100) | 2,289 |
-| permalloy 6e1c3a3, `--profile exact` | 108 (108 to 109) | 122 (120 to 124) | 149 (143 to 152) | 168 (163 to 173) | 121 (119 to 124) | 2,321 |
-| permalloy 6e1c3a3, `fast` (default, lossy) | 148 (141 to 153) | 185 (168 to 198) | 268 (260 to 275) | 429 (393 to 446) | 231 (219 to 245) | 2,337 |
+| permalloy 14e4a5b, `--profile exact` | 135 (127 to 141) | 200 (180 to 209) | 260 (252 to 269) | 349 (347 to 351) | 209 (200 to 234) | 2,301 |
+| permalloy 14e4a5b, `fast` (default, lossy) | 148 (141 to 156) | 202 (184 to 219) | 266 (261 to 273) | 441 (435 to 445) | 233 (217 to 243) | 2,320 |
 
 **Compare `exact` with llama.cpp and mote.** All three read the same two GGUF files, and none of them takes a shortcut that changes the
-output on purpose. `fast` does ([Profiles](#profiles)), so a part of its lead is bought with a small change of the output. In the
-copied file llama.cpp is faster than `exact`.
+output on purpose. `fast` does ([Profiles](#profiles)), so a part of its lead is bought with a small change of the output.
+
+The two rows of permalloy ran about five hours after the others, in both orders too, when `exact` had become faster. The rate of
+one build on the same text moves by 10% and more from minute to minute, so read small differences with care: `fast` and `exact`
+are not shown apart in the code column.
 
 How they were set: every request asked for thinking, temperature 1, `top_p` 0.95 and `top_k` 20, without `min_p`; one request at a
 time; a context of 32,768 tokens. For llama.cpp, six draft settings and two batch sizes were tried first, with other requests,
