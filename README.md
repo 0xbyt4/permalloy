@@ -255,9 +255,10 @@ Four parts of the `fast` profile change the output distribution of the model. Th
 1. The output head runs in two stages on GPUs with matrix units and Metal 4.1 (macOS 27). A copy of the head at
    2 bits scores every token. Then the file's own head scores the best 2,048 again. Over 700 rows of logits the
    top-1 token was always that of the file's head, with a mean KL divergence of 2.4e-4. The copy takes 143 MB. On
-   other systems the file's own head scores every token, and nothing changes. The draft head uses the 2-bit copy too, with
-   the best 32 scored again. It uses the file's head for the ids of the conversation that
-   are not in its shortlist, and on other systems for all. This does not change the output distribution.
+   an M5 before macOS 27 the file's own head scores every token, in forwards of 3 rows or more with half activations
+   (part 3). On M1 to M4 it does so without a change. The draft head uses the 2-bit copy too, with
+   the best 32 scored again. It uses the file's head for the ids of the conversation that are not in its shortlist, and
+   on other systems for all. This does not change the output distribution.
 2. Wide copy rounds (text that the model gives back, up to 256 rows at a time) take the logits of their rows from the chunk
    path. They run only on GPUs with matrix units.
 3. On GPUs with matrix units (M5, see [docs/HARDWARE.md](docs/HARDWARE.md)), the engine packs the large

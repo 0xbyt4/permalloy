@@ -93,8 +93,9 @@ measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
 
 ### The output head without the two stages
 
-M1 to M4, and an M5 before macOS 27, score every token with the head as the model file has it. Until 2026-12-25 `fast`
-quantized it again to q4_1 there.
+M1 to M4, and an M5 before macOS 27, score every token with the head of the model file. On M1 to M4 nothing is rounded. On that
+M5, forwards of 3 rows or more run it on `dense_tile`, which rounds the activations to halfs. Until 2026-12-25 `fast` quantized
+the head again to q4_1 on all of them.
 
 | Head of the measured pack (248,320 rows of 2,048) | Read in a forward | Best token as the file's |
 |---|---|---|
