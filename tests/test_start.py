@@ -108,7 +108,8 @@ class Start(unittest.TestCase):
                     f.write("x")
             for told in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 port = int(free_port())
-                server = subprocess.Popen([BINARY, model, "--conversations", kept, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                server = subprocess.Popen([BINARY, model, "--conversations", kept, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                          preexec_fn=lambda: signal.signal(told, signal.SIG_DFL))  # Tests in the background may have it ignored.
                 try:
                     self.ask(port, "GET", {}, wait=True)
                     r = run(GONE, "--conversations", kept, "--port", free_port())

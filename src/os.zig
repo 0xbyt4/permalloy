@@ -357,6 +357,39 @@ pub const Group = struct {
     }
 };
 
+/// The signals that tell a program to end: Ctrl-C, `kill` and a logout, and the loss of its terminal.
+pub const Ends = struct {
+    set: std.c.sigset_t,
+
+    /// Keeps them from ending the program, in this thread and those it starts from here on: they are for `first` and `insist`.
+    pub fn block() Ends {
+        var set = std.posix.sigemptyset();
+        for ([_]std.c.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&set, sig);
+        std.posix.sigprocmask(std.c.SIG.BLOCK, &set, null);
+        return .{ .set = set };
+    }
+
+    /// Waits for the first of them.
+    pub fn first(e: Ends) void {
+        _ = e.next();
+    }
+
+    /// Waits, after `first`, for a user who does not want to wait: a Ctrl-C more than `grace` ns from here. No other counts. One
+    /// end can bring several signals: a terminal window that closes sends SIGHUP from its shell and from the system, and a
+    /// program that passes a Ctrl-C on to one that its terminal has told already sends a second.
+    pub fn insist(e: Ends, grace: u64) void {
+        const from = nowNs();
+        while (e.next() != @backingInt(std.c.SIG.INT) or nowNs() - from < grace) {}
+    }
+
+    fn next(e: Ends) c_int {
+        var set = e.set;
+        var sig: c_int = 0;
+        _ = std.c.sigwait(&set, &sig);
+        return sig;
+    }
+};
+
 const qos_user_interactive = 0x21;
 extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
 extern "c" fn dispatch_group_create() ?*anyopaque;
@@ -419,6 +452,61 @@ test "a group's wait ends after all the work started since the last one" {
         started += more;
         try std.testing.expectEqual(started, work.done.load(.acquire));
     }
+}
+
+test "told to end several times at once, or by anything but a later Ctrl-C, a program is told once" {
+    const Waiter = struct {
+        at: std.atomic.Value(u32) = .init(0),
+        const grace = 300 * std.time.ns_per_ms;
+
+        fn run(w: *@This()) void {
+            const ends = Ends.block();
+            w.at.store(1, .release);
+            ends.first();
+            w.at.store(2, .release);
+            ends.insist(grace);
+            w.at.store(3, .release);
+        }
+
+        fn wait(w: *@This(), for_at: u32) !void {
+            const from = nowNs();
+            while (w.at.load(.acquire) != for_at) {
+                if (nowNs() - from > 10 * std.time.ns_per_s) return error.TooLate;
+                sleep(1);
+            }
+        }
+
+        fn sleep(ms: isize) void {
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = ms * std.time.ns_per_ms }, null);
+        }
+    };
+    const c = struct {
+        extern "c" fn pthread_kill(thread: std.c.pthread_t, sig: c_int) c_int;
+        fn tell(t: std.Thread, sig: std.c.SIG) !void {
+            try std.testing.expectEqual(0, pthread_kill(t.getHandle(), @intCast(@backingInt(sig))));
+        }
+    };
+    // A shell starts a job in the background with SIGINT ignored, and nohup one with SIGHUP: such a signal never comes.
+    const told = [_]std.c.SIG{ .INT, .TERM, .HUP };
+    var before: [told.len]std.posix.Sigaction = undefined;
+    for (told, &before) |sig, *b| std.posix.sigaction(sig, &.{ .handler = .{ .handler = std.c.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, b);
+    defer for (told, &before) |sig, *b| std.posix.sigaction(sig, b, null);
+    var w = Waiter{};
+    const t = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+    try w.wait(1);
+    try c.tell(t, .HUP);
+    try w.wait(2);
+    // The same end once more, and a Ctrl-C passed on.
+    try c.tell(t, .HUP);
+    try c.tell(t, .INT);
+    Waiter.sleep(500);
+    try c.tell(t, .HUP);
+    try c.tell(t, .TERM);
+    Waiter.sleep(100);
+    try std.testing.expectEqual(2, w.at.load(.acquire));
+    try c.tell(t, .INT);
+    try w.wait(3);
+    t.join();
 }
 
 test "pages the system let go of are read with pread again" {

@@ -249,7 +249,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     var folder: ?disk.Folder = if (opts.conversations) |dir| disk.Folder.open(dir) catch |e| {
         std.debug.print("--conversations: {f} {s}\n", .{ os.plain(dir), switch (e) {
             error.InUse => "is in use by another permalloy: each server needs a folder of its own",
-            error.NotPrivate => "must be a folder of yours that no other account may write to (chmod 700)",
+            error.NotPrivate => "must be a folder of yours that no other account may write to (chmod 700), without an access control list that allows anybody anything (chmod -N)",
             else => "cannot be made or opened as a folder",
         } });
         return e;
@@ -272,7 +272,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     var gate: Gate = .{};
     const t0 = os.nowNs();
     // Before any other thread: they inherit what this one blocks.
-    if (folder != null) _ = try std.Thread.spawn(.{}, awaitEnd, .{ &gate, blockEnds() });
+    if (folder != null) _ = try std.Thread.spawn(.{}, awaitEnd, .{ &gate, os.Ends.block() });
     // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
     const acceptor = try std.Thread.spawn(.{}, http.accept, .{ listener, &gate, Gate.handle });
     // The tower and the conversations kept (one a slot) take memory the context and the chunk are fitted around.
@@ -356,23 +356,13 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
 /// `conversations`: the folder they are kept in.
 const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool, draft_rows: usize, conversations: ?[]const u8 };
 
-/// The signals that tell a program to end, blocked for this thread and those it starts from here on: `awaitEnd` waits for them.
-fn blockEnds() std.c.sigset_t {
-    var set = std.posix.sigemptyset();
-    for ([_]std.c.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&set, sig);
-    std.posix.sigprocmask(std.c.SIG.BLOCK, &set, null);
-    return set;
-}
-
-/// Waits to be told to end, and ends the server with its conversations saved. Told once more, it ends at once: a save cut
+/// Waits to be told to end, and ends the server with its conversations saved. A Ctrl-C after that ends it at once: a save cut
 /// short leaves the file before it.
-fn awaitEnd(gate: *Gate, signals: std.c.sigset_t) void {
-    var set = signals;
-    var sig: c_int = 0;
-    _ = std.c.sigwait(&set, &sig);
+fn awaitEnd(gate: *Gate, ends: os.Ends) void {
+    ends.first();
     // Still loading: it has nothing that is not on disk.
     const server = gate.server.load(.acquire) orelse std.c._exit(0);
-    std.debug.print("the server ends and saves its conversations; once more ends it at once\n", .{});
+    std.debug.print("the server ends and saves its conversations; Ctrl-C now ends it without\n", .{});
     const saves = std.Thread.spawn(.{}, struct {
         fn run(s: *api.Server) void {
             s.end(s.folder.?);
@@ -381,8 +371,8 @@ fn awaitEnd(gate: *Gate, signals: std.c.sigset_t) void {
         }
     }.run, .{server}) catch std.c._exit(1);
     saves.detach();
-    _ = std.c.sigwait(&set, &sig);
-    std.c._exit(@intCast(128 + sig));
+    ends.insist(std.time.ns_per_s);
+    std.c._exit(128 + @as(c_int, @backingInt(std.c.SIG.INT)));
 }
 
 /// The API's connections: the server's once it has loaded, llama-server's 503 before.
