@@ -314,7 +314,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     const rule = if (held == 1) "exact draft acceptance" else try std.fmt.bufPrint(&rule_buf, "lenient draft acceptance {d} (lossy)", .{held});
     if (model.fast()) {
         std.debug.print("profile fast (lossy): {s}, output head {s}, dense tiles from {d} rows for the weights not packed, {d} rows a forward, draft runs cut under {d}, wide copy rounds of {d} rows (--profile exact turns these off)\n", .{
-            rule, if (md.screen != null) @as([]const u8, "at 2 bits, the best ids again off the file's") else "q4_1", model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
+            rule, if (md.screen != null) @as([]const u8, "at 2 bits, the best ids again off the file's") else if (md.repacked.contains("output.weight")) "quantized again" else "the file's", model.speed_profile.tile_min, model.speed_profile.rows, model.speed_profile.chain, model.speed_profile.wide,
         });
         if (model.bend_by != 0) std.debug.print("bent towards the drafts by up to {d} times where the best token has less than {d} (lossy, --bend)\n", .{ model.bend_by, model.bend_below });
     } else std.debug.print("profile exact: {s}\n", .{rule});

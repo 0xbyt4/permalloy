@@ -77,12 +77,10 @@ pub fn parseBend(text: []const u8) ?f32 {
 pub var weights_file: ?[]const u8 = null;
 
 /// The `fast` profile's settings, the bench knobs of the fastest configuration measured on an M5 Pro:
-/// PERMALLOY_REPACK=out=q4_1 PERMALLOY_TILE=attn_qkv_gate,attn_q.,output.weight PERMALLOY_TILE_MIN=3
+/// PERMALLOY_TILE=attn_qkv_gate,attn_q.,output.weight PERMALLOY_TILE_MIN=3
 /// PERMALLOY_MX=auto PERMALLOY_ROWS=8 PERMALLOY_CHAIN=0.65 PERMALLOY_LEAST=0.3 PERMALLOY_GPU_CHAIN=1 PERMALLOY_SCREEN=2048
 /// PERMALLOY_HEAD_SCREEN=32.
 pub const speed_profile = struct {
-    /// Only where a head does not run in two stages (`Model.repackSpec`).
-    pub const repack = "out=q4_1";
     pub const tile = "attn_qkv_gate,attn_q.,output.weight";
     pub const tile_min: usize = 3;
     /// Weights packed at load for the matrix units (`Model.mxTakes`): ahead of `tile`, which stays for the wide rounds
@@ -222,7 +220,6 @@ pub const Tuning = struct {
             t.wide = speed_profile.wide;
             t.head_file = speed_profile.head_file;
             t.bank_one = speed_profile.bank_one;
-            t.repack = speed_profile.repack;
         }
         if (knob("PERMALLOY_DRAFT_SHORT")) |v| t.draft_below = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
         if (knob("PERMALLOY_DRAFT_SEEN")) |v| t.draft_seen = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -2579,7 +2576,7 @@ pub const Model = struct {
         if (patch) |p| if (md.draft_below != 0 and md.screen != null and tuning.head_keep != 0 and knob("PERMALLOY_DRAFT_SHORT") == null) try md.listDrafts(p.ids);
         try md.makeHeadScreen(tuning.head_keep);
         loadPhase("the output head at 2 bits", &phase);
-        try md.repackWeights(repackSpec(tuning.repack orelse "", knob("PERMALLOY_REPACK") != null, md.screen != null and (md.head_screen != null or !md.hp.mtp)));
+        try md.repackWeights(tuning.repack orelse "");
         loadPhase("repack", &phase);
         if (patch) |p| try md.trainedMatrices(p);
         if (knob("PERMALLOY_WEIGHTS")) |v| {
@@ -2820,12 +2817,6 @@ pub const Model = struct {
     /// attention's two large ones), q and attnout (full attention's query and output). A router the
     /// spec does not name and that the pack holds as f32 becomes bf16 where that keeps every value (`repack.fitsBf16`):
     /// half the bytes for the same outputs. PERMALLOY_ROUTER_BF16=0 (bench) leaves it.
-    /// What to repack: the profile's list is the output head, which stays the file's where every head has its two stages.
-    /// They read few of its rows, and the rare pass over all of them runs off the file's. A list that was `set` holds.
-    fn repackSpec(list: []const u8, set: bool, staged: bool) []const u8 {
-        return if (staged and !set) "" else list;
-    }
-
     fn repackWeights(md: *Model, spec: []const u8) !void {
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
@@ -6185,12 +6176,6 @@ test "the profile is exact until main sets it, in both builds; the product build
     try std.testing.expectEqual(Profile.fast, default_profile);
 }
 
-test "the profile's repacked output head is not made where the heads run in two stages, a list that is set is" {
-    try std.testing.expectEqualStrings("", Model.repackSpec(speed_profile.repack, false, true));
-    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec(speed_profile.repack, false, false));
-    try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec("out=q4_1", true, true));
-}
-
 test "in the bench build a knob that is set wins over the fast profile, and PERMALLOY_ROWS replaces the profile's rows; the product build reads none" {
     const c = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -6208,7 +6193,7 @@ test "in the bench build a knob that is set wins over the fast profile, and PERM
     const plain = Tuning.resolve();
     try std.testing.expectEqual(@as(usize, 1), plain.force_count);
     try std.testing.expectEqual(speed_profile.rows, plain.force_rows[0]);
-    try std.testing.expectEqualStrings(speed_profile.repack, plain.repack.?);
+    try std.testing.expect(plain.repack == null);
     try std.testing.expectEqual(speed_profile.chain, plain.chain);
     try std.testing.expectEqual(speed_profile.least, plain.least);
     try std.testing.expect(plain.gpu_chain);

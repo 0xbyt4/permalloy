@@ -82,7 +82,7 @@ Caching, no matrix units).
 | Short-chunk limit: 768 rows with matrix units, else 256. | src/model.zig `nax_small_chunk_rows`, `small_chunk_rows` | 256 | 256 |
 | Packed weights (`PERMALLOY_MX`, `mx_matvec`, `mx_hc`; `auto` in the `fast` profile): matrix units and Metal 4.1 (macOS 27). Without them the engine keeps the plain matvec and the dense tiles, without a message. | src/kernels.zig `packs` | Off | Off |
 | Packed expert banks (`PERMALLOY_BANK_ONE`, on in the `fast` profile): matrix units and Metal 4.1. Without them the kernels read the file's banks. | src/kernels.zig `banks`; src/model.zig `packBanks` | Off | Off |
-| The output head in two stages (`PERMALLOY_SCREEN`, on in the `fast` profile): matrix units and Metal 4.1. Without them the load repacks the head to q4_1. | src/kernels.zig `coarsens`; src/model.zig `makeScreen`, `repackSpec` | Off | Off |
+| The output head in two stages (`PERMALLOY_SCREEN`, on in the `fast` profile): matrix units and Metal 4.1. Without them the file's own head scores every token ([below](#the-output-head-without-the-two-stages)). | src/kernels.zig `coarsens`; src/model.zig `makeScreen` | Off | Off |
 | The last tokens of a prompt, 24 at most, go through decode forwards: matrix units. Without them, as many as one decode forward takes. | src/model.zig `short_read` | 8 (4 on a small machine) | 8 (4 on a small machine) |
 | Idle work that keeps the GPU awake between forwards (`PERMALLOY_AWAKE`): matrix units and 20 cores, where it was timed. | src/model.zig `load` | Off | Off |
 | Dense tiles (`PERMALLOY_TILE`, `dense_tile`): matrix units only. The `fast` profile asks for them; without matrix units the request is ignored without a message. | src/model.zig `speed_profile`, `tiles` | Off | Off |
@@ -90,6 +90,27 @@ Caching, no matrix units).
 
 Every speed constant in the `fast` profile (`speed_profile` in src/model.zig) and the per-path tunings above were chosen by
 measurement on an M5 Pro. On other GPUs they may not be the fastest choice.
+
+### The output head without the two stages
+
+M1 to M4, and an M5 before macOS 27, score every token with the head as the model file has it. Until 2026-12-25 `fast`
+quantized it again to q4_1 there.
+
+| Head of the measured pack (248,320 rows of 2,048) | Read in a forward | Best token as the file's |
+|---|---|---|
+| The file's Q6_K | 417 MB | always |
+| q4_1, made at load | 318 MB | 0.976 of the rows |
+| Two stages (M5 with macOS 27) | 143 MB, and 3.4 MB a row | 700 of 700 rows |
+
+- **Known:** a forward of one row reads about 2.35 GB of weights in all (counted from the tensor sizes, 8 of 256 experts a
+  layer, without the drafts). So q4_1 saves 4% of the bytes, and that is about the most it can save where the memory sets the
+  pace. On an M5 Pro, with an older build, keeping the file's head cost about 1% of the speed. On M1 to M4 it was the only
+  part of `fast` that changed the output.
+- **Not known:** the speed of either head on an M1 to M4. The Q6_K kernel does more work a weight than the q4_1 kernel, so a
+  GPU whose arithmetic sets the pace could lose more than the bytes say. Nobody has timed it there. The two stages have no
+  kernel without matrix units.
+- **To compare them** on such a Mac, run the bench build (`./build.sh bench`) with `--profile fast`, with and without
+  `PERMALLOY_REPACK=out=q4_1`, and measure each with `bench/bench.py`.
 
 ### Memory
 
