@@ -669,8 +669,8 @@ test "a packed bank equals the CPU's products: every packed type, 1-8 tokens, sh
                     const want = if (c.pair) silu(sum[0]) * sum[1] else sum[0] * weight;
                     const tol = if (c.pair) 1.1 * scale[0] * @abs(sum[1]) + scale[1] * @abs(silu(sum[0])) else scale[0] * weight;
                     const got = out.as(f32)[z * c.n + r];
-                    // The matrix units take the activations as halfs: 2^-11 of each at most.
-                    if (!(@abs(want - got) <= @as(f64, if (by == .matrix) 6e-4 else 2e-6) * tol + 1e-30)) {
+                    // The matrix units take an activation as two halfs: 2^-22 of it at most is lost, less than the sums' rounding.
+                    if (!(@abs(want - got) <= 2e-6 * tol + 1e-30)) {
                         std.debug.print("{s} k={d} n={d} m={d}: pick {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), c.k, c.n, m, z, r, got, want });
                         return error.TestUnexpectedResult;
                     }
@@ -3171,7 +3171,7 @@ test "the trial of the matrix units: every packed type agrees with the plain ker
         .{ .file = "gemm.metal", .from = "uint(at[0])", .to = "(uint(at[0]) ^ 4)", .name = "a chunk's product" },
         .{ .file = "mx_matvec.metal", .from = "[s.m][s.n] =", .to = "[s.m][s.n ^ 4] =", .name = "q8_0" },
         .{ .file = "mx_hc.metal", .from = "part[sg][s.m][s.n / 4] =", .to = "part[sg][s.m][(s.n / 4) ^ 1] =", .name = "q8_0" },
-        .{ .file = "mx_bank.metal", .from = "[rm[i]][rn[i] * 4] =", .to = "[rm[i]][(rn[i] ^ 1) * 4] =", .name = "a packed gate and up bank" },
+        .{ .file = "mx_bank.metal", .from = "[tm][rn[i] * 4] =", .to = "[tm][(rn[i] ^ 1) * 4] =", .name = "a packed gate and up bank" },
     }) |swap| {
         const other = try Gpu.init();
         defer other.deinit();

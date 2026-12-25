@@ -134,8 +134,8 @@ pub const speed_profile = struct {
     pub const wide_packed: u8 = 0;
     /// The MTP head trained for this pack, where its file stands beside the pack (`Model.trainedHead`).
     pub const head_file = true;
-    /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`). From 4 rows on
-    /// a bank's activations go in as halfs: a mean KL of 1.1e-3 a row of logits.
+    /// The trunk's expert banks laid out for the matrix units in place of the file's (`Model.packBanks`), the values as they
+    /// are.
     pub const bank_one = true;
 };
 

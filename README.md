@@ -313,9 +313,10 @@ Four parts of the `fast` profile change the output distribution of the model. Th
    on the `dense_tile` kernel instead. That kernel rounds the activations to 16-bit halfs, with a mean KL
    divergence of 1.3e-3 over 643 rows.
 4. On GPUs with matrix units and Metal 4.1, the load lays out the IQ2 and IQ3 expert banks for them, in place of the file's
-   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. In forwards of 4 to 8 rows the
-   activations go into these products as 16-bit halfs, with a mean KL divergence of 1.2e-3 over 1,735 rows of
-   logits. Smaller forwards and prompts keep their precision.
+   order. The GPU holds one copy, about 0.4 GB larger than the file's banks. No value
+   is rounded: from 4 rows on an activation goes into these products as two 16-bit halfs, its rounded value and what
+   the rounding left out. Only the order of the sums differs. In forwards of 8 rows the mean KL divergence was 1.2e-5 over 1,600 rows of
+   logits, the same as with float activations, and no best token changed.
 
 All four need the matrix units, so on M1 to M4 no part of `fast` changes the output distribution.
 
