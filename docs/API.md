@@ -470,9 +470,8 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
 - In a stream, each chunk carries the entries of the tokens since the chunk before it.
 - With the `fast` profile (the default) on GPUs with matrix units (M5) and Metal 4.1 (macOS 27), a request for log
   probabilities runs the whole head of the model file, which takes about 0.8 ms more a forward. In forwards of 3
-  rows or more that head runs on the `dense_tile` kernel, which rounds the activations to halfs. On other
-  systems the output head is requantized to q4_1 at load, and the log probabilities come from that head.
-  With `--profile exact` they come from the head in the model file.
+  rows or more that head runs on the `dense_tile` kernel, which rounds the activations to halfs. That holds
+  on an M5 before macOS 27 too. On M1 to M4, and with `--profile exact`, they come from the head in the model file as it is.
 
 ### Images
 

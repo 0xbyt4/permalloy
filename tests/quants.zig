@@ -117,6 +117,72 @@ test "GPU dequant equals the CPU reference for every type" {
     }
 }
 
+/// Makes the scale of a block of `ty`, and its minimum where it has one, a subnormal half of the same sign: the exponent
+/// goes, and the top bit of the fraction is set, so it is 3.1e-5 to 6.1e-5.
+fn shrinkScale(ty: GgmlType, block: []u8) void {
+    // iq1_m has the four digits of its scale at the top of four words: the exponent is in the last two.
+    if (ty == .iq1_m) {
+        block[53] = block[53] & 0x3f | 0x20;
+        block[55] &= 0x8f;
+        return;
+    }
+    const at: usize = switch (ty) {
+        .q2_k => 80,
+        .q3_k => 108,
+        .q6_k => 208,
+        else => 0,
+    };
+    const halfs: usize = switch (ty) {
+        .q4_1, .q5_1, .q2_k, .q4_k, .q5_k => 2,
+        else => 1,
+    };
+    for (0..halfs) |i| {
+        const h = block[at + 2 * i ..][0..2];
+        std.mem.writeInt(u16, h, std.mem.readInt(u16, h, .little) & 0x83ff | 0x200, .little);
+    }
+}
+
+test "scales that are subnormal halfs keep their value: dequant, dequant to halfs and the matvec of every quantized type" {
+    // Nearly every Q6_K and IQ4_XS block of the measured pack has such a scale, no fixture has. A GPU that takes them for
+    // zeros would pass the tests above and give wrong logits.
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(29);
+    const k = 2048;
+    const n = 64;
+    inline for (quantized) |ty| {
+        const bb = comptime ty.blockBytes();
+        const blocks = n * k / ty.blockElems();
+        const w = try g.dev.buffer(blocks * bb);
+        defer w.deinit();
+        const ref = try gpa.alloc(f32, n * k);
+        defer gpa.free(ref);
+        try makeWeight(ty, prng.random(), k, n, w.bytes(), ref);
+        for (0..blocks) |b| shrinkScale(ty, w.bytes()[b * bb ..][0..bb]);
+        try quants.dequantize(ty, w.bytes()[0 .. blocks * bb], ref);
+        var most: f32 = 0;
+        for (ref) |v| most = @max(most, @abs(v));
+        // Large enough for a scale read as zero to show, small enough for no block to have kept its own.
+        try std.testing.expect(most > 2e-4 and most < 0.3);
+        const o = try g.dev.buffer(n * k * 4);
+        defer o.deinit();
+        try g.run(try g.ks.dequant(ty, n * k), &.{ w, o }, &.{ 0, 0 });
+        for (o.as(f32)[0 .. n * k], ref) |got, want| if (@abs(want - got) > 1e-5 * most) {
+            std.debug.print("{s}: gpu {d} cpu {d}\n", .{ @tagName(ty), got, want });
+            return error.TestUnexpectedResult;
+        };
+        // The output's own subnormal halfs are not what is tested: they may come as zeros.
+        try g.run(try g.ks.dequantHalf(ty, n * k), &.{ w, o }, &.{ 0, 0 });
+        for (o.as(f16)[0 .. n * k], ref) |got, want| if (@abs(want - got) > 1e-3 * @abs(want) + 6.2e-5) {
+            std.debug.print("{s} as halfs: gpu {d} cpu {d}\n", .{ @tagName(ty), got, want });
+            return error.TestUnexpectedResult;
+        };
+        for ([_]usize{ 1, 2, 5, 8 }) |m| try checkMatvec(g, ty, k, n, m, w, 0, ref, prng.random());
+    }
+}
+
 test "halfs decoded once into their own buffer equal a forward's decode into the shared scratch, bit for bit: every type, a weight at an offset" {
     const pool = metal.Pool.open();
     defer pool.close();
@@ -2797,6 +2863,44 @@ test "a token's rows through one matvec (PERMALLOY_PER_ONCE) leave the outputs o
             try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, together }, &.{ 0, 0, 0 });
             for (0..m) |i| try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n }), &.{ w, x, apart }, &.{ 0, i * k * 4, i * n * 4 });
             try std.testing.expectEqualSlices(u32, apart.as(u32), together.as(u32));
+        }
+    }
+}
+
+test "a forward's rows in parts (Kernels.rowsAtOnce) leave the outputs of one matvec, bit for bit: every type, the hyper-connections' product at 6 to 8 rows" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(89);
+    const rng = prng.random();
+    const k = 8192;
+    const n = 260;
+    inline for (all_types) |ty| {
+        const ref = try gpa.alloc(f32, k * n);
+        defer gpa.free(ref);
+        const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        const x = try g.dev.buffer(8 * k * 4);
+        defer x.deinit();
+        for (x.as(f32)) |*v| v.* = rng.floatNorm(f32);
+        for ([_]usize{ 6, 7, 8 }) |m| {
+            const together = try g.dev.buffer(m * n * 4);
+            defer together.deinit();
+            const parts = try g.dev.buffer(m * n * 4);
+            defer parts.deinit();
+            var mat = kernels.Mat{ .ty = ty, .k = k, .n = n, .m = m, .act = .hc, .hc = 4, .low = 256 };
+            try g.run(try g.ks.matvec(mat), &.{ w, x, together }, &.{ 0, 0, 0 });
+            const part = g.ks.rowsAtOnce(k, m);
+            // Without Dynamic Caching a row is a threadgroup as it is.
+            try std.testing.expectEqual(if (g.dev.dynamicCaching()) (m + 1) / 2 else m, part);
+            var row: usize = 0;
+            while (row < m) : (row += part) {
+                mat.m = @min(part, m - row);
+                try g.run(try g.ks.matvec(mat), &.{ w, x, parts }, &.{ 0, row * k * 4, row * n * 4 });
+            }
+            try std.testing.expectEqualSlices(u32, together.as(u32), parts.as(u32));
         }
     }
 }

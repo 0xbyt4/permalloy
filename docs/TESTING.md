@@ -88,6 +88,15 @@ read the model and kernels folders only, write nothing, start no other program a
 It compares each result with a CPU reference.
 The weights come from `tests/fixtures/*.bin`.
 No model file is read.
+One test gives the blocks of every type a scale that is a subnormal half, as nearly all Q6_K and IQ4_XS blocks of the
+measured pack have: a GPU that reads such a number as zero fails there.
+
+On an M5, `PERMALLOY_GPU_GEN=13` (or 15) runs the tests on the kernel paths of an M1 (or M3) instead. The tests of the
+matrix units are then skipped. That checks the paths, not the older GPU:
+
+```sh
+PERMALLOY_GPU_GEN=13 ./build.sh kernels
+```
 
 One case reads rows from a real model file.
 It is skipped unless `PERMALLOY_TEST_GGUF` names the first file of a model:

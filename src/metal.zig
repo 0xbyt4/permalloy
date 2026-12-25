@@ -140,7 +140,14 @@ pub const Device = struct {
     }
 
     /// The Apple GPU architecture generation number (13 = M1, 14 = M2, 15 = M3, 16 = M4, 17 = M5).
+    /// PERMALLOY_GPU_GEN (bench): an older one, whose paths this GPU then takes. That checks their results, not their speed.
     pub fn gpuGen(self: Device) usize {
+        const own = self.ownGen();
+        const v = @import("model.zig").knob("PERMALLOY_GPU_GEN") orelse return own;
+        return @min(own, std.fmt.parseInt(usize, std.mem.span(v), 10) catch own);
+    }
+
+    fn ownGen(self: Device) usize {
         const arch = self.architecture();
         const at = (std.mem.indexOf(u8, arch, "gpu_g") orelse return 0) + 5;
         var end = at;
