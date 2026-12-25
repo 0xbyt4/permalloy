@@ -12,6 +12,7 @@ const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 const Behind = @import("behind.zig").Behind;
+const disk = @import("disk.zig");
 const units = @import("units.zig");
 const root = @import("root");
 
@@ -1193,12 +1194,12 @@ pub const Hparams = struct {
     }
 
     /// Halfs of one token's keys (or values) over every attention layer.
-    fn kvStride(self: Hparams) usize {
+    pub fn kvStride(self: Hparams) usize {
         return self.attentions() * self.kv * self.hd;
     }
 
     /// Halfs of one token's (or block's) indexer key over every attention layer.
-    fn idxStride(self: Hparams) usize {
+    pub fn idxStride(self: Hparams) usize {
         return self.attentions() * self.idx_dim;
     }
 
@@ -1259,7 +1260,8 @@ pub const State = struct {
         return if (md.gpu_chain) kernels.rowBytes(md.embd.ty, md.hp.dim) else 0;
     }
 
-    fn logBytes(md: *const Model) usize {
+    /// Bytes of `log`.
+    pub fn logBytes(md: *const Model) usize {
         return if (md.gdn_lazy) md.hp.gdnState() / md.hp.gdnBytes() * md.hp.gdnLogBytes() else 0;
     }
 
@@ -1420,6 +1422,18 @@ pub const State = struct {
         self.far_upto = std.math.maxInt(usize);
     }
 
+    /// Tokens `ids` as those the histories hold, each where a forward would have put it. The images among them must be in
+    /// `Model.images`.
+    pub fn setIds(self: *State, md: *const Model, ids: []const u32) !void {
+        self.ids.clearRetainingCapacity();
+        self.where.clearRetainingCapacity();
+        try self.where.ensureTotalCapacity(md.gpa, ids.len);
+        for (ids, 0..) |id, i| self.where.appendAssumeCapacity(try md.place(if (i > 0) ids[i - 1] else null, self.where.getLastOrNull(), id));
+        try self.ids.appendSlice(md.gpa, ids);
+        // `seen` reads the conversation again.
+        self.far_upto = std.math.maxInt(usize);
+    }
+
     /// PERMALLOY_FAIL: numbers no forward made, in the recurrent state and in the keys of every token so far.
     fn spoil(self: *const State, md: *const Model) void {
         for ([_]Buf{ self.gdn, self.hist, self.log }) |b| @memset(b.bytes(), 0x3f);
@@ -1439,7 +1453,7 @@ pub const State = struct {
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
         self.ids.deinit(gpa);
         self.where.deinit(gpa);
-        inline for (@typeInfo(Slot).@"enum".fields) |f| if (@field(self, f.name).id != null) @field(self, f.name).deinit();
+        inline for (@typeInfo(Slot).@"enum".field_names) |f| if (@field(self, f).id != null) @field(self, f).deinit();
         if (self.far_embd) |b| b.deinit();
     }
 
@@ -2994,6 +3008,42 @@ pub const Model = struct {
         var stem = if (std.mem.endsWith(u8, path, ".gguf")) path[0 .. path.len - 5] else path;
         if (std.mem.indexOf(u8, std.fs.path.basename(stem), "-00001-of-")) |i| stem = stem[0 .. stem.len - std.fs.path.basename(stem).len + i];
         return std.fmt.bufPrint(buf, "{s}.head", .{stem});
+    }
+
+    /// Everything that decides the numbers this model makes, for the conversations kept on disk (src/disk.zig): the program
+    /// and the system it runs on, the files, the settings, and what the load fitted to the memory. Asked once all is loaded.
+    pub fn identify(md: *const Model, id: *disk.Identity) !void {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const binary = try os.readFile(md.gpa, try os.exePath(&buf));
+        defer md.gpa.free(binary);
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(binary, &sum, .{});
+        id.add("program", &sum);
+        id.add("system", try os.systemBuild(&buf));
+        id.add("gpu", md.dev.architecture());
+        id.add("cores", std.mem.asBytes(&@as(u64, md.cores)));
+        for (md.file.paths) |path| id.file("model", path);
+        id.file("head", try headPath(&buf, md.file.paths[0]));
+        id.file("screen", try std.fmt.bufPrint(&buf, "{s}/screen.proj", .{md.ker.dir}));
+        if (weights_file) |path| id.file("weights", path);
+        inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "copy_drafts", "nax", "wide", "gdn_lazy" }) |field| {
+            const v = @field(md, field);
+            id.add(field, std.mem.asBytes(&@as(u64, if (@TypeOf(v) == bool) @intFromBool(v) else v)));
+        }
+        id.add("mtp", &.{@intFromBool(md.hp.mtp)});
+        id.add("profile", @tagName(profile));
+        id.add("accept", std.mem.asBytes(&accept));
+        id.add("bend", std.mem.asBytes(&bend_by));
+        if (!bench) return;
+        // The bench build's knobs, and its kernels: it runs those of another build too.
+        var at: usize = 0;
+        while (std.c.environ[at]) |entry| : (at += 1) {
+            if (std.mem.startsWith(u8, std.mem.span(entry), "PERMALLOY_")) id.add("knob", std.mem.span(entry));
+        }
+        var kernel_sum: u64 = 0;
+        var sources = md.ker.sources.valueIterator();
+        while (sources.next()) |text| kernel_sum +%= std.hash.XxHash3.hash(0, text.*);
+        id.add("kernels", std.mem.asBytes(&kernel_sum));
     }
 
     fn openHead(gpa: std.mem.Allocator, path: []const u8, known: anytype, prefix: []const u8) !TrainedHead {

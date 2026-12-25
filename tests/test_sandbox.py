@@ -30,7 +30,7 @@ class ServerProfile(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.root, *parts)
 
-    def command(self, *command):
+    def command(self, *command, conversations=None):
         cache = subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True, check=True).stdout.strip()
         values = {
             "BINARY": command[0],
@@ -39,14 +39,16 @@ class ServerProfile(unittest.TestCase):
             "MODEL_DIR": self.path("models"),
             "USER_CACHE": os.path.realpath(cache),
         }
+        if conversations:
+            values["CONVERSATIONS"] = conversations
         defines = [part for name, value in values.items() for part in ("-D", name + "=" + value)]
         return ["/usr/bin/sandbox-exec", "-f", PROFILE, *defines, *command]
 
-    def run_in(self, *command, **more):
-        return subprocess.run(self.command(*command), capture_output=True, text=True, timeout=30, **more)
+    def run_in(self, *command, conversations=None, **more):
+        return subprocess.run(self.command(*command, conversations=conversations), capture_output=True, text=True, timeout=30, **more)
 
-    def refused(self, *command):
-        done = self.run_in(*command)
+    def refused(self, *command, **more):
+        done = self.run_in(*command, **more)
         self.assertNotEqual(done.returncode, 0, command)
         self.assertIn("Operation not permitted", done.stderr, command)
 
@@ -65,6 +67,22 @@ class ServerProfile(unittest.TestCase):
             self.refused("/bin/rm", "-f", self.path(name, "file"))
             self.assertEqual(os.listdir(self.path(name)).count("file"), 1)
             self.assertFalse(os.path.exists(self.path(name, "new")))
+
+    def test_writes_the_conversations_folder_alone_where_one_is_named(self):
+        kept = self.path("kept")
+        os.mkdir(kept)
+        done = self.run_in("/usr/bin/touch", os.path.join(kept, "new"), conversations=kept)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # The server locks its folder.
+        done = self.run_in("/usr/bin/lockf", "-k", "-t", "0", os.path.join(kept, "new"), "/usr/bin/true", conversations=kept)
+        # Its lock taken, lockf fails at the program it would start.
+        self.assertIn("cannot fork", done.stderr)
+        done = self.run_in("/bin/mv", os.path.join(kept, "new"), os.path.join(kept, "named"), conversations=kept)
+        self.assertEqual((done.returncode, os.listdir(kept)), (0, ["named"]), done.stderr)
+        for name in ("models", "kernels", "private"):
+            self.refused("/usr/bin/touch", self.path(name, "new"), conversations=kept)
+            self.refused("/bin/rm", "-f", self.path(name, "file"), conversations=kept)
+        self.refused("/bin/cat", self.path("private", "file"), conversations=kept)
 
     def test_starts_no_other_program(self):
         # The shell may run, and its own words work; a program it would start does not.

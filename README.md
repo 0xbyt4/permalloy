@@ -77,7 +77,8 @@ Run all commands from the folder of this repository.
 
    Wait for the line `permalloy: ... on http://127.0.0.1:8080/v1 (...)`. On the test machine this took 14 to 25 seconds,
    and 3 to 4 when macOS still had the files in memory.
-   Until then, the API answers 503. Ctrl-C stops the server.
+   Until then, the API answers 503. Ctrl-C stops the server. It then forgets the conversations it held, unless you
+   [keep them](#keep-conversations-across-restarts).
 
 5. Send a request from another terminal window:
 
@@ -98,6 +99,30 @@ Give an OpenAI client the base URL `http://127.0.0.1:8080/v1` and any API key; t
 The server makes one reply at a time. Other requests wait. [docs/API.md](docs/API.md) describes the endpoints, the request
 fields and what is not supported, such as JSON mode.
 
+### Keep conversations across restarts
+
+The server holds what the model has read of up to 4 conversations in memory, so the next turn reads only what is new. After
+a restart it reads the whole prompt again. With a folder of its own, it does not:
+
+```sh
+./out/permalloy <model.gguf> --conversations ~/Library/Caches/permalloy/conversations
+```
+
+- When you stop the server (Ctrl-C, `kill`, a logout), it cuts off the reply that runs, writes each conversation to the
+  folder and ends. A second Ctrl-C ends it at once; the files of the save before stay. `POST /slots/N/save` saves one at
+  any time ([docs/API.md](docs/API.md#conversations-on-disk)). After a crash you have what was saved last.
+- The next start with the same build, macOS, model files, context and options takes the conversations up. Any other
+  start says that it does not, reads prompts as if there were no files, and replaces the files when it ends.
+- **The files hold your conversations**: the text as token ids, which anyone with the model file can read back, and what
+  the model saw of the pictures. They are not encrypted. Only your account can read them (and an administrator). Time
+  Machine leaves out a folder in `~/Library/Caches`, and macOS may empty it when the disk is short of space; one
+  elsewhere can end up in your backups.
+- They are large: 0.25 GB for every 8,192 tokens, and 0.07 GB for each of up to 21 saved states a conversation. There is
+  one file a slot, so at most 4. A save that would leave less than 5 GB free on the disk is not made.
+- To delete a conversation, call `POST /slots/N/erase`, or stop the server and delete the folder.
+
+Without the option the server writes nothing to disk.
+
 ### If it does not start
 
 The last lines that the server prints say why. The likeliest:
@@ -108,6 +133,7 @@ The last lines that the server prints say why. The likeliest:
 | `cannot open ...-00002-of-00002.gguf (FileNotFound), and no n-gram table ...` | Put the n-gram table in `ngram/` beside the weights, or name it with `--ple` |
 | `cannot read ... (Truncated)` | The download did not finish: run its command again |
 | `port 8080 is taken by another program ...` | Stop that program, or choose another port with `--port` |
+| `--conversations: ... is in use by another permalloy ...` | Each server needs its own folder |
 | `not enough memory for this model with these options ...` | Close other programs; try a smaller `--ctx`, `--slots 1` or `--no-vision`; or take a smaller model file |
 | `KernelCompileFailed` | The Metal of this macOS does not take the kernels: see [docs/HARDWARE.md](docs/HARDWARE.md) |
 
@@ -145,6 +171,7 @@ Three options trade more of it for speed, and are off unless you give them: `--a
 | `--no-warm` | do not read the n-gram table into the file cache after the load, also where the memory holds it |
 | `--draft-rows 1\|2` | the rows of a decode forward under `--profile exact`: 2 (one draft a step) unless given; drafts copied from the text may fill up to 6 rows; 1: no drafts. The `fast` profile sets its own rows (8), so there only 1 has an effect |
 | `--slots N` | conversations that the server keeps, 1 to 4; 4 unless given |
+| `--conversations DIR` | [keep the conversations across restarts](#keep-conversations-across-restarts) in this folder; nothing is written unless given |
 
 If you give no model path, or give a pack name in its place, the engine looks for the model in known
 folders and, after it asks you on the terminal, can download one. Without a name it suggests the measured pack where the

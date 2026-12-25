@@ -134,7 +134,7 @@ pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 /// Fills `to` with the file's bytes from `at` on; false: they could not all be read.
-fn readAt(fd: std.c.fd_t, at: u64, to: []u8) bool {
+pub fn readAt(fd: std.c.fd_t, at: u64, to: []u8) bool {
     var done: usize = 0;
     while (done < to.len) {
         const n = std.c.pread(fd, to.ptr + done, @min(to.len - done, max_call), @intCast(at + done));
@@ -158,9 +158,14 @@ pub fn makeDirs(path: [:0]u8) void {
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
 /// puts `bin/permalloy` beside `libexec/permalloy`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    return dirname(try exePath(buf));
+}
+
+/// The running executable, symlinks resolved.
+pub fn exePath(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
     var n: u32 = buf.len;
     if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
-    return dirname(try resolve(buf));
+    return resolve(buf);
 }
 
 /// The executable path as the system gave it, followed through symlinks when it is one. A path realpath cannot
@@ -170,6 +175,13 @@ fn resolve(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
     const z = try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{std.mem.sliceTo(buf, 0)}, 0);
     if (std.c.realpath(z, buf)) |resolved| return std.mem.sliceTo(resolved, 0);
     return std.mem.sliceTo(buf, 0);
+}
+
+/// The build of the running macOS, for example 25A354.
+pub fn systemBuild(buf: []u8) ![]const u8 {
+    var len: usize = buf.len;
+    if (std.c.sysctlbyname("kern.osversion", buf.ptr, &len, null, 0) != 0) return error.NoSystemBuild;
+    return std.mem.sliceTo(buf[0..len], 0);
 }
 
 fn dirname(path: []const u8) ![]const u8 {

@@ -3,6 +3,7 @@
 //! a time; other requests wait in line (`http.Line`).
 const std = @import("std");
 const http = @import("http.zig");
+const disk = @import("disk.zig");
 const os = @import("os.zig");
 const chat = @import("chat.zig");
 const model = @import("model.zig");
@@ -29,7 +30,7 @@ const too_thin = std.fmt.comptimePrint("a picture's long side may be at most {d}
 
 /// The 404: a client set up with the wrong base URL is the usual reason.
 const no_endpoint = "no such endpoint: there are GET /health, GET /v1/models, POST /v1/chat/completions, POST /completion, " ++
-    "POST /tokenize, POST /detokenize and POST /slots/N/erase (the base URL of an OpenAI client ends in /v1)";
+    "POST /tokenize, POST /detokenize, POST /slots/N/erase and POST /slots/N/save (the base URL of an OpenAI client ends in /v1)";
 
 /// The 500 of a request whose slot could not grow (`state.Cache.acquire`): what the slots hold stays.
 const no_room = "not enough memory for this conversation's length; the server keeps what it holds";
@@ -51,18 +52,22 @@ fn refusal(e: anyerror) ?[]const u8 {
     };
 }
 
-/// The slot of a path `/slots/<n>/erase`; null: another path.
-fn erased(path: []const u8) ?usize {
+/// The 500 of a conversation that could not be written to disk; the server keeps it.
+const no_disk = "not enough free disk space to save this conversation; the server still holds it";
+
+/// The slot of a path `/slots/<n>/<action>`; null: another path.
+fn slotIn(path: []const u8, comptime action: []const u8) ?usize {
     const head = "/slots/";
-    const tail = "/erase";
+    const tail = "/" ++ action;
     if (path.len < head.len + tail.len or !std.mem.startsWith(u8, path, head) or !std.mem.endsWith(u8, path, tail)) return null;
     return std.fmt.parseInt(usize, path[head.len .. path.len - tail.len], 10) catch null;
 }
 
-test "the path that erases a slot" {
-    try std.testing.expectEqual(@as(?usize, 1), erased("/slots/1/erase"));
+test "the paths that erase and save a slot" {
+    try std.testing.expectEqual(@as(?usize, 1), slotIn("/slots/1/erase", "erase"));
+    try std.testing.expectEqual(@as(?usize, 3), slotIn("/slots/3/save", "save"));
     for ([_][]const u8{ "/slots/1", "/slots//erase", "/slots/a/erase", "/slots/1/save", "/slots/erase" }) |p| {
-        try std.testing.expectEqual(@as(?usize, null), erased(p));
+        try std.testing.expectEqual(@as(?usize, null), slotIn(p, "erase"));
     }
 }
 
@@ -222,6 +227,8 @@ pub const Server = struct {
     /// What makes an image the trunk's rows, where the server has the model's vision tower.
     tower: ?*vision.Tower = null,
     cache: state.Cache,
+    /// Where conversations outlive the server (`--conversations`); null: nowhere, nothing is written.
+    folder: ?*const disk.Folder = null,
     model_name: []const u8,
     /// Sampling where a request does not say: the model's own (GGUF `general.sampling.*`).
     temperature: f32,
@@ -281,28 +288,100 @@ pub const Server = struct {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             return self.detokenize(conn, a, req.body) catch |e| fail(conn, a, 500, null, @errorName(e));
         }
-        if (erased(req.path)) |at| {
+        if (slotIn(req.path, "erase")) |at| {
             if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
             if (at >= self.cache.count) return fail(conn, a, 400, null, "no such slot");
             return self.erase(conn, at) catch |e| self.failed(conn, a, e);
         }
+        if (slotIn(req.path, "save")) |at| {
+            if (!std.mem.eql(u8, req.method, "POST")) return fail(conn, a, 405, null, "use POST");
+            const folder = self.folder orelse return fail(conn, a, 400, null, "no folder to save to: start permalloy with --conversations");
+            if (at >= self.cache.count) return fail(conn, a, 400, null, "no such slot");
+            return self.save(conn, a, folder, at) catch |e| self.failed(conn, a, e);
+        }
         fail(conn, a, 404, null, no_endpoint);
     }
 
-    /// Lets go of a slot's conversation and of the memory it took.
+    /// Writes a slot's conversation to disk now.
+    fn save(self: *Server, conn: *http.Conn, a: std.mem.Allocator, folder: *const disk.Folder, at: usize) !void {
+        if (!self.line.enter(conn)) return;
+        defer self.line.leave();
+        self.md.faults.begin();
+        try self.md.drain();
+        try self.cache.mend();
+        const clock = os.nowNs();
+        // `written` is 0 for a file that already was as the slot is.
+        const written = (self.cache.save(at, folder) catch |e| return if (e == error.NoSpaceLeft) error.NoDiskSpace else e) orelse 0;
+        const held = if (self.cache.slots[at]) |s| s.st.ids.items.len else 0;
+        const ms = os.msSince(clock);
+        std.debug.print("conversation {d}: {d} tokens saved, {d:.2} GB written in {d:.0} ms\n", .{ at, held, @as(f64, @floatFromInt(written)) / 1e9, ms });
+        conn.respond(200, "application/json", try std.fmt.allocPrint(a, "{{\"saved\":true,\"tokens\":{d},\"bytes_written\":{d},\"ms\":{d:.3}}}", .{ held, written, ms }));
+    }
+
+    /// Takes up the conversations in the folder, at the start: nobody else has the engine yet.
+    pub fn restore(self: *Server, folder: *const disk.Folder) void {
+        for (0..self.cache.count) |at| {
+            const clock = os.nowNs();
+            const held = self.cache.restore(at, folder, self.tower != null) catch |e| {
+                std.debug.print("conversation {d}: not taken up from disk, {s}\n", .{ at, switch (e) {
+                    error.OtherServer => "another build, model file, context or set of options saved it",
+                    error.Damaged => "its file is damaged",
+                    error.NotPrivate => "its file is another account's, or others may write to it",
+                    error.NoVisionTower => "it has a picture and this server no vision tower",
+                    error.OutOfMemory => "there is not enough memory",
+                    else => @errorName(e),
+                } });
+                continue;
+            };
+            if (held > 0) std.debug.print("conversation {d}: {d} tokens taken up from disk in {d:.0} ms\n", .{ at, held, os.msSince(clock) });
+        }
+    }
+
+    /// The server ends: cuts the reply that runs, takes the engine for good, and writes what the slots hold to the folder, the
+    /// one used last first. The folder then has their files alone.
+    pub fn end(self: *Server, folder: *const disk.Folder) void {
+        self.line.close();
+        self.md.drain() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
+        self.cache.mend() catch |e| return std.debug.print("no conversation saved: {s}\n", .{@errorName(e)});
+        var order: [state.max_slots]usize = undefined;
+        for (&order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, &order, &self.cache, struct {
+            fn used(cache: *const state.Cache, at: usize) u64 {
+                return if (cache.slots[at]) |s| s.used else 0;
+            }
+            fn before(cache: *const state.Cache, x: usize, y: usize) bool {
+                return used(cache, x) > used(cache, y);
+            }
+        }.before);
+        for (order) |at| {
+            const clock = os.nowNs();
+            const written = self.cache.save(at, folder) catch |e| {
+                std.debug.print("conversation {d}: not saved, {s}\n", .{ at, if (e == error.NoSpaceLeft) "not enough free disk space" else @errorName(e) });
+                continue;
+            } orelse continue;
+            if (written > 0) std.debug.print("conversation {d}: {d} tokens saved, {d:.2} GB written in {d:.0} ms\n", .{ at, self.cache.slots[at].?.st.ids.items.len, @as(f64, @floatFromInt(written)) / 1e9, os.msSince(clock) });
+        }
+    }
+
+    /// Lets go of a slot's conversation, of the memory it took and of its file.
     fn erase(self: *Server, conn: *http.Conn, at: usize) !void {
         if (!self.line.enter(conn)) return;
         defer self.line.leave();
         self.md.faults.begin();
         try self.md.drain();
         try self.cache.mend();
+        if (self.folder) |folder| try folder.remove(at);
         try self.cache.erase(at);
         conn.respond(200, "application/json", "{\"erased\":true}");
     }
 
     /// Ends a request in the error `e`, and the server with it where the GPU has failed too often.
     fn failed(self: *Server, conn: *http.Conn, a: std.mem.Allocator, e: anyerror) void {
-        fail(conn, a, 500, null, if (e == error.NoRoomInMemory) no_room else @errorName(e));
+        fail(conn, a, 500, null, switch (e) {
+            error.NoRoomInMemory => no_room,
+            error.NoDiskSpace => no_disk,
+            else => @errorName(e),
+        });
         if (!self.gpu_failures.count(e)) return;
         std.debug.print("the GPU failed in {d} requests in a row: the server ends (exit status {d})\n", .{ GpuFailures.most, GpuFailures.status });
         _ = std.c.close(conn.fd);
@@ -317,7 +396,7 @@ pub const Server = struct {
         const mine = self.line.enter(conn);
         const waited = os.msSince(from) / 1000;
         if (!mine) {
-            std.debug.print("a request's client hung up while it waited, after {d:.1} s\n", .{waited});
+            if (!http.ends()) std.debug.print("a request's client hung up while it waited, after {d:.1} s\n", .{waited});
             return false;
         }
         self.requests += 1;
@@ -442,7 +521,7 @@ pub const Server = struct {
             }
             if (conn.gone()) {
                 try run.close();
-                return run.log("the client hung up");
+                return run.log(http.leaver());
             }
         }
         try run.close();
@@ -591,7 +670,7 @@ pub const Server = struct {
             } else try made.append(a, token);
             if (conn.gone()) {
                 try run.close();
-                return run.log("the client hung up");
+                return run.log(http.leaver());
             }
         }
         try run.close();
@@ -675,7 +754,7 @@ pub const Server = struct {
         if (std.mem.countScalar(u32, ids.items, self.md.image_pad) != pictures.len) return error.BadImage;
         const rows = try a.alloc(usize, pictures.len);
         place(self.md.gpa, &self.md.images, pictures, rows, self.requests, tower, &self.cache, conn) catch |e| {
-            if (e == error.ClientGone) std.debug.print("request {d}: the client hung up before its pictures were encoded\n", .{self.requests});
+            if (e == error.ClientGone) std.debug.print("request {d}: {s} before its pictures were encoded\n", .{ self.requests, http.leaver() });
             return e;
         };
         const prompt = try a.dupe(u32, ids.items);
@@ -708,7 +787,7 @@ pub const Server = struct {
         const cached = slot.st.ids.items.len;
         while (try slot.prefill(self.md, ids, self.cache.interval)) if (conn) |c| if (c.gone()) {
             try self.md.confirm();
-            std.debug.print("request {d}: the client hung up while its prompt was read, {d} of {d} tokens in\n", .{ self.requests, slot.st.ids.items.len, ids.len });
+            std.debug.print("request {d}: {s} while its prompt was read, {d} of {d} tokens in\n", .{ self.requests, http.leaver(), slot.st.ids.items.len, ids.len });
             return null;
         };
         if (conn) |c| {
@@ -2177,12 +2256,15 @@ test "requests the server refuses get their status and message, before any model
     server.md = &md;
     server.line = .{ .taken = true };
     server.tower = null;
+    server.folder = null;
     const Case = struct { method: []const u8 = "POST", path: []const u8, body: []const u8 = "", status: []const u8, message: []const u8 };
     const cases = [_]Case{
         .{ .method = "GET", .path = "/nowhere", .status = "404", .message = no_endpoint },
         .{ .method = "GET", .path = "/v1/chat/completions", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/completion", .status = "405", .message = "use POST" },
         .{ .method = "GET", .path = "/tokenize", .status = "405", .message = "use POST" },
+        .{ .method = "GET", .path = "/slots/0/save", .status = "405", .message = "use POST" },
+        .{ .path = "/slots/0/save", .body = "{}", .status = "400", .message = "no folder to save to: start permalloy with --conversations" },
         .{ .path = "/v1/chat/completions", .body = "{", .status = "400", .message = "request body is not valid JSON: line 1, column 2 of its 1 bytes" },
         .{ .path = "/tokenize", .status = "400", .message = "the request body is empty: send a JSON object" },
         .{ .path = "/v1/chat/completions", .body = "[]", .status = "400", .message = "request body must be a JSON object" },

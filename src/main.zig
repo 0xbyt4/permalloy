@@ -19,6 +19,7 @@ pub const state = @import("state.zig");
 pub const sample = @import("sample.zig");
 pub const vision = @import("vision.zig");
 pub const units = @import("units.zig");
+const disk = @import("disk.zig");
 const models = @import("models.zig");
 const out = os.out;
 
@@ -34,6 +35,9 @@ const usage =
     \\  --port N             the port, 8080 unless given
     \\  --ctx N              the longest conversation in tokens; unless given as many as the memory holds, up to 131072
     \\  --slots N            conversations kept in memory at once, 1 to 4; 4 unless given
+    \\  --conversations DIR  keep them across restarts: saved to this folder when the server is told to end (Ctrl-C, SIGTERM),
+    \\                       taken up at the next start with the same options. The files hold the conversations' text and take
+    \\                       gigabytes. Nothing is written unless given
     \\  --mmproj FILE        the vision tower, which images need; unless given an mmproj*.gguf beside the model or a folder up
     \\  --no-vision          no vision tower: text only
     \\  --ple FILE           the n-gram table, where it is not beside the model or in an ngram folder there
@@ -64,7 +68,7 @@ const usage =
     \\  permalloy tower MMPROJ.gguf IMAGE OUT [WIDTH]  the vision tower's rows of an image: u32 grid height and width, then f32
     \\
     \\Exit status: 1 when it cannot start (the last lines say why), 2 for a command line it does not take, 75 when the GPU
-    \\failed in 5 requests in a row.
+    \\failed in 5 requests in a row; with --conversations, 0 when it was told to end.
     \\
 ;
 
@@ -119,6 +123,7 @@ pub fn main(init: std.process.Init) !void {
     var accept: f32 = 1;
     var bend: f32 = 0;
     var weights_file: ?[]const u8 = null;
+    var conversations: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -133,7 +138,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--no-copy")) {
             copy_drafts = false;
         } else {
-            for ([_][]const u8{ "--port", "--ctx", "--mmproj", "--ple", "--draft-rows", "--profile", "--accept", "--bend", "--weights", "--slots" }) |known| {
+            for ([_][]const u8{ "--port", "--ctx", "--mmproj", "--ple", "--draft-rows", "--profile", "--accept", "--bend", "--weights", "--slots", "--conversations" }) |known| {
                 if (std.mem.eql(u8, arg, known)) break;
             } else {
                 if (arg.len == 0 or arg[0] != '-') badUsage("one model at a time: `{s}` is given beside `{s}`", .{ arg, path.? });
@@ -160,6 +165,9 @@ pub fn main(init: std.process.Init) !void {
                 bend = model.parseBend(value) orelse badUsage("`--bend` takes a number above 1, not `{s}`", .{value});
             } else if (std.mem.eql(u8, arg, "--weights")) {
                 weights_file = value;
+            } else if (std.mem.eql(u8, arg, "--conversations")) {
+                if (value.len == 0) badUsage("`--conversations` takes a folder", .{});
+                conversations = value;
             } else {
                 slots = whole(arg, value, 1, state.max_slots);
             }
@@ -178,7 +186,7 @@ pub fn main(init: std.process.Init) !void {
         mtp = false;
         copy_drafts = false;
     }
-    return serve(gpa, path, port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows });
+    return serve(gpa, path, port, ctx, mtp, vision_on, mmproj, ple, .{ .slots = slots, .warm_table = warm_table, .copy_drafts = copy_drafts, .draft_rows = draft_rows, .conversations = conversations });
 }
 
 /// A command line that cannot be read: what is wrong with it on stderr, and exit status 2, so a script sees the mistake.
@@ -238,6 +246,14 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
     warnOfSettings();
     if (vision_on) if (mmproj) |file| try mustOpen("--mmproj", file);
     if (model.weights_file) |file| try mustOpen("--weights", file);
+    var folder: ?disk.Folder = if (opts.conversations) |dir| disk.Folder.open(dir) catch |e| {
+        std.debug.print("--conversations: {f} {s}\n", .{ os.plain(dir), switch (e) {
+            error.InUse => "is in use by another permalloy: each server needs a folder of its own",
+            error.NotPrivate => "must be a folder of yours that no other account may write to (chmod 700)",
+            else => "cannot be made or opened as a folder",
+        } });
+        return e;
+    } else null;
     // A name that is not a .gguf file names a pack.
     const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
@@ -253,9 +269,11 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         return e;
     };
     out("loading {s}\n", .{pack});
-    const t0 = os.nowNs();
-    // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
     var gate: Gate = .{};
+    const t0 = os.nowNs();
+    // Before any other thread: they inherit what this one blocks.
+    if (folder != null) _ = try std.Thread.spawn(.{}, awaitEnd, .{ &gate, blockEnds() });
+    // The API answers from the start, 503 until the model has loaded, as llama-server does: a client polls /health.
     const acceptor = try std.Thread.spawn(.{}, http.accept, .{ listener, &gate, Gate.handle });
     // The tower and the conversations kept (one a slot) take memory the context and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
@@ -308,6 +326,15 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
         }
     } else if (vision_on) std.debug.print("no images: there is no mmproj*.gguf beside the model or a folder up (--mmproj names one)\n", .{});
     model.Model.loadPhase("vision tower", &phase);
+    if (folder) |*kept| {
+        var id: disk.Identity = .{};
+        try md.identify(&id);
+        if (tower_file) |file| id.file("mmproj", file);
+        kept.identity = id.final();
+        server.restore(kept);
+        server.folder = kept;
+        model.Model.loadPhase("conversations from disk", &phase);
+    }
     // The rule in force: PERMALLOY_LENIENT (bench) wins over --accept.
     const held = sample.share(0);
     var rule_buf: [128]u8 = undefined;
@@ -326,7 +353,37 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: u16, ctx: ?usize, mtp
 }
 
 /// `serve`'s switches: the API's slots, the n-gram table's sweep, drafts copied from the text, a decode forward's rows.
-const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool, draft_rows: usize };
+/// `conversations`: the folder they are kept in.
+const Opts = struct { slots: usize, warm_table: bool, copy_drafts: bool, draft_rows: usize, conversations: ?[]const u8 };
+
+/// The signals that tell a program to end, blocked for this thread and those it starts from here on: `awaitEnd` waits for them.
+fn blockEnds() std.c.sigset_t {
+    var set = std.posix.sigemptyset();
+    for ([_]std.c.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&set, sig);
+    std.posix.sigprocmask(std.c.SIG.BLOCK, &set, null);
+    return set;
+}
+
+/// Waits to be told to end, and ends the server with its conversations saved. Told once more, it ends at once: a save cut
+/// short leaves the file before it.
+fn awaitEnd(gate: *Gate, signals: std.c.sigset_t) void {
+    var set = signals;
+    var sig: c_int = 0;
+    _ = std.c.sigwait(&set, &sig);
+    // Still loading: it has nothing that is not on disk.
+    const server = gate.server.load(.acquire) orelse std.c._exit(0);
+    std.debug.print("the server ends and saves its conversations; once more ends it at once\n", .{});
+    const saves = std.Thread.spawn(.{}, struct {
+        fn run(s: *api.Server) void {
+            s.end(s.folder.?);
+            // Not `exit`: what that runs may wait for the GPU.
+            std.c._exit(0);
+        }
+    }.run, .{server}) catch std.c._exit(1);
+    saves.detach();
+    _ = std.c.sigwait(&set, &sig);
+    std.c._exit(@intCast(128 + sig));
+}
 
 /// The API's connections: the server's once it has loaded, llama-server's 503 before.
 const Gate = struct {

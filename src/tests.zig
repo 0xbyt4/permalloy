@@ -5,6 +5,7 @@ test {
     _ = @import("behind.zig");
     _ = @import("chat.zig");
     _ = @import("copy.zig");
+    _ = @import("disk.zig");
     _ = @import("gguf.zig");
     _ = @import("http.zig");
     _ = @import("kernels.zig");

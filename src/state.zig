@@ -14,6 +14,7 @@
 const std = @import("std");
 pub const model = @import("model.zig");
 const copying = @import("copy.zig");
+const disk = @import("disk.zig");
 const os = @import("os.zig");
 pub const sample = @import("sample.zig");
 
@@ -96,6 +97,8 @@ pub const Slot = struct {
     spoiled: bool = false,
     /// When a request last ran here.
     used: u64 = 0,
+    /// `used` and the tokens held when the slot was last written to disk or came from there (`Cache.save`).
+    kept: ?[2]u64 = null,
     /// Tokens between the marks along the conversation, as the last prompt was read with (`Cache.interval`).
     interval: usize = std.math.maxInt(usize),
     /// Where the reply's last mark went, or its prompt ended.
@@ -1202,6 +1205,7 @@ pub const Slot = struct {
         self.first_row = 0;
         self.chunked = false;
         self.reply_mark = 0;
+        self.kept = null;
         self.st.restore(md, null, 0);
         self.st.far_upto = std.math.maxInt(usize);
         self.spoiled = md.dev.copyFailed();
@@ -1223,6 +1227,63 @@ pub const Slot = struct {
 };
 
 pub const max_slots = 4;
+
+/// What a slot has learned from its decode forwards, which decides how many rows the next ones run: the fields of `Slot`.
+const learned = .{ "wide_comes", "wide_seen", "wide_broke", "wide_ms", "wide_rows", "comes", "copy_comes", "head_comes", "forward_ms", "draft_ms", "by_chance", "first_comes" };
+
+/// A slot on disk (`Cache.save`): this, then its lists, `KeptImage`s, `KeptMark`s and ids. The buffers are the file's parts
+/// (`Cache.partsOf`). Where each token is follows from the ids.
+const Kept = extern struct {
+    tokens: u32,
+    marks: u32,
+    images: u32,
+    /// `model.State`'s own, of the slots of its recurrent state and the log.
+    cur: u32,
+    base: u32,
+    log_at: u32,
+    log_n: u32,
+    last_n: u32,
+    /// `Slot`'s own.
+    used: u64,
+    reply_mark: u64,
+    runs: u64,
+    copy_runs: u64,
+    rates: [rates_n]f32,
+
+    const rates_n = blk: {
+        var n: usize = 0;
+        for (learned) |field| n += @sizeOf(@FieldType(Slot, field)) / 4;
+        break :blk n;
+    };
+    /// Past any count of requests or tokens a server comes to.
+    const most_count = 1 << 40;
+    /// Past any rate, and any time in ms.
+    const most_rate = 1e6;
+
+    /// The longest `meta` of a slot of `ctx` tokens.
+    fn most(ctx: usize) usize {
+        return @sizeOf(Kept) + most_images * @sizeOf(KeptImage) + most_marks * @sizeOf(KeptMark) + ctx * 4;
+    }
+
+    /// Whether updates of the log stand between slot `base` and the state (`model.State.log`).
+    fn waits(k: *const Kept) bool {
+        return k.last_n != 0;
+    }
+
+    /// Whether the numbers are ones that a slot of `md` can have.
+    fn sane(k: *const Kept, md: *const model.Model) bool {
+        for ([_]u64{ k.used, k.reply_mark, k.runs, k.copy_runs }) |n| if (n > most_count) return false;
+        for (k.rates) |r| if (!(r >= 0 and r <= most_rate)) return false;
+        return k.tokens > 0 and k.tokens <= md.ctx and k.marks <= most_marks and k.images <= most_images and k.cur < md.slots and k.base < md.slots and
+            k.log_at < model.gdn_log and k.log_n < model.gdn_log_flush and k.last_n <= md.slots and (md.gdn_lazy or !k.waits());
+    }
+};
+const KeptMark = extern struct { pos: u32, periodic: u8, reply: u8, opening: u8, zero: u8 = 0 };
+const KeptImage = extern struct { id: u32, gh: u32, gw: u32, zero: u32 = 0, len: u64, digest: [32]u8 };
+/// Those along a conversation, the opening's, two near the prompt's end and the reply's two (`marks_most`), and as many again.
+const most_marks = 2 * (marks_most + 5);
+/// `api.images_kept`.
+const most_images = 32;
 
 pub const Cache = struct {
     md: *model.Model,
@@ -1286,6 +1347,214 @@ pub const Cache = struct {
         for (&self.slots) |*s| if (s.*) |*slot| {
             if (std.mem.indexOfScalar(u32, slot.st.ids.items, id)) |at| slot.rewind(self.md, at);
         };
+    }
+
+    /// Writes what slot `at` holds to `folder`, or takes its file away where it holds nothing: the bytes of the file. Null: the
+    /// file is there already, no request having run in the slot since. What the slot holds stays as it is, whatever comes of
+    /// it. Nothing may run on the GPU.
+    pub fn save(self: *Cache, at: usize, folder: *const disk.Folder) !?u64 {
+        const md = self.md;
+        const slot = if (at < self.count and self.slots[at] != null) &self.slots[at].? else {
+            try folder.remove(at);
+            return 0;
+        };
+        // As the next request would: the tokens past a wide round's saved state have none of their own.
+        slot.dropPending(md);
+        if (md.dev.copyFailed()) {
+            slot.spoiled = true;
+            return error.GpuCommandFailed;
+        }
+        const st = &slot.st;
+        const ids = st.ids.items;
+        if (ids.len == 0 or slot.spoiled) {
+            try folder.remove(at);
+            return 0;
+        }
+        const now = [2]u64{ slot.used, ids.len };
+        if (slot.kept) |then| if (std.mem.eql(u64, &then, &now)) return null;
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var images: std.ArrayList(KeptImage) = .empty;
+        var rows: std.ArrayList([]u8) = .empty;
+        var before: ?u32 = null;
+        for (ids) |id| {
+            defer before = id;
+            if (!model.isImage(id) or id == before) continue;
+            for (images.items) |i| {
+                if (i.id == id) break;
+            } else {
+                const i = for (md.images.items) |i| {
+                    if (i.id == id) break i;
+                } else return error.UnknownImage;
+                try images.append(a, .{ .id = id, .gh = i.gh, .gw = i.gw, .len = i.len, .digest = i.digest });
+                try rows.append(a, @constCast(std.mem.sliceAsBytes(i.rows)));
+            }
+        }
+        var kept = std.mem.zeroes(Kept);
+        inline for (.{ "cur", "base", "log_at", "log_n", "last_n" }) |field| @field(kept, field) = @field(st, field);
+        inline for (.{ "used", "reply_mark", "runs", "copy_runs" }) |field| @field(kept, field) = @field(slot, field);
+        kept.tokens = @intCast(ids.len);
+        kept.marks = @intCast(slot.marks.items.len);
+        kept.images = @intCast(images.items.len);
+        var n: usize = 0;
+        inline for (learned) |field| {
+            const bytes = std.mem.asBytes(&@field(slot, field));
+            @memcpy(std.mem.sliceAsBytes(&kept.rates)[n..][0..bytes.len], bytes);
+            n += bytes.len;
+        }
+        // What `restore` would not take is not written.
+        if (!kept.sane(md)) return error.NotKept;
+        var meta: std.ArrayList(u8) = .empty;
+        try meta.appendSlice(a, std.mem.asBytes(&kept));
+        try meta.appendSlice(a, std.mem.sliceAsBytes(images.items));
+        for (slot.marks.items) |m| {
+            try meta.appendSlice(a, std.mem.asBytes(&KeptMark{ .pos = @intCast(m.pos), .periodic = @intFromBool(m.periodic), .reply = @intFromBool(m.reply), .opening = @intFromBool(m.opening) }));
+        }
+        try meta.appendSlice(a, std.mem.sliceAsBytes(ids));
+        const bytes = try folder.write(at, meta.items, try partsOf(a, md, &kept, st, slot.marks.items, rows.items));
+        slot.kept = now;
+        return bytes;
+    }
+
+    /// The bytes of a slot's buffers that count, in the order of its file: the tokens' histories, the recurrent state (the
+    /// updates that wait for it as they are, so that the next forward adds up the same numbers in the same order), the marks'
+    /// and the images' rows.
+    fn partsOf(a: std.mem.Allocator, md: *const model.Model, k: *const Kept, st: *const model.State, marks: []const Mark, images: []const []u8) ![]const []u8 {
+        const hp = md.hp;
+        const gdn = hp.gdnState();
+        var parts: std.ArrayList([]u8) = .empty;
+        try parts.append(a, st.kv_k.bytes()[0 .. k.tokens * hp.kvStride() * 2]);
+        try parts.append(a, st.kv_v.bytes()[0 .. k.tokens * hp.kvStride() * 2]);
+        try parts.append(a, st.idx_k.bytes()[0 .. k.tokens * hp.idxStride() * 2]);
+        try parts.append(a, st.idx_b.bytes()[0 .. k.tokens / hp.compress * hp.idxStride() * 2]);
+        // Of the slot the state stands in the conv's inputs count; its matrices are the base's with the updates done.
+        try parts.append(a, st.gdn.bytes()[k.cur * gdn ..][0..gdn]);
+        if (k.waits()) {
+            if (k.base != k.cur) try parts.append(a, st.gdn.bytes()[k.base * gdn ..][0..gdn]);
+            try parts.append(a, st.log.bytes()[0..model.State.logBytes(md)]);
+        }
+        try parts.append(a, st.hist.bytes()[k.cur * hp.histBytes() ..][0..hp.histBytes()]);
+        for (marks) |m| {
+            try parts.append(a, m.state.gdn.bytes()[m.state.gdn_at..][0..gdn]);
+            try parts.append(a, m.state.hist.bytes()[m.state.hist_at..][0..hp.histBytes()]);
+        }
+        try parts.appendSlice(a, images);
+        return parts.items;
+    }
+
+    /// The lengths of `partsOf`, from the file's word for them alone.
+    fn lengthsOf(a: std.mem.Allocator, md: *const model.Model, k: *const Kept, images: []const KeptImage) ![]const u64 {
+        const hp = md.hp;
+        const gdn = hp.gdnState();
+        var all: std.ArrayList(u64) = .empty;
+        try all.appendSlice(a, &.{ k.tokens * hp.kvStride() * 2, k.tokens * hp.kvStride() * 2, k.tokens * hp.idxStride() * 2, k.tokens / hp.compress * hp.idxStride() * 2, gdn });
+        if (k.waits()) {
+            if (k.base != k.cur) try all.append(a, gdn);
+            try all.append(a, model.State.logBytes(md));
+        }
+        try all.append(a, hp.histBytes());
+        for (0..k.marks) |_| try all.appendSlice(a, &.{ gdn, hp.histBytes() });
+        for (images) |i| try all.append(a, @as(u64, i.gh) * i.gw * hp.dim * 4);
+        return all.items;
+    }
+
+    /// Slot `at`, which must be empty, as its file in `folder` says it was: how many tokens it holds then, 0 without a file.
+    /// `sees`: the server has a vision tower, without which no picture is taken. On an error the slot is empty: nothing of
+    /// the file is taken up before all of it was looked at.
+    pub fn restore(self: *Cache, at: usize, folder: *const disk.Folder, sees: bool) !usize {
+        const md = self.md;
+        const file = try folder.read(at, Kept.most(md.ctx)) orelse return 0;
+        defer file.close();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (file.meta.len < @sizeOf(Kept)) return error.Damaged;
+        const k: *const Kept = @ptrCast(file.meta.ptr);
+        if (!k.sane(md)) return error.Damaged;
+        const rest = file.meta[@sizeOf(Kept)..];
+        const images_len = k.images * @sizeOf(KeptImage);
+        const marks_len = k.marks * @sizeOf(KeptMark);
+        if (rest.len != images_len + marks_len + @as(usize, k.tokens) * 4) return error.Damaged;
+        const images: []const KeptImage = @alignCast(std.mem.bytesAsSlice(KeptImage, rest[0..images_len]));
+        const marks: []const KeptMark = @alignCast(std.mem.bytesAsSlice(KeptMark, rest[images_len..][0..marks_len]));
+        const ids: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, rest[images_len + marks_len ..]));
+        if (images.len > 0 and !sees) return error.NoVisionTower;
+        // A conversation held each of its pictures whole once.
+        var shown: u64 = 0;
+        for (images, 0..) |i, n| {
+            shown += std.math.mul(u64, i.gh, i.gw) catch return error.Damaged;
+            if (!model.isImage(i.id) or i.gh == 0 or i.gw == 0 or shown > md.ctx) return error.Damaged;
+            for (images[0..n]) |other| if (other.id == i.id) return error.Damaged;
+        }
+        for (ids) |id| if (model.isImage(id)) {
+            for (images) |i| {
+                if (i.id == id) break;
+            } else return error.Damaged;
+        } else if (id >= md.hp.vocab) return error.Damaged;
+        var last: u32 = 0;
+        for (marks) |m| {
+            if (m.pos <= last or m.pos > k.tokens or m.periodic > 1 or m.reply > 1 or m.opening > 1) return error.Damaged;
+            last = m.pos;
+        }
+        if (!file.holds(try lengthsOf(a, md, k, images))) return error.Damaged;
+        // Another conversation's picture under the same id: one of the two would be taken for the other.
+        var known: usize = md.images.items.len;
+        for (images) |i| for (md.images.items) |have| if (have.id == i.id) {
+            if (have.len != i.len or !std.mem.eql(u8, &have.digest, &i.digest) or have.gh != i.gh or have.gw != i.gw) return error.OtherImage;
+            known -= 1;
+        };
+        if (known + images.len > most_images) return error.TooManyImages;
+
+        if (self.slots[at] == null) self.slots[at] = .{ .st = try .init(md, k.tokens) };
+        const slot = &self.slots[at].?;
+        const st = &slot.st;
+        std.debug.assert(st.ids.items.len == 0 and slot.marks.items.len == 0);
+        // Its buffers may hold a part of the file by then. A slot that cannot be cleared stays `spoiled`.
+        errdefer self.erase(at) catch {};
+        try st.setRoom(md, k.tokens);
+        try slot.marks.ensureTotalCapacity(gpa, marks.len);
+        for (marks) |m| {
+            slot.marks.appendAssumeCapacity(.{ .pos = m.pos, .periodic = m.periodic == 1, .reply = m.reply == 1, .opening = m.opening == 1, .state = try .init(md) });
+        }
+        // The images' rows, until the model has them.
+        const heap = std.heap.c_allocator;
+        const rows = try a.alloc([]f32, images.len);
+        var made: usize = 0;
+        errdefer for (rows[0..made]) |r| heap.free(r);
+        for (images, rows) |i, *r| {
+            r.* = try heap.alloc(f32, @as(usize, i.gh) * i.gw * md.hp.dim);
+            made += 1;
+        }
+        const bytes = try a.alloc([]u8, rows.len);
+        for (rows, bytes) |r, *b| b.* = std.mem.sliceAsBytes(r);
+        try file.fill(try partsOf(a, md, k, st, slot.marks.items, bytes));
+
+        try md.images.ensureUnusedCapacity(md.gpa, images.len);
+        made = 0;
+        for (images, rows) |i, r| {
+            for (md.images.items) |have| {
+                if (have.id == i.id) break;
+            } else {
+                md.images.appendAssumeCapacity(.{ .id = i.id, .digest = i.digest, .len = @intCast(i.len), .gh = i.gh, .gw = i.gw, .rows = r, .used = 0 });
+                continue;
+            }
+            heap.free(r);
+        }
+        try st.setIds(md, ids);
+        inline for (.{ "cur", "base", "log_at", "log_n", "last_n" }) |field| @field(st, field) = @field(k, field);
+        inline for (.{ "used", "reply_mark", "runs", "copy_runs" }) |field| @field(slot, field) = @intCast(@field(k, field));
+        var n: usize = 0;
+        inline for (learned) |field| {
+            const to = std.mem.asBytes(&@field(slot, field));
+            @memcpy(to, std.mem.sliceAsBytes(&k.rates)[n..][0..to.len]);
+            n += to.len;
+        }
+        slot.interval = self.interval;
+        slot.kept = .{ slot.used, ids.len };
+        self.clock = @max(self.clock, slot.used);
+        return ids.len;
     }
 
     /// What a slot has for a prompt.
@@ -3080,4 +3349,293 @@ test "a copied draft looks back only as far as the window" {
     try std.testing.expectEqualSlices(u32, &.{ 60, 61, 1, 2 }, &out);
     // A window that holds only the text's own end: nothing to copy.
     try std.testing.expectEqual(@as(usize, 0), Slot.copied(&ids, 9, &out, 2).n);
+}
+
+/// A model with what `Cache.save` and `restore` reach, in plain memory: 40 bytes of recurrent state, 16 of the n-gram conv's, a
+/// block of 4 tokens, an 8-slot state whose updates wait in the log.
+fn diskModel() !model.Model {
+    var md = try forgetModel();
+    md.gpa = std.testing.allocator;
+    md.ctx = 64;
+    md.slots = 8;
+    md.gdn_lazy = true;
+    md.draft_seen = 0;
+    md.gpu_chain = false;
+    md.room_step = 16;
+    md.room_slack = 32;
+    md.images = .empty;
+    md.hp.vocab = 100;
+    md.hp.mtp = false;
+    md.hp.kv = 1;
+    md.hp.hd = 2;
+    md.hp.idx_dim = 2;
+    md.hp.compress = 4;
+    return md;
+}
+
+fn freeDisk(md: *model.Model, cache: *Cache) void {
+    for (&cache.slots) |*s| if (s.*) |*slot| {
+        for (slot.marks.items) |m| m.state.deinit();
+        slot.marks.deinit(gpa);
+        slot.st.deinit(md.gpa);
+        s.* = null;
+    };
+    for (md.images.items) |i| std.heap.c_allocator.free(i.rows);
+    md.images.deinit(md.gpa);
+}
+
+const disk_x: u32 = 1 << 31 | 77;
+/// Text, a picture of 2 x 3, text.
+const disk_talk = [_]u32{ 1, 2, 3, 4, 5, disk_x, disk_x, disk_x, disk_x, disk_x, disk_x, 6, 7, 8, 9, 10, 11, 12, 13 };
+
+/// Slot 1 of `cache` with `ids`, every byte of its buffers its own, marks of every kind, and updates that wait.
+fn diskSlot(md: *model.Model, cache: *Cache, ids: []const u32) !*Slot {
+    if (std.mem.indexOfScalar(u32, ids, disk_x) != null and md.images.items.len == 0) {
+        const rows = try std.heap.c_allocator.alloc(f32, 6 * md.hp.dim);
+        for (rows, 0..) |*r, i| r.* = @floatFromInt(i);
+        try md.images.append(md.gpa, .{ .id = disk_x, .digest = @splat(9), .len = 1234, .gh = 2, .gw = 3, .rows = rows, .used = 5 });
+    }
+    cache.slots[1] = .{ .st = try .init(md, ids.len) };
+    const slot = &cache.slots[1].?;
+    const st = &slot.st;
+    var prng = std.Random.DefaultPrng.init(11);
+    for ([_]@TypeOf(st.gdn){ st.gdn, st.log, st.hist, st.kv_k, st.kv_v, st.idx_k, st.idx_b }) |b| prng.random().bytes(b.bytes());
+    try st.setIds(md, ids);
+    for ([_]Mark{
+        .{ .pos = 2, .periodic = false, .opening = true, .state = undefined },
+        .{ .pos = 8, .periodic = true, .state = undefined },
+        .{ .pos = 17, .periodic = true, .reply = true, .state = undefined },
+    }) |like| {
+        if (like.pos > ids.len) continue;
+        var m = like;
+        m.state = try .init(md);
+        prng.random().bytes(m.state.gdn.bytes());
+        prng.random().bytes(m.state.hist.bytes());
+        try slot.marks.append(gpa, m);
+    }
+    st.cur = 2;
+    st.base = 5;
+    st.log_at = 23;
+    st.log_n = 7;
+    st.last_n = 4;
+    slot.used = 41;
+    slot.reply_mark = 12;
+    slot.runs = 1003;
+    slot.copy_runs = 7;
+    slot.comes[3] = 0.25;
+    slot.wide_ms = .{ 61.5, 0 };
+    slot.first_comes = 0.5;
+    return slot;
+}
+
+fn expectSameSlot(md: *const model.Model, want: *const Slot, got: *const Slot) !void {
+    try std.testing.expectEqualSlices(u32, want.st.ids.items, got.st.ids.items);
+    try std.testing.expectEqualSlices(model.Pos, want.st.where.items[0..want.st.ids.items.len], got.st.where.items[0..want.st.ids.items.len]);
+    inline for (.{ "cur", "base", "log_at", "log_n", "last_n" }) |f| try std.testing.expectEqual(@field(want.st, f), @field(got.st, f));
+    inline for (.{ "used", "reply_mark", "runs", "copy_runs", "kept" } ++ learned) |f| try std.testing.expectEqual(@field(want, f), @field(got, f));
+    try std.testing.expectEqual(want.marks.items.len, got.marks.items.len);
+    for (want.marks.items, got.marks.items) |w, g| {
+        inline for (.{ "pos", "periodic", "reply", "opening" }) |f| try std.testing.expectEqual(@field(w, f), @field(g, f));
+        try std.testing.expectEqualSlices(u8, w.state.gdn.bytes(), g.state.gdn.bytes());
+        try std.testing.expectEqualSlices(u8, w.state.hist.bytes(), g.state.hist.bytes());
+    }
+    const n = want.st.ids.items.len;
+    const hp = md.hp;
+    for ([_]@TypeOf(want.st.gdn){ want.st.kv_k, want.st.kv_v, want.st.idx_k, want.st.idx_b }, [_]@TypeOf(want.st.gdn){ got.st.kv_k, got.st.kv_v, got.st.idx_k, got.st.idx_b }, [_]usize{ n * hp.kvStride(), n * hp.kvStride(), n * hp.idxStride(), n / hp.compress * hp.idxStride() }) |w, g, halfs| {
+        try std.testing.expectEqualSlices(u8, w.bytes()[0 .. 2 * halfs], g.bytes()[0 .. 2 * halfs]);
+    }
+    for ([_]usize{ want.st.cur, want.st.base }) |s| try std.testing.expectEqualSlices(u8, want.st.gdn.bytes()[s * hp.gdnState() ..][0..hp.gdnState()], got.st.gdn.bytes()[s * hp.gdnState() ..][0..hp.gdnState()]);
+    try std.testing.expectEqualSlices(u8, want.st.hist.bytes()[want.st.cur * hp.histBytes() ..][0..hp.histBytes()], got.st.hist.bytes()[want.st.cur * hp.histBytes() ..][0..hp.histBytes()]);
+    if (want.st.last_n != 0) try std.testing.expectEqualSlices(u8, want.st.log.bytes(), got.st.log.bytes());
+}
+
+/// The folder `sub` of a test's own.
+fn diskFolder(dir: *const std.testing.TmpDir) !disk.Folder {
+    var buf: [128]u8 = undefined;
+    var f = try disk.Folder.open(try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/kept", .{dir.sub_path}));
+    f.spare = 0;
+    return f;
+}
+
+test "a slot comes back from disk as it was: tokens, picture, marks, histories, waiting updates and what it learned" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const folder = try diskFolder(&dir);
+    defer folder.close();
+    var md = try diskModel();
+    var cache: Cache = .{ .md = &md, .interval = 8192 };
+    defer freeDisk(&md, &cache);
+    var again = try diskModel();
+    var other: Cache = .{ .md = &again, .interval = 8192 };
+    defer freeDisk(&again, &other);
+
+    const slot = try diskSlot(&md, &cache, &disk_talk);
+    try std.testing.expect((try cache.save(1, &folder)).? > 0);
+    try std.testing.expectEqual(null, try cache.save(1, &folder));
+    try std.testing.expectEqual(0, try other.restore(0, &folder, true));
+    // Without a vision tower the picture's slot is not taken, and leaves nothing behind.
+    try std.testing.expectError(error.NoVisionTower, other.restore(1, &folder, false));
+    try std.testing.expectEqual(0, again.images.items.len);
+    try std.testing.expectEqual(disk_talk.len, try other.restore(1, &folder, true));
+    const back = &other.slots[1].?;
+    try expectSameSlot(&md, slot, back);
+    try std.testing.expectEqual(41, other.clock);
+    try std.testing.expectEqual(1, again.images.items.len);
+    try std.testing.expectEqualSlices(f32, md.images.items[0].rows, again.images.items[0].rows);
+    try std.testing.expectEqual(md.images.items[0].digest, again.images.items[0].digest);
+    // The file is still the slot's: nothing to write.
+    try std.testing.expectEqual(null, try other.save(1, &folder));
+
+    // A prompt that branches off goes on from the same mark in both.
+    slot.rewind(&md, 10);
+    back.rewind(&again, 10);
+    try std.testing.expectEqual(8, back.st.ids.items.len);
+    try std.testing.expectEqual(0, back.st.cur);
+    try expectSameSlot(&md, slot, back);
+    // Cut since the save, it is written again; with no updates waiting, and the slot the state stands in is the base.
+    try std.testing.expect((try other.save(1, &folder)).? > 0);
+    try other.erase(1);
+    try std.testing.expectEqual(8, try other.restore(1, &folder, true));
+    slot.kept = back.kept;
+    try expectSameSlot(&md, slot, back);
+
+    // Its picture's rows gone, the slot holds none of it. An empty slot has no file.
+    again.images.items.len = 0;
+    std.heap.c_allocator.free(again.images.items.ptr[0].rows);
+    other.forget(disk_x);
+    try std.testing.expect((try other.save(1, &folder)).? > 0);
+    try other.erase(1);
+    try std.testing.expectEqual(2, try other.restore(1, &folder, false));
+    try other.erase(1);
+    try std.testing.expectEqual(0, try other.save(1, &folder));
+    try std.testing.expectEqual(0, try other.restore(1, &folder, true));
+}
+
+test "a picture on disk under the id of another one the model has is refused, and one it has already is not kept twice" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const folder = try diskFolder(&dir);
+    defer folder.close();
+    var md = try diskModel();
+    var cache: Cache = .{ .md = &md, .interval = 8192 };
+    defer freeDisk(&md, &cache);
+    const slot = try diskSlot(&md, &cache, &disk_talk);
+    _ = try cache.save(1, &folder);
+    try slot.clear(&md);
+    try std.testing.expectEqual(disk_talk.len, try cache.restore(1, &folder, true));
+    try std.testing.expectEqual(1, md.images.items.len);
+    try slot.clear(&md);
+    md.images.items[0].digest[0] ^= 1;
+    try std.testing.expectError(error.OtherImage, cache.restore(1, &folder, true));
+    try std.testing.expectEqual(0, slot.st.ids.items.len);
+}
+
+test "a slot's file that lies about its counts, places or numbers is refused, its sums right, and the slot goes on empty" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const folder = try diskFolder(&dir);
+    defer folder.close();
+    var md = try diskModel();
+    var cache: Cache = .{ .md = &md, .interval = 8192 };
+    defer freeDisk(&md, &cache);
+    const slot = try diskSlot(&md, &cache, &disk_talk);
+    _ = try cache.save(1, &folder);
+    const file = (try folder.read(1, Kept.most(md.ctx))).?;
+    defer file.close();
+    const meta = try std.testing.allocator.alignedAlloc(u8, .@"8", file.meta.len);
+    defer std.testing.allocator.free(meta);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    @memcpy(meta, file.meta);
+    const k: *Kept = @ptrCast(meta.ptr);
+    const lengths = try lengthsForTest(a, &md, k, meta);
+    const parts = try a.alloc([]u8, lengths.len);
+    for (parts, lengths) |*p, n| p.* = try a.alloc(u8, @intCast(n));
+    try file.fill(parts);
+    try slot.clear(&md);
+
+    const Lie = struct { at: usize, bytes: []const u8 };
+    const word = struct {
+        fn f(comptime v: u32) []const u8 {
+            return std.mem.asBytes(&@as(u32, v));
+        }
+        fn long(comptime v: u64) []const u8 {
+            return std.mem.asBytes(&@as(u64, v));
+        }
+        fn rate(comptime v: f32) []const u8 {
+            return std.mem.asBytes(&@as(f32, v));
+        }
+    };
+    const images_at = @sizeOf(Kept);
+    const marks_at = images_at + @sizeOf(KeptImage);
+    const ids_at = marks_at + 3 * @sizeOf(KeptMark);
+    for ([_]Lie{
+        .{ .at = @offsetOf(Kept, "tokens"), .bytes = word.f(0) },
+        .{ .at = @offsetOf(Kept, "tokens"), .bytes = word.f(disk_talk.len - 1) },
+        .{ .at = @offsetOf(Kept, "tokens"), .bytes = word.f(65) },
+        .{ .at = @offsetOf(Kept, "tokens"), .bytes = word.f(0xffffffff) },
+        .{ .at = @offsetOf(Kept, "marks"), .bytes = word.f(2) },
+        .{ .at = @offsetOf(Kept, "marks"), .bytes = word.f(0xffffffff) },
+        .{ .at = @offsetOf(Kept, "images"), .bytes = word.f(0) },
+        .{ .at = @offsetOf(Kept, "images"), .bytes = word.f(0xffffffff) },
+        .{ .at = @offsetOf(Kept, "cur"), .bytes = word.f(8) },
+        .{ .at = @offsetOf(Kept, "base"), .bytes = word.f(0xffffffff) },
+        .{ .at = @offsetOf(Kept, "log_at"), .bytes = word.f(24) },
+        .{ .at = @offsetOf(Kept, "log_n"), .bytes = word.f(8) },
+        .{ .at = @offsetOf(Kept, "last_n"), .bytes = word.f(9) },
+        // No updates waiting: the file is too long then.
+        .{ .at = @offsetOf(Kept, "last_n"), .bytes = word.f(0) },
+        .{ .at = @offsetOf(Kept, "used"), .bytes = word.long(std.math.maxInt(u64)) },
+        .{ .at = @offsetOf(Kept, "reply_mark"), .bytes = word.long(std.math.maxInt(u64)) },
+        .{ .at = @offsetOf(Kept, "runs"), .bytes = word.long(1 << 63) },
+        .{ .at = @offsetOf(Kept, "rates"), .bytes = word.rate(std.math.nan(f32)) },
+        .{ .at = @offsetOf(Kept, "rates") + 4, .bytes = word.rate(-1) },
+        .{ .at = @offsetOf(Kept, "rates") + 8, .bytes = word.rate(std.math.inf(f32)) },
+        .{ .at = images_at, .bytes = word.f(77) },
+        .{ .at = images_at, .bytes = word.f(1 << 31 | 78) },
+        .{ .at = images_at + @offsetOf(KeptImage, "gh"), .bytes = word.f(0) },
+        .{ .at = images_at + @offsetOf(KeptImage, "gh"), .bytes = word.f(3) },
+        .{ .at = images_at + @offsetOf(KeptImage, "gw"), .bytes = word.f(0xffffffff) },
+        .{ .at = marks_at, .bytes = word.f(0) },
+        .{ .at = marks_at, .bytes = word.f(8) },
+        .{ .at = marks_at + 2 * @sizeOf(KeptMark), .bytes = word.f(disk_talk.len + 1) },
+        .{ .at = marks_at + @offsetOf(KeptMark, "periodic"), .bytes = "\x02" },
+        .{ .at = ids_at, .bytes = word.f(100) },
+        .{ .at = ids_at, .bytes = word.f(1 << 31 | 78) },
+    }) |lie| {
+        @memcpy(meta, file.meta);
+        @memcpy(meta[lie.at..][0..lie.bytes.len], lie.bytes);
+        _ = try folder.write(1, meta, parts);
+        errdefer std.debug.print("taken up with {any} at {d}\n", .{ lie.bytes, lie.at });
+        try std.testing.expectError(error.Damaged, cache.restore(1, &folder, true));
+        try std.testing.expectEqual(0, slot.st.ids.items.len);
+        try std.testing.expectEqual(0, slot.marks.items.len);
+    }
+    // A meta cut anywhere.
+    for ([_]usize{ 0, 8, @sizeOf(Kept) - 1, @sizeOf(Kept), file.meta.len - 1 }) |n| {
+        _ = try folder.write(1, file.meta[0..n], parts);
+        try std.testing.expectError(error.Damaged, cache.restore(1, &folder, true));
+    }
+    // Parts missing.
+    _ = try folder.write(1, file.meta, parts[0 .. parts.len - 1]);
+    try std.testing.expectError(error.Damaged, cache.restore(1, &folder, true));
+    // Random words in a good meta: refused, or taken up as a slot that a request can be placed in.
+    var prng = std.Random.DefaultPrng.init(5);
+    for (0..300) |_| {
+        @memcpy(meta, file.meta);
+        for (0..prng.random().intRangeAtMost(usize, 1, 3)) |_| meta[prng.random().uintLessThan(usize, meta.len)] = prng.random().int(u8);
+        _ = try folder.write(1, meta, parts);
+        const held = cache.restore(1, &folder, true) catch continue;
+        try std.testing.expectEqual(held, slot.st.ids.items.len);
+        slot.rewind(&md, 9);
+        try slot.clear(&md);
+    }
+    // The good one still is.
+    _ = try folder.write(1, file.meta, parts);
+    try std.testing.expectEqual(disk_talk.len, try cache.restore(1, &folder, true));
+}
+
+fn lengthsForTest(a: std.mem.Allocator, md: *const model.Model, k: *const Kept, meta: []align(8) const u8) ![]const u64 {
+    return Cache.lengthsOf(a, md, k, @alignCast(std.mem.bytesAsSlice(KeptImage, meta[@sizeOf(Kept)..][0 .. k.images * @sizeOf(KeptImage)])));
 }

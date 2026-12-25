@@ -211,9 +211,10 @@ pub const Conn = struct {
         self.held = null;
     }
 
-    /// Whether the client hung up: it closed, shut its sending side or reset. Bytes past its request do not hide that.
+    /// Whether the client hung up: it closed, shut its sending side or reset. Bytes past its request do not hide that. All
+    /// have once the server ends (`Line.close`).
     pub fn gone(self: *Conn) bool {
-        if (self.dead) return true;
+        if (self.dead or ends()) return true;
         var fds = [1]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
         if (c.poll(&fds, 1, 0) <= 0) return false;
         // The end of what the client sends, also while bytes before it wait unread: the peek below sees only those.
@@ -224,6 +225,18 @@ pub const Conn = struct {
         return self.dead;
     }
 };
+
+/// The server ends: every client counts as gone, so the reply that runs stops at its next token.
+var ending: std.atomic.Value(bool) = .init(false);
+
+pub fn ends() bool {
+    return ending.load(.acquire);
+}
+
+/// Who is gone where `Conn.gone` says so, for the log.
+pub fn leaver() []const u8 {
+    return if (ends()) "the server ended" else "the client hung up";
+}
 
 /// The requests that wait for the engine, which runs one at a time: first come, first served. A client that hangs up
 /// leaves the line, so requests given up on do not hold their connections, and with them the server's limits, until
@@ -269,6 +282,16 @@ pub const Line = struct {
         defer _ = c.pthread_mutex_unlock(&self.m);
         self.taken = false;
         _ = c.pthread_cond_broadcast(&self.moved);
+    }
+
+    /// The engine, for good, ahead of all who wait: the server ends. The reply that runs is cut short first (`ending`).
+    pub fn close(self: *Line) void {
+        ending.store(true, .release);
+        _ = c.pthread_mutex_lock(&self.m);
+        defer _ = c.pthread_mutex_unlock(&self.m);
+        _ = c.pthread_cond_broadcast(&self.moved);
+        while (self.taken) _ = c.pthread_cond_wait(&self.moved, &self.m);
+        self.taken = true;
     }
 };
 
@@ -679,6 +702,39 @@ test "requests take the engine in the order they came, and one whose client left
         if (i != 1) _ = c.close(p.client);
         _ = c.close(p.conn.fd);
     }
+}
+
+test "a server that ends gets the engine ahead of all who wait, once the request that has it sees its client as gone" {
+    var line: Line = .{};
+    var p = try testPair();
+    defer _ = c.close(p.client);
+    defer _ = c.close(p.conn.fd);
+    try std.testing.expect(line.enter(&p.conn));
+    try std.testing.expectEqualStrings("the client hung up", leaver());
+    const Waiter = struct {
+        line: *Line,
+        conn: *Conn,
+        got: ?bool = null,
+
+        fn run(self: *@This()) void {
+            self.got = self.line.enter(self.conn);
+        }
+    };
+    var other = try testPair();
+    defer _ = c.close(other.client);
+    defer _ = c.close(other.conn.fd);
+    var waiter = Waiter{ .line = &line, .conn = &other.conn };
+    const waits = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const closer = try std.Thread.spawn(.{}, Line.close, .{&line});
+    defer ending.store(false, .release);
+    while (!p.conn.gone()) _ = c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    try std.testing.expectEqualStrings("the server ended", leaver());
+    try std.testing.expect(line.taken);
+    line.leave();
+    closer.join();
+    waits.join();
+    try std.testing.expectEqual(false, waiter.got);
+    try std.testing.expect(line.taken);
 }
 
 test "a head past 64 KiB is refused" {
