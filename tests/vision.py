@@ -1,4 +1,4 @@
-"""The vision tower against transformers' own on the same weights (a part of mega test 2).
+"""The vision tower against transformers' own on the same weights (tests/model.sh runs it).
 
     python -I tests/vision.py <openmx binary> <mmproj.gguf>      with torch, transformers (qwen4_exp) and pillow
 

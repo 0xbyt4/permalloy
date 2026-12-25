@@ -1,5 +1,5 @@
 #!/bin/sh
-# Mega test 3: the tokenizer corpus and chat-template conformance cases, then the endpoint end to end
+# The tokenizer corpus and chat-template conformance cases, then the endpoint end to end
 # (tests/api.py has the cases).
 #
 #   tests/api.sh <model.gguf>

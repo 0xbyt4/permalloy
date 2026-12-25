@@ -1,11 +1,11 @@
 #!/bin/sh
-# Mega test 2: openmx against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
+# openmx against mlx-serve on the same GGUF (tests/model.py has the cases and the bars), then the
 # vision tower beside the pack, if there is one, against transformers' own (tests/vision.py).
 #
 #   tests/model.sh <model.gguf> [mlx-serve binary]
 #
 # Starts mlx-serve as the oracle with f32 residual streams, runs the cases, stops it. The tower's reference runs
-# in mlx-serve's Python (torch, transformers, pillow).
+# in the Python of mlx-serve's own venv/ (torch, transformers, pillow).
 set -eu
 cd "$(dirname "$0")/.."
 model=$1
