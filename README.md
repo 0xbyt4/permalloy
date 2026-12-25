@@ -218,7 +218,8 @@ and the lowest and highest.
 
 Text that repeats what is in the conversation comes faster, because the engine drafts it by copying. The memory footprint was
 23 to 25 GB with `fast` and 22 to 24 GB with `exact` in the runs of that day, as macOS's `footprint` prints it. The default context is
-114,688 tokens with `fast` and 122,880 with `exact` on this Mac, for each of 4 conversations. To repeat it, start the server and run:
+115,712 tokens with `fast` and 122,880 with `exact` on this Mac, for each of 4 conversations. A trained draft head beside the model takes
+memory too: 114,688 with `fast` then. To repeat it, start the server and run:
 
 ```sh
 python3 -I bench/bench.py --url http://127.0.0.1:8080 --runs 5 --temperature 1 --top-p 0.95 --top-k 20 --out result.json

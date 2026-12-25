@@ -137,7 +137,7 @@ the head again to q4_1 on all of them.
 | State copies kept for draft checks: 8 when the working set is 20 GiB or more, else 4. | src/model.zig `slots_memory` | Depends on the working set Metal reports |
 | The loader does not refuse a model that is larger than the budget. Where the weights, the buffers and the full conversations come to more than the whole working set, a line at the load says so. The `models` command marks a pack "does not fit" when its weights plus the vision tower plus 1 GiB exceed 80% of the working set. | src/model.zig `Model.load`, src/models.zig `show` | A pack marked "does not fit" still loads; how it runs then is not measured |
 
-The measured memory footprint is 23 to 25 GB with the 15.5 GB weight file, the `fast` profile, a context of 114,688 tokens and 4
+The measured memory footprint is 23 to 25 GB with the 15.5 GB weight file, the `fast` profile, a context of 115,712 tokens and 4
 slots (M5 Pro, 48 GB, macOS 27, 2026-12-25; as macOS's `footprint` prints it). The working
 set Metal reports on 16, 24 and 32 GB Macs has not been read on those machines.
 
