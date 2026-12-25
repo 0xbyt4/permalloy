@@ -128,6 +128,14 @@ check("a seed is reproducible", a["choices"][0]["message"] == b["choices"][0]["m
 c = chat(messages=[user("Write one sentence about the sea.")], seed=8, temperature=1.5, max_tokens=40, reasoning_effort="off")
 check("another seed differs", a["choices"][0]["message"] != c["choices"][0]["message"])
 
+# At temperature 0 a repeat gives the same reply. The first time reads the whole prompt, in one chunk; from the second on
+# only its end is read, in other forwards, whose sums differ in the last bits: so the later ones are held against each other.
+for i, ask in enumerate(("Write a short story about a lighthouse keeper.", "Write a Python class for a bank account, with tests.")):
+    body = dict(messages=[user(ask)], temperature=0, max_tokens=250, reasoning_effort="off")
+    keep(f"250 tokens, {i}", body, chat(**body))
+    once, again = (chat(**body)["choices"][0]["message"] for _ in range(2))
+    check(f"the same request gives the same reply again ({i})", once == again, (once, again))
+
 # Log-probabilities.
 r = chat(messages=SUM, temperature=0, max_tokens=6, logprobs=True, top_logprobs=3, reasoning_effort="off")
 lp = r["choices"][0]["logprobs"]["content"]

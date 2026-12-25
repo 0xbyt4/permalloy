@@ -338,6 +338,7 @@ which floats are added may differ from one path to another.
 - **Every draft is held to the exact rule**, so drafts do not change the output distribution. A row's sums do not depend on
   how many drafts run beside it: at temperature 0 the reply is the same with drafts and without. Above it, a seed
   gives other tokens with drafts than without, from the same distribution.
+  When a reply is the same again: [docs/API.md](docs/API.md#the-same-reply-again).
 - **What is left is the order in which floats are added.** It differs between GPU generations too. Against the plain kernels
   on an M5 Pro, each forward from the same state, no best token changed: a mean KL divergence of 1.7e-7 over 4,000 rows of logits in
   forwards of 5 rows, and of 1.4e-5 over 1,600 in forwards of 8. Nearly all of the second is one row in which a near tie fell the

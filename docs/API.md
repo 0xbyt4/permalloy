@@ -478,6 +478,23 @@ With `"logprobs": true`, the reply has `logprobs.content`: one entry per generat
   rows or more that head runs on the `dense_tile` kernel, which rounds the activations to halfs. That holds
   on an M5 before macOS 27 too. On M1 to M4 they come from the head in the model file as it is, and with `--profile exact` from its values at full precision.
 
+### The same reply again
+
+One build on one Mac, with `--profile exact`:
+
+- **At temperature 0** a request gives the same reply with drafts and without (`--no-mtp`), and the same reply again as long as the
+  server reads the same part of its prompt. `tests/api.py` checks both, over up to 250 tokens.
+- **The first reply and a repeat of it can differ**, at temperature 0 too. The first time the server reads the whole prompt in a chunk;
+  the next time its slot holds nearly all of it, and only the end is read, in other forwards (`cached_tokens` in `usage`). The sums then
+  differ in the last bits, and a near tie can fall the other way.
+- **Other requests** change a reply in the same way only: the server runs one generation at a time, but another conversation can take
+  the slot, and the prompt is then read from its start.
+- **Above temperature 0** a seed mostly gives the same reply again, but not always. Which drafts are made follows the times and the
+  rates the server has measured, and the drafts take part in the draw. The distribution stays that of the model.
+
+With `--profile fast`, at temperature 0 too, a reply can also depend on its drafts, since the sums of a row depend on how many
+rows a forward has.
+
 ### Images
 
 Images need the vision tower (`--mmproj <file>`, or an `mmproj*.gguf` file next to the model).
