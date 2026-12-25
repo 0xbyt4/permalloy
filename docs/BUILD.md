@@ -7,14 +7,35 @@ The script never downloads anything.
 
 - An Apple Silicon Mac. The engine runs on Metal; other systems are not supported.
 - Zig 0.17.1 exactly. The script checks the version and stops if it is different.
-- The Xcode Command Line Tools, for the system frameworks and the linker.
+- The Xcode Command Line Tools, for the system frameworks and the linker: `xcode-select --install`. Xcode itself is not
+  needed.
+- Python 3 for `check` and `check-cpu` only. The one that comes with the Command Line Tools is enough.
 
 ## Install Zig
 
-1. Get Zig 0.17.1 for `aarch64-macos` from the official download page, https://ziglang.org/download/.
-2. Check the archive against the SHA-256 sum on that page.
-3. Unpack it, and put its folder on your `PATH`.
+1. Get Zig 0.17.1 for `aarch64-macos` (54 MB) from the official download page, https://ziglang.org/download/:
+
+   ```sh
+   curl -fLO https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
+   ```
+
+2. Compare its SHA-256 sum with the one on that page:
+
+   ```sh
+   shasum -a 256 zig-aarch64-macos-0.17.1.tar.xz
+   ```
+
+3. Unpack it, and put its folder on the `PATH` of this terminal window:
+
+   ```sh
+   tar -xf zig-aarch64-macos-0.17.1.tar.xz
+   export PATH="$PWD/zig-aarch64-macos-0.17.1:$PATH"
+   ```
+
 4. Run `zig version`. It must print `0.17.1`.
+
+A Zig from a package manager works too, as long as it is this version. It moves on to the next version when the package
+manager does, and the script then stops.
 
 If a different Zig comes first on your `PATH`, give the script the path to 0.17.1:
 
@@ -59,4 +80,5 @@ Git ignores `out/` and `.zig-cache/`.
 | `Zig 0.17.1 not found` | No `zig` on `PATH`, or `ZIG` points to a missing file | Install Zig 0.17.1, or set `ZIG` |
 | `Zig 0.17.1 is required; ... is X` | A different Zig version | Install 0.17.1, or set `ZIG` to it |
 | `this engine builds only on an Apple Silicon Mac` | Not macOS on arm64 | Build on an Apple Silicon Mac |
+| `KernelCompileFailed`, when the engine starts | The Metal of this macOS does not take a kernel; the lines above it hold the compiler's message | See [HARDWARE.md](HARDWARE.md) |
 | `kernel source ... is not the one that this program was built with` | The `kernels` folder beside the binary is from another build | Copy the binary and the `kernels` folder of the same build together |
