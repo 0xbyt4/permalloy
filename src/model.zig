@@ -3026,7 +3026,7 @@ pub const Model = struct {
         id.file("head", try headPath(&buf, md.file.paths[0]));
         id.file("screen", try std.fmt.bufPrint(&buf, "{s}/screen.proj", .{md.ker.dir}));
         if (weights_file) |path| id.file("weights", path);
-        inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "copy_drafts", "nax", "wide", "gdn_lazy" }) |field| {
+        inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "copy_drafts", "nax", "bank_one", "wide", "gdn_lazy" }) |field| {
             const v = @field(md, field);
             id.add(field, std.mem.asBytes(&@as(u64, if (@TypeOf(v) == bool) @intFromBool(v) else v)));
         }
@@ -6235,6 +6235,81 @@ test "the profile's repacked output head is not made where the heads run in two 
     try std.testing.expectEqualStrings("", Model.repackSpec(speed_profile.repack, false, true));
     try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec(speed_profile.repack, false, false));
     try std.testing.expectEqualStrings("out=q4_1", Model.repackSpec("out=q4_1", true, true));
+}
+
+test "a server's identity changes with every setting and file that decides the model's numbers" {
+    const gpa = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const io = std.testing.io;
+    const files = [_][]const u8{ "m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "m.head", "screen.proj", "other.owt" };
+    for (files) |file| try dir.dir.writeFile(io, .{ .sub_path = file, .data = "as it was" });
+    var folder_buf: [64]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&folder_buf, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    var paths: [2][:0]const u8 = undefined;
+    for (&paths, files[0..2]) |*path, file| path.* = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ folder, file }, 0);
+    defer for (paths) |path| gpa.free(path);
+    const weights = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ folder, files[4] });
+    defer gpa.free(weights);
+
+    // What `identify` reads of a model, and no more.
+    var md: Model = undefined;
+    md.gpa = gpa;
+    md.dev = try metal.Device.init();
+    md.cores = 20;
+    md.file.paths = &paths;
+    md.ker.dir = folder;
+    md.ker.sources = .empty;
+    md.hp.mtp = true;
+    inline for (.{ "ctx", "chunk_rows", "slots", "draft_rows", "wide" }) |field| @field(md, field) = 8;
+    inline for (.{ "copy_drafts", "nax", "bank_one", "gdn_lazy" }) |field| @field(md, field) = true;
+    const before = .{ profile, accept, bend_by, weights_file };
+    defer {
+        profile = before[0];
+        accept = before[1];
+        bend_by = before[2];
+        weights_file = before[3];
+    }
+    weights_file = weights;
+
+    var seen: std.ArrayList([32]u8) = .empty;
+    defer seen.deinit(gpa);
+    const Of = struct {
+        /// `md`'s identity, which must be one not met yet.
+        fn new(m: *const Model, met: *std.ArrayList([32]u8), what: []const u8) !void {
+            const now = try id(m);
+            errdefer std.debug.print("the same with another {s}\n", .{what});
+            for (met.items) |other| try std.testing.expect(!std.mem.eql(u8, &now, &other));
+            try met.append(std.testing.allocator, now);
+        }
+        fn id(m: *const Model) ![32]u8 {
+            var i: disk.Identity = .{};
+            try m.identify(&i);
+            return i.final();
+        }
+    };
+    try Of.new(&md, &seen, "nothing");
+    try std.testing.expectEqual(seen.items[0], try Of.id(&md));
+    inline for (.{ "cores", "ctx", "chunk_rows", "slots", "draft_rows", "wide" }) |field| {
+        @field(md, field) += 1;
+        try Of.new(&md, &seen, field);
+    }
+    inline for (.{ "copy_drafts", "nax", "bank_one", "gdn_lazy" }) |field| {
+        @field(md, field) = false;
+        try Of.new(&md, &seen, field);
+    }
+    md.hp.mtp = false;
+    try Of.new(&md, &seen, "mtp");
+    profile = if (profile == .fast) .exact else .fast;
+    try Of.new(&md, &seen, "profile");
+    accept = 0.5;
+    try Of.new(&md, &seen, "accept");
+    bend_by = 4;
+    try Of.new(&md, &seen, "bend");
+    for (files) |file| {
+        try dir.dir.writeFile(io, .{ .sub_path = file, .data = "as it is now" });
+        try Of.new(&md, &seen, file);
+    }
 }
 
 test "in the bench build a knob that is set wins over the fast profile, and PERMALLOY_ROWS replaces the profile's rows; the product build reads none" {
